@@ -278,6 +278,11 @@ uv_bootstrap_pin() {
             UV_PIN_MIRROR="https://hermes-assets.nousresearch.com/upstream/sha256/f68d291c75783122dad58ab77def0e13f3233f358731db5d6d7e8715603b928f"
             UV_PIN_SHA256="f68d291c75783122dad58ab77def0e13f3233f358731db5d6d7e8715603b928f"
             ;;
+        linux-armv7)
+            UV_PIN_URL="https://github.com/astral-sh/uv/releases/download/0.12.3/uv-armv7-unknown-linux-gnueabihf.tar.gz"
+            UV_PIN_MIRROR=""
+            UV_PIN_SHA256="f572e3b8496f2069e102fd02fb346d7b2fbe0cba6edf0013575cfe79322e4ad0"
+            ;;
         linux-arm64)
             UV_PIN_URL="https://github.com/astral-sh/uv/releases/download/0.13.5/uv-aarch64-unknown-linux-gnu.tar.gz"
             UV_PIN_MIRROR="https://hermes-assets.nousresearch.com/upstream/sha256/4bb69cf95ed13f23713bb7bc09f241896ea0c75b7c557e615a20604b82f9c403"
@@ -316,7 +321,11 @@ uv_bootstrap_target() {
     # Map this host to a pm/lock.json target key (<os>-<arch>).
     local _arch
     case "$(uname -m)" in
-        arm64|aarch64) _arch="arm64" ;;
+        arm64|aarch64)
+            # A 64-bit kernel can carry a 32-bit userland (Raspberry Pi OS armhf);
+            # binaries built for arm64 do not run there, so trust LONG_BIT.
+            if [ "$(getconf LONG_BIT 2>/dev/null)" = "32" ]; then _arch="armv7"; else _arch="arm64"; fi ;;
+        armv7l|armv6l) _arch="armv7" ;;
         x86_64|amd64)  _arch="x64" ;;
         *) return 1 ;;
     esac
