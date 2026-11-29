@@ -57,7 +57,9 @@ class UpstreamConfig:
 
     @property
     def enabled(self) -> bool:
-        return self.mode in ("scan", "auto")
+        # "monitor" is the documented name for scan-and-classify-without-integrating
+        # (Phase 17.13); "scan" is kept as its historical alias.
+        return self.mode in ("monitor", "scan", "auto")
 
     @property
     def integrates_automatically(self) -> bool:

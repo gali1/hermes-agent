@@ -1889,7 +1889,8 @@ DEFAULT_CONFIG = {
     # procedure cards and fresh observations. Read it with `hermes integrity status`.
     "upstream": {
         # RUSIE (Release 3). mode "off" keeps behaviour identical to today: no scan,
-        # no ledger writes, no sub-agents. "monitor" scans and classifies read-only.
+        # no ledger writes, no sub-agents. "monitor" (alias "scan") scans and
+        # classifies read-only; "auto" also integrates when auto_integrate is true.
         "mode": "off",
         "repositories": ["NousResearch/hermes-agent"],
         "interval_hours": 6,
