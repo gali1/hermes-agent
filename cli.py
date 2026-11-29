@@ -233,6 +233,11 @@ try:
     _pt_extras.install_modify_other_keys_aliases()
     _pt_extras.install_keypress_data_normalization()
     _pt_extras.install_ignored_terminal_sequences()
+    # Native Windows console readers map Enter by character and drop the Shift bit, so
+    # Shift+Enter arrived as plain Enter and submitted the prompt. Rewrite it to the same
+    # (Escape, ControlM) tuple Alt+Enter produces, which the composer's newline binding owns.
+    # No-op off Windows. See hermes_cli/pt_input_extras.py.
+    _pt_extras.install_win32_shift_enter_newline()
     del _pt_extras
 except Exception:
     pass
