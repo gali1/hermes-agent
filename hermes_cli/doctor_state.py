@@ -595,6 +595,7 @@ def _check_skills_hub(should_fix: bool, f: Finding) -> None:
                    ("No GITHUB_TOKEN", f"(60 req/hr rate limit — set in {_DHH}/.env for better rates)"))
 
 
+@doctor_check(on_error="")
 def _check_skill_cleanup(should_fix: bool, f: Finding) -> None:
     """Session skill-artifact workspace: size, trash, last cleanup, and errors it reported."""
     with warn_on_error("Skill artifacts", "(could not read: {e})"):
