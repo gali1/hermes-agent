@@ -386,6 +386,7 @@ from hermes_cli.subcommands.insights import build_insights_parser
 from hermes_cli.subcommands.usage import build_usage_parser
 from hermes_cli.subcommands.monitoring import build_monitoring_parser
 from hermes_cli.subcommands.skills import build_skills_parser
+from hermes_cli.subcommands.upstream import build_upstream_parser
 from hermes_cli.subcommands.pairing import build_pairing_parser
 from hermes_cli.subcommands.plugins import build_plugins_parser
 from hermes_cli.subcommands.mcp import build_mcp_parser
@@ -3156,6 +3157,18 @@ def cmd_security(args):
     sys.exit(2)
 
 
+def cmd_upstream(args):
+    """Dispatch `hermes upstream <subcmd>` (RUSIE: read-only scan, backlog, gates)."""
+    from hermes_cli.subcommands.upstream import run_upstream_command
+    sys.exit(run_upstream_command(args))
+
+
+def cmd_skills_adaptive(args):
+    """Dispatch `hermes skills adaptive <subcmd>` (adaptive skill controller)."""
+    from hermes_cli.subcommands.skills_adaptive import run_skills_adaptive_command
+    sys.exit(run_skills_adaptive_command(args))
+
+
 def cmd_integrity(args):
     """Dispatch `hermes integrity <subcmd>` (read-only guard inspection)."""
     from hermes_cli.subcommands.integrity import run_integrity_command
@@ -4383,6 +4396,7 @@ def _build_cli_parser():
     build_verify_parser(subparsers, cmd_verify=cmd_verify)
     build_security_parser(subparsers, cmd_security=cmd_security)
     build_integrity_parser(subparsers, cmd_integrity=cmd_integrity)
+    build_upstream_parser(subparsers, cmd_upstream=cmd_upstream)
     build_approvals_parser(subparsers, cmd_approvals=cmd_approvals)
     build_dump_parser(subparsers, cmd_dump=cmd_dump)
     build_debug_parser(subparsers, cmd_debug=cmd_debug)
@@ -4394,7 +4408,8 @@ def _build_cli_parser():
     build_skin_parser(subparsers, cmd_skin=cmd_skin)
     build_console_parser(subparsers, cmd_console=cmd_console)
     build_pairing_parser(subparsers, cmd_pairing=cmd_pairing)
-    build_skills_parser(subparsers, cmd_skills=cmd_skills)
+    build_skills_parser(subparsers, cmd_skills=cmd_skills,
+                        cmd_skills_adaptive=cmd_skills_adaptive)
     build_bundles_parser(subparsers)
     build_plugins_parser(subparsers, cmd_plugins=cmd_plugins)
 

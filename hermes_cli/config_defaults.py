@@ -1887,6 +1887,19 @@ DEFAULT_CONFIG = {
     # Execution-integrity guard (agent/integrity): screens consequential tool calls (remote
     # writes, power, network, storage, service, identity, repo) at the tool boundary, using
     # procedure cards and fresh observations. Read it with `hermes integrity status`.
+    "upstream": {
+        # RUSIE (Release 3). mode "off" keeps behaviour identical to today: no scan,
+        # no ledger writes, no sub-agents. "monitor" scans and classifies read-only.
+        "mode": "off",
+        "repositories": ["NousResearch/hermes-agent"],
+        "interval_hours": 6,
+        "max_agents": 8,
+        "batch_max_features": 5,
+        "batch_max_lines": 1500,
+        # false = scan, classify and prepare automatically; integration into
+        # upstream/selective-integration only runs when true.
+        "auto_integrate": False,
+    },
     "integrity": {
         # off    = guard unloaded (consequential calls are unsupervised);
         # shadow = evaluate and record every decision but never block;

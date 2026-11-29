@@ -944,6 +944,44 @@ def _memory_turn_start_and_prefetch(
     return ext_prefetch_cache
 
 
+def _append_adaptive_skill_context(
+    agent: Any, original_user_message: Any, plugin_user_context: str,
+) -> str:
+    """Append the adaptive controller's fenced skill context for this turn.
+
+    Release 2 (Phase 16). Append-only at the turn boundary, exactly like the other
+    user-message injections, so the prompt cache is never invalidated. With
+    ``skills.adaptive.mode: off`` (the default) the session is inert and this
+    returns ``plugin_user_context`` unchanged, byte for byte.
+
+    The fenced text is *untrusted content*: it can never grant tools, approvals or
+    scope (I-16) — the execution guard decides what runs.
+    """
+    try:
+        from agent.adaptive_skills import open_session
+    except Exception:
+        return plugin_user_context
+    try:
+        session = getattr(agent, "_adaptive_session", None)
+        if session is None:
+            session = open_session(
+                str(getattr(agent, "session_id", "") or "session"),
+                context=str(getattr(agent, "platform", "") or "cli"),
+            )
+            agent._adaptive_session = session
+        if not getattr(session, "enabled", False):
+            return plugin_user_context
+        turn_text = _memory_query_text(original_user_message)
+        result = session.begin_turn(turn_text)
+        injection = getattr(result, "injection_text", "") or ""
+        if not injection:
+            return plugin_user_context
+        return (plugin_user_context + "\n\n" + injection) if plugin_user_context else injection
+    except Exception:
+        logger.debug("adaptive skill context unavailable", exc_info=True)
+        return plugin_user_context
+
+
 def _stamp_api_content_sidecar(
     agent: Any, messages: List[Any], current_turn_user_idx: int, ext_prefetch_cache: str,
     plugin_user_context: str, *, preflight_compressed: bool,
@@ -1190,6 +1228,9 @@ def build_turn_context(
     )
     plugin_user_context = _merge_gateway_notes(
         agent, messages, current_turn_user_idx, plugin_user_context
+    )
+    plugin_user_context = _append_adaptive_skill_context(
+        agent, original_user_message, plugin_user_context
     )
 
     _bind_interrupt_scope(agent, ra)
