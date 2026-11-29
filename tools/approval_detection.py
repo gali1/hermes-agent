@@ -492,6 +492,41 @@ DANGEROUS_PATTERNS = [
 
 
 DANGEROUS_PATTERNS_COMPILED = [(re.compile(p, _RE_FLAGS), d) for p, d in DANGEROUS_PATTERNS]
+
+# Infrastructure mutations: hypervisor / VM config / firewall / network state.
+# Read-only forms (get.config, list, get, show, cat, grep, -sr) are deliberately NOT matched.
+# A recognized mutation is not merely "dangerous": it is reviewed by a human in EVERY approval
+# mode (see tools/approval.py ``check_all_command_guards``), because a command-only reviewer
+# cannot see EVC/VM/firewall state and a recalled fix is not evidence about the live system.
+INFRA_MUTATION_PATTERNS = [
+    # .vmx edits: sed/perl in place, tee, or a redirect into the file, either order.
+    (r'\.vmx\b[^|;&]*\b(sed\s+-i|perl\s+-i|tee)\b|\b(sed\s+-i|perl\s+-i)\b[^|;&]*\.vmx\b|>>?\s*\S*\.vmx\b|\btee\s+(?:-\S+\s+)*\S*\.vmx\b',
+     "edit of a VMware .vmx file"),
+    # ESXi VM state: power/snapshot/destroy/reload via vim-cmd.
+    (r'\bvim-cmd\s+\S*\b(power\.(on|off|shutdown|reboot|reset)|snapshot\.(revert|remove|removeall)|destroy|unregister|reload)\b',
+     "ESXi vim-cmd VM state change"),
+    # esxcli configuration writes; any list/get in the same segment keeps it read-only.
+    (r'\besxcli\b(?![^|;&]*\b(?:list|get|show)\b)[^|;&]*\b(set|add|remove|reset)\b',
+     "ESXi esxcli configuration change"),
+    # govc: vm/snapshot/cluster/host mutations.
+    (r'\bgovc\s+(vm\.(change|power|destroy|upgrade)|snapshot\.(revert|remove)|cluster\.change|host\.)',
+     "vSphere govc configuration change"),
+    # PowerCLI verb-noun cmdlets, including inside a quoted ssh/bash payload.
+    (r'\b(?:set|remove|stop|restart|new|move|suspend)-vm[a-z0-9]*\b', "PowerCLI VM change"),
+    (r'\bpfctl\s+-(d|e|f|F)\b', "pfSense/pf firewall change"),
+    (r'\bconfigctl\b|\bpfSsh\.php\b', "pfSense configuration change"),
+    # pfSense config.xml rewrites, either order.
+    (r'(?:/conf/config\.xml\b[^|;&]*\b(sed\s+-i|tee|>>?)|(?:sed\s+-i|perl\s+-i|tee)\b[^|;&]*/conf/config\.xml\b|>>?\s*\S*/conf/config\.xml\b)',
+     "edit of pfSense config.xml"),
+]
+# Flags are preserved by _lower_preserving_flags, and -F/-f both mean "flush/load rules".
+_INFRA_FLAGS = re.IGNORECASE | re.DOTALL
+INFRA_MUTATION_PATTERNS_COMPILED = [(re.compile(p, _INFRA_FLAGS), d) for p, d in INFRA_MUTATION_PATTERNS]
+# Cheap gate before the (relatively costly) variant scan: every pattern above needs one of these
+# substrings somewhere in the command, so an ordinary command returns immediately.
+_INFRA_PREFILTER_TOKENS = (
+    ".vmx", "vim-cmd", "esxcli", "govc", "-vm", "pfctl", "configctl", "pfssh", "config.xml",
+)
 # Dynamic-word rules look for glob/brace characters, which are ordinary data inside quotes
 # (`find . -name 'log-del*'`), so they scan the quote-masked variant like the positionless hardline rules.
 _QUOTE_MASKED_DANGEROUS_DESCRIPTIONS = frozenset({
@@ -1579,3 +1614,38 @@ def detect_dangerous_command(command: str) -> tuple:
     if _is_shell_token_spliced_gateway_lifecycle(command):
         return (True, _GATEWAY_LIFECYCLE_SPLICE_DESCRIPTION, _GATEWAY_LIFECYCLE_SPLICE_DESCRIPTION)
     return (False, None, None)
+
+
+def detect_infra_mutation(command: str) -> tuple:
+    """``(is_infra_mutation, description)`` for hypervisor / VM / firewall state changes.
+
+    Scans the same variants as :func:`detect_dangerous_command`, so ``ssh host "<payload>"``,
+    ``bash -c '...'``, ``sudo`` and other wrapper/quoted payloads are covered. Read-only
+    forms (``get.config``, ``list``, ``-sr``) return ``(False, None)``.
+    """
+    if not command:
+        return (False, None)
+    if _command_parser_limit_exceeded(command):
+        return (False, None)
+    # Cheap prefilter: the full variant scan is not free and this runs on every terminal call.
+    lowered_raw = command.lower()
+    if not any(token in lowered_raw for token in _INFRA_PREFILTER_TOKENS):
+        return (False, None)
+    for command_variant in _command_detection_variants(command):
+        command_lower = _lower_preserving_flags(command_variant)
+        for pattern_re, description in INFRA_MUTATION_PATTERNS_COMPILED:
+            if pattern_re.search(command_variant) or pattern_re.search(command_lower):
+                return (True, description)
+        masked = _lower_preserving_flags(_mask_quoted_prose(command_variant))
+        for pattern_re, description in INFRA_MUTATION_PATTERNS_COMPILED:
+            # Second pass over quote-masked text so `vim-cmd "power.off"`-style splicing is seen
+            # without letting quoted prose in an unrelated command trip the table.
+            if pattern_re.search(masked):
+                return (True, description)
+        # Undo quote masking for the common `ssh host "vim-cmd ..."` shape: the payload words are
+        # inside quotes, so the masked variant is what a quoted payload looks like unquoted.
+        unquoted = command_variant.replace('"', " ").replace("'", " ")
+        for pattern_re, description in INFRA_MUTATION_PATTERNS_COMPILED:
+            if pattern_re.search(unquoted):
+                return (True, description)
+    return (False, None)

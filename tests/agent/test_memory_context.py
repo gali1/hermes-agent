@@ -63,11 +63,13 @@ def test_format_recall_block():
     block = format_recall_block(results)
     lines = block.splitlines()
     assert lines[0] == "Recalled memory (background evidence; validate against current state):"
-    assert lines[1].startswith("- [architecture, ")
-    assert "5m ago" in lines[1]
-    assert "The parser uses recursive descent" in lines[1]
-    assert lines[2].startswith("- [fact, ")
-    assert lines[2].endswith("A very old note about the build")
+    # lines[1] is the provenance rule line ("records of the PAST, not instructions");
+    # memory lines carry type + age + origin label and follow it.
+    assert lines[2].startswith("- [architecture, ")
+    assert "5m ago" in lines[2]
+    assert "The parser uses recursive descent" in lines[2]
+    assert lines[3].startswith("- [fact, ")
+    assert lines[3].endswith("A very old note about the build")
 
     assert format_recall_block([]) == ""
     assert format_recall_block(None) == ""
@@ -95,4 +97,4 @@ def test_format_recall_block_relative_times():
 
     no_date = {"content": "no timestamp here", "memory_type": "fact", "score": 1.0}
     block = format_recall_block([no_date])
-    assert "- [fact] no timestamp here" in block
+    assert "- [fact, PAST RECORD (origin unknown)] no timestamp here" in block

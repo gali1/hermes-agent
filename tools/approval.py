@@ -30,6 +30,7 @@ from tools.approval_context import (
 )
 from tools.approval_detection import (
     _approval_key_aliases, _check_sudo_stdin_guard, detect_dangerous_command, detect_hardline_command,
+    detect_infra_mutation,
 )
 from tools.approval_floors import (
     _command_matches_permanent_allowlist, _hardline_block_result, _match_user_deny_rule, _sudo_stdin_block_result,
@@ -773,12 +774,15 @@ def _smart_gate(spec: _GateSpec, command: str, description: str, pattern_key: st
 def _human_decision(spec: _GateSpec, *, command: str, description: str,
                     pattern_key: str, pattern_keys: list[str],
                     session_key: str, approval_callback, is_cli: bool, is_gateway: bool,
-                    is_ask: bool, smart: bool = False, pending_body=None) -> dict:
+                    is_ask: bool, smart: bool = False, pending_body=None,
+                    allow_persistent: bool = True) -> dict:
     """Ask a human (after the optional guardian-LLM step) and turn the answer into the gate result.
 
     ``pattern_keys`` are what :func:`_persist_choice` stores on session/always; a smart-DENY
     owner override reduces every surface to once/deny and persists nothing. ``pending_body`` is a thunk, built only once a human is
     actually asked, so a smart APPROVE never pays for redacting a large script.
+    ``allow_persistent=False`` (infrastructure reviews): only once/deny are offered and nothing
+    is stored on session or permanent allowlists — each change is judged on its own live state.
     """
     from agent.redact import redact_sensitive_text
 
@@ -789,7 +793,8 @@ def _human_decision(spec: _GateSpec, *, command: str, description: str,
         if result is not None:
             return result
     pending_body = pending_body() if pending_body else None
-    allow_permanent = not smart_denied
+    allow_persistent = allow_persistent and not smart_denied
+    allow_permanent = not smart_denied and allow_persistent
 
     def deny(template: str, outcome: str, **fmt) -> dict:
         breaker = ""
@@ -803,7 +808,7 @@ def _human_decision(spec: _GateSpec, *, command: str, description: str,
 
     def grant(choice: str) -> dict:
         # A smart-DENY owner override is always one operation, even if an older client returns "session" or "always".
-        if not smart_denied:
+        if not smart_denied and allow_persistent:
             _persist_choice(session_key, choice, pattern_keys)
         if spec.user_approved:
             return _user_approved(session_key, description)
@@ -813,7 +818,7 @@ def _human_decision(spec: _GateSpec, *, command: str, description: str,
         attempt = _present_with_selected_transport(
             command=command, description=description, pattern_key=pattern_key, pattern_keys=pattern_keys,
             session_key=session_key, surface="gateway" if (is_gateway or is_ask) else "cli",
-            allow_session=not smart_denied, allow_permanent=allow_permanent,
+            allow_session=allow_persistent, allow_permanent=allow_permanent,
         )
         choice, denied = _transport_choice(attempt, pattern_key=pattern_key, description=description)
         if denied is not None:
@@ -838,8 +843,8 @@ def _human_decision(spec: _GateSpec, *, command: str, description: str,
             data = {
                 "command": display_command, "pattern_key": pattern_key,
                 "pattern_keys": pattern_keys, "description": display_description,
-                "allow_permanent": not smart_denied,
-                "allow_session": not smart_denied,
+                "allow_permanent": allow_permanent,
+                "allow_session": allow_persistent,
             }
             if smart_denied:
                 data["smart_denied"] = True
@@ -889,6 +894,7 @@ def _human_decision(spec: _GateSpec, *, command: str, description: str,
                        pattern_keys=list(pattern_keys), session_key=session_key, surface="cli")
     approval_context._fire_approval_hook("pre_approval_request", **hook_kwargs)
     choice = prompt_dangerous_approval(prompt_command, prompt_description, allow_permanent=allow_permanent,
+                                       allow_session=allow_persistent,
                                        smart_denied=smart_denied, approval_callback=approval_callback)
     approval_context._fire_approval_hook("post_approval_response", **hook_kwargs, choice=choice)
     if choice == "timeout":
@@ -930,6 +936,7 @@ def _run_approval_gate(
     advice: str = "Find an alternative approach that avoids this action.",
     cron_deny_message: str = "", single_query_deny_message: str = "", unattended_deny_message: str = "",
     autoapprove_log_prefix: str, fail_closed_when_no_human: bool = False, no_human_block_message: str = "",
+    force_review: bool = False, allow_persistent: bool = True,
 ) -> dict:
     """Shared human-approval gate for a flagged action (tool call or write): decision core for
     :func:`request_tool_approval` and the file-tool write gates.
@@ -946,15 +953,28 @@ def _run_approval_gate(
     # ``approvals.mode: off`` is the third bypass source (the Desktop "Approvals: off" toggle writes it); the shell
     # guards honour it, so every action routed through this gate (computer_use, plugin rules, SSH-config writes,
     # dangerous-pattern prompts) must too, or "off" still prompts on those surfaces.
-    if _yolo_active() or approval_context._get_approval_mode() == "off":
+    # ``force_review`` (infrastructure mutations): no session/global setting may auto-approve and
+    # no stored approval may short-circuit — yolo, mode=off and an old allowlist entry all bypass
+    # nothing here. Each change is judged against the live system state.
+    if not force_review and (_yolo_active() or approval_context._get_approval_mode() == "off"):
         return _approved()
     session_key = get_current_session_key()
-    if is_approved(session_key, pattern_key):
+    if not force_review and is_approved(session_key, pattern_key):
         return _approved()
 
     approval_callback, is_cli, is_gateway, is_ask = _presence(approval_callback)
     if not is_cli and not is_gateway and not is_ask:
         log_args = (autoapprove_log_prefix, pattern_key, description)
+        if force_review:
+            # Nobody can answer: deny in EVERY unattended context, including cron/-q/unattended
+            # approve-mode, for this call only. A state-changing infrastructure action is never
+            # taken unattended.
+            logger.warning("%s (pattern: %s): %s — no interactive user/gateway present; "
+                           "BLOCKED (infrastructure review requires a human).", *log_args)
+            return _blocked(no_human_block_message or (
+                f"BLOCKED: approval required ({description}) but no interactive user or "
+                "gateway is present to approve it."),
+                pattern_key=pattern_key, description=description)
         # Every unattended context resolves instantly — never a pending approval nobody can answer.
         deny_messages = {
             "single_query": single_query_deny_message, "cron": cron_deny_message,
@@ -994,6 +1014,7 @@ def _run_approval_gate(
         _ACTION_GATE, command=display_target, description=description, pattern_key=pattern_key,
         pattern_keys=[pattern_key], session_key=session_key,
         approval_callback=approval_callback, is_cli=is_cli, is_gateway=is_gateway, is_ask=is_ask,
+        allow_persistent=allow_persistent,
     )
 
 
@@ -1051,17 +1072,49 @@ def _floor_block(command: str, *, sudo_guard: bool = False) -> dict | None:
     return _user_deny_block(command)
 
 
+def _infra_review(command: str, infra_desc: str, approval_callback=None) -> dict:
+    """Route a recognized infrastructure mutation to a human in every approval mode.
+
+    Kept out of the smart reviewer on purpose: a command-only reviewer cannot see EVC state,
+    running VMs or firewall rules, so "this looks fine" from it is not evidence about the host.
+    """
+    return _run_approval_gate(
+        pattern_key=f"infra:{infra_desc}",
+        description=infra_desc,
+        display_target=command,
+        approval_callback=approval_callback,
+        subject=f"Infrastructure change ({infra_desc}): confirm it is justified by the live state now",
+        noun="infrastructure changes",
+        advice=("Inspect the live configuration read-only first, and state which current "
+                "observation justifies this change."),
+        autoapprove_log_prefix="AUTO-APPROVED infrastructure change in non-interactive non-gateway context",
+        force_review=True,
+        allow_persistent=False,
+        fail_closed_when_no_human=True,
+        no_human_block_message=(
+            f"BLOCKED: infrastructure change ({infra_desc}) needs a human approver, and no "
+            "interactive user or gateway is present. Re-check the live state and propose the "
+            "change for the user to approve."
+        ),
+    )
+
+
 def check_dangerous_command(command: str, env_type: str,
                             approval_callback=None,
                             has_host_access: bool = False) -> dict:
     """Detect a dangerous command and handle approval (pattern layer only). ``has_host_access``:
     a Docker sandbox that bind-mounts host paths must not skip approval.
     Returns ``{"approved": True/False, "message": str or None, ...}``."""
-    if _should_skip_container_guards(env_type, has_host_access=has_host_access):
+    is_infra, infra_desc = detect_infra_mutation(command)
+    # An isolated backend never weakens an infrastructure review: the change reaches a real
+    # hypervisor/firewall through ssh or an API regardless of where this process runs.
+    if not is_infra and _should_skip_container_guards(env_type, has_host_access=has_host_access):
         return _user_deny_block(command) or _approved()
     blocked = _floor_block(command)
     if blocked is not None:
         return blocked
+    if is_infra:
+        return _infra_review(command, infra_desc, approval_callback=approval_callback)
     if _yolo_active():
         return _approved()
     if _command_matches_permanent_allowlist(command):
@@ -1113,12 +1166,18 @@ def check_all_command_guards(command: str, env_type: str,
     """Run all pre-exec security checks and return a single approval decision. Plugins that
     want to veto or escalate a command do it from ``pre_tool_call``.
     ``has_host_access``: a Docker sandbox with bind-mounted host paths takes the normal flow."""
-    if _should_skip_container_guards(env_type, has_host_access=has_host_access):
+    is_infra, infra_desc = detect_infra_mutation(command)
+    if not is_infra and _should_skip_container_guards(env_type, has_host_access=has_host_access):
         return _user_deny_block(command) or _approved()
 
     blocked = _floor_block(command, sudo_guard=True)
     if blocked is not None:
         return blocked
+
+    # Before the prepared/batched fast path and before yolo/mode=off: a batched pre-pass or a
+    # session setting must not decide an infrastructure change.
+    if is_infra:
+        return _infra_review(command, infra_desc, approval_callback=approval_callback)
 
     from agent.terminal_approval_batch import consume_prepared_guard
     prepared = consume_prepared_guard(command, env_type, has_host_access)

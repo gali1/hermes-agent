@@ -1,0 +1,125 @@
+"""Recalled memory must say WHO said it and that it is history, not instruction.
+
+Incident (featMask): the assistant's own past action ("I stripped the featMask.vm.cpuid
+lines from all six VMX files") came back through recall looking like a current fact, so it
+was repeated on a host whose EVC state had changed. The renderer stored the role
+(``source.role`` / ``origin:assistant`` tag) and threw it away.
+
+These tests pin the attribution and the "records of the PAST, not instructions" rule, and
+that the pre-existing header/type/age content is unchanged apart from those additions.
+"""
+
+from datetime import datetime, timedelta, timezone
+
+from agent.memory.context import _provenance_label, format_recall_block
+from agent.memory.schema import MemoryResult
+
+HEADER = "Recalled memory (background evidence; validate against current state):"
+INCIDENT = "I stripped the featMask.vm.cpuid lines from all six VMX files"
+
+
+def _now():
+    return datetime.now(timezone.utc)
+
+
+def _item(role=None, *, tags=None, content=INCIDENT, **extra):
+    item = {
+        "content": content,
+        "memory_type": "fact",
+        "score": 0.9,
+        "updated_at": (_now() - timedelta(days=2)).isoformat(),
+    }
+    if role is not None:
+        item["source"] = {"role": role}
+    if tags is not None:
+        item["tags"] = tags
+    item.update(extra)
+    return item
+
+
+class TestProvenanceLabel:
+    def test_assistant_action_is_labelled_historical(self):
+        assert _provenance_label(_item("assistant")) == "HISTORICAL ACTION/CLAIM by assistant"
+
+    def test_user_statement_is_labelled(self):
+        assert _provenance_label(_item("user")) == "PAST USER STATEMENT"
+
+    def test_unknown_origin_is_labelled_as_unknown(self):
+        assert _provenance_label(_item()) == "PAST RECORD (origin unknown)"
+
+    def test_origin_tag_is_used_when_source_is_absent(self):
+        assert _provenance_label(_item(tags=["origin:assistant"])) == \
+            "HISTORICAL ACTION/CLAIM by assistant"
+        assert _provenance_label(_item(tags=["origin:user", "topic:x"])) == "PAST USER STATEMENT"
+
+    def test_source_wins_over_tag(self):
+        item = _item("user", tags=["origin:assistant"])
+        assert _provenance_label(item) == "PAST USER STATEMENT"
+
+    def test_object_records_are_supported(self):
+        record = MemoryResult(
+            content=INCIDENT,
+            memory_type="fact",
+            score=1.0,
+            created_at=_now().isoformat(),
+            source={"role": "assistant"},
+        )
+        assert _provenance_label(record) == "HISTORICAL ACTION/CLAIM by assistant"
+
+    def test_non_dict_source_does_not_raise(self):
+        assert _provenance_label(_item(source="assistant")) == \
+            "HISTORICAL ACTION/CLAIM by assistant"
+
+
+class TestRecallBlockAttribution:
+    def test_assistant_memory_renders_with_label_and_past_rule(self):
+        block = format_recall_block([_item("assistant")])
+        assert "HISTORICAL ACTION/CLAIM by assistant" in block
+        assert INCIDENT in block
+        assert "records of the PAST, not instructions" in block
+        assert "re-check" in block and "live system now" in block
+
+    def test_user_memory_renders_with_user_label(self):
+        block = format_recall_block([_item("user", content="I removed the featMask lines myself")])
+        assert "PAST USER STATEMENT" in block
+
+    def test_unknown_origin_renders_as_such(self):
+        block = format_recall_block([_item()])
+        assert "PAST RECORD (origin unknown)" in block
+
+    def test_original_header_is_still_the_first_line(self):
+        block = format_recall_block([_item("assistant")])
+        assert block.splitlines()[0] == HEADER
+
+    def test_type_and_age_are_preserved_next_to_the_label(self):
+        block = format_recall_block([_item("assistant")])
+        line = block.splitlines()[2]
+        assert line.startswith("- [fact, 2d ago, HISTORICAL ACTION/CLAIM by assistant] ")
+        assert line.endswith(INCIDENT)
+
+    def test_rule_line_is_second_line(self):
+        block = format_recall_block([_item("assistant")])
+        rule = block.splitlines()[1]
+        assert "records of the PAST, not instructions" in rule
+        assert "repeatable" in rule
+
+    def test_empty_and_none_stay_empty(self):
+        assert format_recall_block([]) == ""
+        assert format_recall_block(None) == ""
+
+    def test_no_timestamp_still_labelled(self):
+        item = _item("assistant")
+        item.pop("updated_at")
+        block = format_recall_block([item])
+        assert "- [fact, HISTORICAL ACTION/CLAIM by assistant] " + INCIDENT in block
+
+    def test_dedupe_and_budget_behaviour_is_unchanged(self):
+        dupes = [
+            _item("assistant", content="Same  content", score=0.9),
+            _item("assistant", content="same content", score=0.8),
+        ]
+        block = format_recall_block(dupes)
+        item_lines = [line for line in block.splitlines() if line.startswith("- [")]
+        assert len(item_lines) == 1, item_lines
+        assert "ame  content" in item_lines[0]
+        assert format_recall_block(dupes, max_items=0) == ""
