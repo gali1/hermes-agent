@@ -50,7 +50,7 @@ def redact(text: str) -> str:
         from agent.redact import redact_sensitive_text
 
         return redact_sensitive_text(text or "", force=True)
-    except Exception:  # pragma: no cover - redact is optional at import time
+    except Exception:  # pragma: no cover - redact is optional at import time  # health: allow BLE001 -- upstream data is untrusted; degrade one item, never crash the scan
         return text or ""
 
 

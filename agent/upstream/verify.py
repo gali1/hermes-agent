@@ -185,7 +185,7 @@ class Verifier:
                 result.checks.append(CheckResult(
                     "config", "pass" if outcome.returncode == 0 else "fail",
                     (outcome.stderr or outcome.stdout)[-300:]))
-            except Exception as exc:
+            except Exception as exc:  # health: allow BLE001 -- upstream data is untrusted; degrade one item, never crash the scan
                 result.checks.append(CheckResult("config", "not-run", str(exc)))
         else:
             result.checks.append(CheckResult("config", "not-run",

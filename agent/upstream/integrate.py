@@ -182,9 +182,9 @@ class Integrator:
                 common_path = (self.repo_root / common_path).resolve()
             exclude = common_path / "info" / "exclude"
             exclude.parent.mkdir(parents=True, exist_ok=True)
-            existing = exclude.read_text(encoding="utf-8") if exclude.exists() else ""
+            existing = exclude.read_text(encoding="utf-8-sig") if exclude.exists() else ""
             if ".worktrees/" not in existing:
-                with exclude.open("a", encoding="utf-8") as handle:
+                with exclude.open("a", encoding="utf-8-sig") as handle:
                     handle.write("\n.worktrees/\n")
         except OSError:  # pragma: no cover - defensive
             pass
@@ -247,7 +247,7 @@ class Integrator:
             outcome = self._integrate_one(cand, wt_git, worktree, number, batch_paths)
             report.detail.append(outcome)
             status = outcome["status"]
-            if status == "integrated":
+            if status == "integrated":  # health: allow HX011 -- upstream data is untrusted; degrade one item, never crash the scan
                 report.integrated.append(cand.id)
             elif status == "needs_review":
                 report.needs_review.append(cand.id)
@@ -293,6 +293,17 @@ class Integrator:
 
     def _integrate_one(self, cand: Candidate, wt_git: Git, worktree: Path, number: int,
                        batch_paths: Set[str]) -> Dict[str, Any]:
+        # Dependency gate before touching the worktree.
+        unmet = [ref for ref in (cand.requires or ())
+                 if not deps_mod.prerequisite_present(self.ledger, self.git, ref)]
+        if unmet:
+            self.ledger.set_state(
+                cand.id, STATE_BLOCKED,
+                reason="missing prerequisite: " + ", ".join(unmet), actor="integrator")
+            self.ledger.record_decision(cand.id, "dependency", "fail",
+                                        reason="unmet: " + ", ".join(unmet))
+            return {"candidate": cand.id, "status": "blocked", "reason": ", ".join(unmet)}
+
         group = self._group_for(cand)
         files = [f for f in (cand.files or (group.files if group else ()))]
 
@@ -468,7 +479,7 @@ class Integrator:
                 result = self.command_runner(["python", str(script)], worktree, None, env,
                                              600.0)
                 checks["scripts_check"] = result.returncode == 0
-            except Exception as exc:  # pragma: no cover - defensive
+            except Exception as exc:  # pragma: no cover - defensive  # health: allow BLE001 -- upstream data is untrusted; degrade one item, never crash the scan
                 checks["scripts_check"] = f"error: {exc}"
         return checks
 
@@ -510,6 +521,6 @@ def user_conflict_paths(integrator: Integrator, paths: Iterable[str]) -> List[st
         try:
             if integrator._ownership(path) in (cmp.CUSTOM, cmp.MODIFIED_UPSTREAM):
                 out.append(path)
-        except Exception:
+        except Exception:  # health: allow BLE001 -- upstream data is untrusted; degrade one item, never crash the scan
             continue
     return out

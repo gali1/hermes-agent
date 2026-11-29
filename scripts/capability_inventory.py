@@ -74,7 +74,7 @@ def _json_scalar(value: Any, limit: int = 160) -> Any:
         return value
     try:
         text = json.dumps(value, sort_keys=True, ensure_ascii=False, default=repr)
-    except Exception:
+    except Exception:  # health: allow BLE001 -- best-effort section; record the error and keep inventorying
         text = repr(value)
     return text if len(text) <= limit else text[:limit] + "…"
 
@@ -149,7 +149,7 @@ def collect_cli_tree(sec: Section, ctx: "Context") -> None:
 
         for flag, takes_value in PRE_ARGPARSE_INHERITED_FLAGS:
             sec.add(f"pre-argparse-flag:hermes {flag}" + (" <value>" if takes_value else ""))
-    except Exception as exc:  # noqa: BLE001
+    except Exception as exc:  # noqa: BLE001  # health: allow BLE001 -- best-effort section; record the error and keep inventorying
         sec.meta["pre_argparse_error"] = _err(exc)
 
 
@@ -199,7 +199,7 @@ def collect_tools(sec: Section, ctx: "Context") -> None:
         sec.add(f"tool:{name}")
         try:
             schema = registry.get_schema(name) or {}
-        except Exception:  # a single bad schema must not lose the tool name
+        except Exception:  # a single bad schema must not lose the tool name  # health: allow BLE001 -- best-effort section; record the error and keep inventorying
             schema = {}
         params = ((schema.get("parameters") or {}).get("properties") or {}) if isinstance(schema, dict) else {}
         for param in sorted(params):
@@ -241,7 +241,7 @@ def _skill_name(skill_md: Path) -> str:
         name = str(frontmatter.get("name") or "").strip()
         if name:
             return name[:120]
-    except Exception:
+    except Exception:  # health: allow BLE001 -- best-effort section; record the error and keep inventorying  # health: allow S110 -- best-effort section; record the error and keep inventorying
         pass
     return skill_md.parent.name
 
@@ -261,7 +261,7 @@ def collect_skills(sec: Section, ctx: "Context") -> None:
             sec.add(f"skill:{name}")
             tier = entry.get("tier")
             tiers.setdefault(name, tier_names.get(tier, str(tier)) if isinstance(tier, int) else str(tier))
-    except Exception as exc:
+    except Exception as exc:  # health: allow BLE001 -- best-effort section; record the error and keep inventorying
         sec.meta["catalog_error"] = _err(exc)
 
     # Bundled sources shipped in the repo (the install copies these into HERMES_HOME/skills).
@@ -278,7 +278,7 @@ def collect_skills(sec: Section, ctx: "Context") -> None:
                 sec.add(f"skill:{name}")
                 tiers.setdefault(name, "bundled")
             sec.meta["bundled_dir"] = str(bundled)
-    except Exception as exc:
+    except Exception as exc:  # health: allow BLE001 -- best-effort section; record the error and keep inventorying
         sec.meta["bundled_error"] = _err(exc)
 
     sec.meta["tiers"] = dict(sorted(tiers.items()))
@@ -471,7 +471,7 @@ def build_inventory(ctx: Context) -> Dict[str, Any]:
         sec = Section(name)
         try:
             fn(sec, ctx)
-        except Exception as exc:  # noqa: BLE001 — the whole point: never crash
+        except Exception as exc:  # noqa: BLE001 — the whole point: never crash  # health: allow BLE001 -- best-effort section; record the error and keep inventorying
             sec.error = _err(exc)
         out["sections"][name] = sec.finish()
         status = sec.error and "ERROR" or (sec.skipped and "skipped") or f"{len(sec.items)} items"

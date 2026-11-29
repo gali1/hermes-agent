@@ -127,7 +127,7 @@ def content_hash(path: Path) -> Optional[str]:
 
 def symbols_in(path: Path) -> List[str]:
     try:
-        text = Path(path).read_text(encoding="utf-8", errors="replace")
+        text = Path(path).read_text(encoding="utf-8-sig", errors="replace")
     except OSError:
         return []
     return _SYMBOL_RE.findall(text)

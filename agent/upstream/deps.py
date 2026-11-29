@@ -75,7 +75,7 @@ class DependencyReport:
 def python_imports(path: Path) -> List[str]:
     """All modules imported by one Python file (``import x`` and ``from y import z``)."""
     try:
-        tree = ast.parse(Path(path).read_text(encoding="utf-8", errors="replace"))
+        tree = ast.parse(Path(path).read_text(encoding="utf-8-sig", errors="replace"))
     except (OSError, SyntaxError):
         return []
     mods: List[str] = []
@@ -122,7 +122,7 @@ def symbol_defined(repo_root: Path, symbol: str, *, limit_files: int = 4000) -> 
                for part in path.parts):
             continue
         try:
-            if pattern.search(path.read_text(encoding="utf-8", errors="replace")):
+            if pattern.search(path.read_text(encoding="utf-8-sig", errors="replace")):
                 return True
         except OSError:
             continue
@@ -142,7 +142,7 @@ def find_callers(repo_root: Path, symbol: str, *, exclude: Sequence[str] = (),
                                   for part in path.parts):
             continue
         try:
-            text = path.read_text(encoding="utf-8", errors="replace")
+            text = path.read_text(encoding="utf-8-sig", errors="replace")
         except OSError:
             continue
         for lineno, line in enumerate(text.splitlines(), 1):

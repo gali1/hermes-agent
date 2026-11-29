@@ -228,3 +228,26 @@ def test_capability_snapshot_detects_removals(bundle):
     assert "agent/core.py" in before
     after = [name for name in before if name != "agent/core.py"]
     assert set(before) - set(after) == {"agent/core.py"}
+
+
+def test_candidate_with_missing_prerequisite_is_blocked_before_applying(bundle, ledger):
+    sha = bundle.commit("agent/widgets/loader.py", "X = 1\n", "feat: widget (#701)")
+    bundle.fetch()
+    cid, _ = prepare(bundle, ledger, sha)
+    cand = ledger.get_candidate(cid)
+    ledger.upsert_candidate({"id": cid, "repo": cand.repo,
+                             "origin_type": cand.origin_type,
+                             "origin_ref": cand.origin_ref, "title": cand.title,
+                             "requires": ["cand-missing"]})
+    ledger.set_state(cid, "Ready", reason="ready but dependent", actor="test")
+
+    report = make_integrator(ledger, bundle).integrate_batch(
+        candidate_ids=[cid], run_tests=False)
+
+    assert report.blocked == [cid]
+    assert report.integrated == []
+    cand = ledger.get_candidate(cid)
+    assert cand.state == "Blocked (dependency)"
+    assert "cand-missing" in cand.state_reason
+    worktree = batch_worktree(bundle.local, report.number)
+    assert not (worktree / "agent/widgets/loader.py").exists()

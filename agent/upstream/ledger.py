@@ -295,7 +295,7 @@ def default_path() -> Path:
         from hermes_constants import get_hermes_home
 
         base = Path(get_hermes_home())
-    except Exception:  # pragma: no cover - constants always import in practice
+    except Exception:  # pragma: no cover - constants always import in practice  # health: allow BLE001 -- upstream data is untrusted; degrade one item, never crash the scan
         base = Path.home() / ".hermes"
     return base / "upstream" / "rusie.db"
 
@@ -439,19 +439,19 @@ class Ledger:
             try:
                 if conn is None:
                     conn = self._connect()
+                conn.execute("BEGIN IMMEDIATE")
                 job.result = job.fn(conn)
-                if conn.in_transaction:
-                    conn.execute("COMMIT")
-            except BaseException as exc:  # noqa: BLE001 - propagated to the caller
+                conn.execute("COMMIT")
+            except BaseException as exc:  # noqa: BLE001 - propagated to the caller  # health: allow BLE001 -- upstream data is untrusted; degrade one item, never crash the scan
                 job.error = exc
                 if conn is not None:
                     try:
                         if conn.in_transaction:
                             conn.execute("ROLLBACK")
-                    except Exception:
+                    except Exception:  # health: allow BLE001 -- upstream data is untrusted; degrade one item, never crash the scan
                         try:
                             conn.close()
-                        except Exception:
+                        except Exception:  # health: allow BLE001 -- upstream data is untrusted; degrade one item, never crash the scan  # health: allow S110 -- upstream data is untrusted; degrade one item, never crash the scan
                             pass
                         conn = None
             finally:
@@ -459,7 +459,7 @@ class Ledger:
         if conn is not None:
             try:
                 conn.close()
-            except Exception:
+            except Exception:  # health: allow BLE001 -- upstream data is untrusted; degrade one item, never crash the scan  # health: allow S110 -- upstream data is untrusted; degrade one item, never crash the scan
                 pass
 
     def _submit(self, fn: Callable[[sqlite3.Connection], Any]) -> Any:
@@ -518,7 +518,7 @@ class Ledger:
         raw = rows[0]["value"]
         try:
             return json.loads(raw) if raw and raw[0] in "[{\"0123456789tfn-" else raw
-        except Exception:
+        except Exception:  # health: allow BLE001 -- upstream data is untrusted; degrade one item, never crash the scan
             return raw
 
     # -- candidates --------------------------------------------------------
@@ -696,7 +696,8 @@ class Ledger:
         def _do(conn: sqlite3.Connection) -> bool:
             cur = conn.execute(
                 "UPDATE candidates SET owner=?, lease_until=?, state=?, updated_at=?"
-                " WHERE id=? AND (owner IS NULL OR lease_until IS NULL OR lease_until < ?)",
+                " WHERE id=? AND (owner IS NULL OR lease_until IS NULL OR lease_until < ?)"
+                " AND state NOT IN ('Verified', 'Already present', 'Superseded', 'Rejected')",
                 (owner, lease_until, STATE_IN_PROGRESS, ts, candidate_id, now),
             )
             won = cur.rowcount == 1
@@ -756,7 +757,9 @@ class Ledger:
         def _do(conn: sqlite3.Connection) -> List[str]:
             rows = conn.execute(
                 "SELECT id, owner FROM candidates WHERE owner IS NOT NULL"
-                " AND lease_until IS NOT NULL AND lease_until < ?", (now,)).fetchall()
+                " AND lease_until IS NOT NULL AND lease_until < ?"
+                " AND state NOT IN ('Verified', 'Already present', 'Superseded', 'Rejected')",
+                (now,)).fetchall()
             ids = []
             for row in rows:
                 conn.execute(

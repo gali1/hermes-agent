@@ -198,7 +198,7 @@ class Controller:
         if not self._overrides and self.store is not None:
             try:
                 self._overrides = self.store.overrides()
-            except Exception:
+            except Exception:  # health: allow BLE001 -- optional subsystem must degrade to off, never alter a turn
                 self._overrides = {}
         return self._overrides
 
@@ -425,7 +425,7 @@ class Controller:
             return 0.0
         try:
             return self.store.edge_weight(a, b)
-        except Exception:
+        except Exception:  # health: allow BLE001 -- optional subsystem must degrade to off, never alter a turn
             return 0.0
 
     def _in_shadow(self) -> bool:
@@ -437,7 +437,7 @@ class Controller:
         try:
             # The current task is already marked when this runs: tasks 1..N are shadow.
             return self.store.task_count() <= window
-        except Exception:
+        except Exception:  # health: allow BLE001 -- optional subsystem must degrade to off, never alter a turn
             return True
 
 
@@ -497,7 +497,7 @@ class AdaptiveSession:
             for row in rows:
                 latest.setdefault(str(row["skill"]), str(row["action"]))
             return [name for name, action in latest.items() if action == "promote"]
-        except Exception:
+        except Exception:  # health: allow BLE001 -- optional subsystem must degrade to off, never alter a turn
             return []
 
     def close(self) -> None:

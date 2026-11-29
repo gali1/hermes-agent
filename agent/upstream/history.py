@@ -114,7 +114,7 @@ def load_snapshot(ledger: Ledger, repo: str, remote: str) -> Dict[str, str]:
     if isinstance(raw, str):
         try:
             raw = json.loads(raw)
-        except Exception:
+        except Exception:  # health: allow BLE001 -- upstream data is untrusted; degrade one item, never crash the scan
             return {}
     return {str(k): str(v) for k, v in dict(raw).items()}
 

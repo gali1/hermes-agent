@@ -173,7 +173,7 @@ def _config_path() -> Optional[Path]:
         from hermes_constants import get_hermes_home
 
         return Path(get_hermes_home()) / "config.yaml"
-    except Exception:
+    except Exception:  # health: allow BLE001 -- optional subsystem must degrade to off, never alter a turn
         return None
 
 
@@ -201,7 +201,7 @@ def load_config(path: Optional[Path | str] = None, *, reload: bool = False) -> A
             import ruamel.yaml
 
             yaml = ruamel.yaml.YAML(typ="safe")
-            with open(target, "r", encoding="utf-8") as handle:
+            with open(target, "r", encoding="utf-8-sig") as handle:
                 raw = yaml.load(handle) or {}
             skills = raw.get("skills") if isinstance(raw, dict) else None
             if isinstance(skills, dict) and isinstance(skills.get("adaptive"), dict):

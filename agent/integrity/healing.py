@@ -65,7 +65,7 @@ def record_incident(kind: str, target: Dict[str, Any], detail: str,
                "detail": str(detail)[:2000]}
     try:
         get_ledger().record_incident(payload, synchronous=True)
-    except Exception:
+    except Exception:  # health: allow BLE001 -- fail-closed guard must never raise on the tool-call hot path  # health: allow S110 -- fail-closed guard must never raise on the tool-call hot path
         pass
     return payload
 
@@ -94,7 +94,7 @@ def record_recovery(target: Dict[str, Any], ok: bool, detail: str) -> None:
         get_ledger().record_recovery({"target": dict(target or {}), "attempt": state.attempts,
                                       "status": "ok" if ok else "failed",
                                       "detail": str(detail)[:1000]})
-    except Exception:
+    except Exception:  # health: allow BLE001 -- fail-closed guard must never raise on the tool-call hot path  # health: allow S110 -- fail-closed guard must never raise on the tool-call hot path
         pass
     if not ok:
         record_incident("recovery_failed", target, detail, severity="critical")

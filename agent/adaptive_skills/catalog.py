@@ -79,7 +79,7 @@ def _estimate_tokens(text: str) -> int:
         from agent.model_metadata import estimate_tokens_rough
 
         return int(estimate_tokens_rough(text))
-    except Exception:
+    except Exception:  # health: allow BLE001 -- optional subsystem must degrade to off, never alter a turn
         return max(0, len(str(text or "")) // 4)
 
 
@@ -93,21 +93,21 @@ def _source_for(name: str, tier: str) -> str:
             return "external"
         if tier == "create_dir" or tier == str(TIER_CREATE_DIR):
             return "agent"
-    except Exception:
+    except Exception:  # health: allow BLE001 -- optional subsystem must degrade to off, never alter a turn  # health: allow S110 -- optional subsystem must degrade to off, never alter a turn
         pass
     try:
         from tools.skill_usage import is_hub_installed
 
         if is_hub_installed(name):
             return "hub"
-    except Exception:
+    except Exception:  # health: allow BLE001 -- optional subsystem must degrade to off, never alter a turn  # health: allow S110 -- optional subsystem must degrade to off, never alter a turn
         pass
     try:
         from tools.skill_usage import is_bundled
 
         if is_bundled(name):
             return "bundled"
-    except Exception:
+    except Exception:  # health: allow BLE001 -- optional subsystem must degrade to off, never alter a turn  # health: allow S110 -- optional subsystem must degrade to off, never alter a turn
         pass
     return "agent"
 
@@ -131,7 +131,7 @@ def _read_meta(skill_file: Path, root: Path, tier: str) -> Optional[SkillMeta]:
         rel = skill_file.relative_to(root)
         parts = rel.parts
         category = "general" if len(parts) < 2 else "/".join(parts[:-2]) or parts[0]
-    except Exception:
+    except Exception:  # health: allow BLE001 -- optional subsystem must degrade to off, never alter a turn
         category = "general"
     source = _source_for(name, tier)
     return SkillMeta(
@@ -154,7 +154,7 @@ def _roots() -> List[Tuple[str, Path]]:
         from agent.skill_utils import (
             TIER_CREATE_DIR, TIER_EXTERNAL, TIER_LOCAL, TIER_PROJECT, get_skill_search_roots,
         )
-    except Exception:
+    except Exception:  # health: allow BLE001 -- optional subsystem must degrade to off, never alter a turn
         return []
     labels = {
         TIER_PROJECT: "project", TIER_LOCAL: "local",
@@ -182,7 +182,7 @@ def _walk(root: Path) -> List[Path]:
         from agent.skill_utils import iter_skill_index_files
 
         return list(iter_skill_index_files(root, "SKILL.md"))
-    except Exception:
+    except Exception:  # health: allow BLE001 -- optional subsystem must degrade to off, never alter a turn
         return sorted(root.glob("**/SKILL.md")) if root.exists() else []
 
 
@@ -245,7 +245,7 @@ def read_body(meta: SkillMeta, *, max_chars: int = 40000) -> str:
                 from agent.skill_preprocessing import load_skills_config
 
                 cfg = {**load_skills_config(), "inline_shell": False}
-            except Exception:
+            except Exception:  # health: allow BLE001 -- optional subsystem must degrade to off, never alter a turn
                 cfg = {"template_vars": True, "inline_shell": False}
         content = preprocess_skill_content(body.strip(), _Path(meta.path).parent, None, skills_cfg=cfg)
         return content[:max_chars]

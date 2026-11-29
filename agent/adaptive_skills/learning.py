@@ -276,8 +276,8 @@ def materialize_bundle(name: str, skills: Sequence[str], description: str = "") 
     path = bundle_path_for(bundle_name)
     if path.exists():
         try:
-            existing = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
-        except Exception:
+            existing = yaml.safe_load(path.read_text(encoding="utf-8-sig")) or {}
+        except Exception:  # health: allow BLE001 -- optional subsystem must degrade to off, never alter a turn
             existing = {}
         if str((existing or {}).get("generated_by", "")) != "adaptive":
             logger.warning("adaptive: refusing to overwrite user bundle %s", path)
@@ -290,7 +290,7 @@ def materialize_bundle(name: str, skills: Sequence[str], description: str = "") 
     if description:
         payload["description"] = description
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(yaml.safe_dump(payload, sort_keys=False, allow_unicode=True), encoding="utf-8")
+    path.write_text(yaml.safe_dump(payload, sort_keys=False, allow_unicode=True), encoding="utf-8-sig")
     try:
         scan_bundles()
     except Exception:

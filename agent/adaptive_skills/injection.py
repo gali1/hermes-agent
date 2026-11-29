@@ -36,7 +36,7 @@ def estimate_tokens(text: str) -> int:
         from agent.model_metadata import estimate_tokens_rough
 
         return int(estimate_tokens_rough(text))
-    except Exception:
+    except Exception:  # health: allow BLE001 -- optional subsystem must degrade to off, never alter a turn
         return max(0, len(str(text or "")) // 4)
 
 

@@ -107,7 +107,7 @@ def build_url(path: str, params: Optional[Mapping[str, Any]] = None) -> str:
 
 def parse_gh_headers(output: str) -> HttpResponse:
     """Parse ``gh api -i`` output (status line + headers + blank line + body)."""
-    text = output or ""
+    text = (output or "").replace("\r\n", "\n")
     head, _, body = text.partition("\n\n")
     lines = head.splitlines()
     status = 0
@@ -227,10 +227,7 @@ class Scanner:
         return _default_runner(argv, self.repo_root, None, _git_env(), 120.0)
 
     def assert_read_only(self, operation: str) -> None:
-        for verb in ("push", "create", "delete", "update", "merge", "comment"):
-            if verb in operation.lower().split():
-                raise WriteOperationRefused(
-                    f"RUSIE is read-only; refusing {operation!r}")
+        sources.ensure_read_only_request(operation)
 
     # -- git ---------------------------------------------------------------
     def fetch(self, *, remote: Optional[str] = None) -> Result:
@@ -421,6 +418,9 @@ class Scanner:
         report.rewrites = len(history.rewrites)
         report.deletions = len(history.deletions)
         tip = self.git.rev(self.branch_ref()) or ""
+        if from_sha and not self.git.rev(from_sha):
+            # The recorded cursor was rewritten away; fall back to a bounded range.
+            from_sha = self.git.rev(f"{self.branch_ref()}~1") or ""
         report.from_sha = from_sha or (self.git.rev(f"{self.branch_ref()}~1") or "")
         report.to_sha = tip
 

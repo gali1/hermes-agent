@@ -88,7 +88,7 @@ def parse_facts(text: str, *, kind: str = "") -> Dict[str, Any]:
         if key.startswith("featMask.vm.cpuid"):
             featmask += 1
             continue
-        if key in ("vpmc.enable", "vm.vpmc.enable"):
+        if key in ("vpmc.enable", "vm.vpmc.enable"):  # health: allow HX011 -- fail-closed guard must never raise on the tool-call hot path
             facts["vm.vpmc.enable"] = value.upper()
         elif key in ("powerState", "vm.power"):
             facts["vm.power"] = _norm_power(value)

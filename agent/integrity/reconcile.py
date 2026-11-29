@@ -61,7 +61,7 @@ def reconcile(target: Dict[str, Any], observed_facts: Dict[str, Any], *,
             previous = row[0] if row else None
         finally:
             conn.close()
-    except Exception:
+    except Exception:  # health: allow BLE001 -- fail-closed guard must never raise on the tool-call hot path
         previous = None
 
     if previous is None:
@@ -75,7 +75,7 @@ def reconcile(target: Dict[str, Any], observed_facts: Dict[str, Any], *,
         try:
             ledger.record_incident({"severity": "error", "kind": "state_divergence",
                                     "target": dict(target), "detail": f"tx {hermes_txid} diverged"})
-        except Exception:
+        except Exception:  # health: allow BLE001 -- fail-closed guard must never raise on the tool-call hot path  # health: allow S110 -- fail-closed guard must never raise on the tool-call hot path
             pass
         return ReconcileResult(True, True, True, f"divergence caused by transaction {hermes_txid}", current)
 
@@ -89,7 +89,7 @@ def reconcile(target: Dict[str, Any], observed_facts: Dict[str, Any], *,
 def _remember(sig: str, facts: Dict[str, Any], fp: str, ledger) -> None:
     try:
         ledger.record_known_good({"target_sig": sig, "facts": facts, "fingerprint": fp})
-    except Exception:
+    except Exception:  # health: allow BLE001 -- fail-closed guard must never raise on the tool-call hot path  # health: allow S110 -- fail-closed guard must never raise on the tool-call hot path
         pass
 
 

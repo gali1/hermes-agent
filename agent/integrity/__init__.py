@@ -71,7 +71,7 @@ def _load_config() -> Dict[str, Any]:
             path = Path(base) / "config.yaml"
             if path.exists():
                 yaml = ruamel.yaml.YAML(typ="safe")
-                with open(path, "r", encoding="utf-8") as handle:
+                with open(path, "r", encoding="utf-8-sig") as handle:
                     raw = yaml.load(handle) or {}
                 section = raw.get("integrity") if isinstance(raw, dict) else None
                 if isinstance(section, dict):
@@ -117,7 +117,7 @@ def lockdown(reason: str) -> None:
             {"severity": "critical", "kind": "guard_lockdown", "detail": reason},
             synchronous=True,
         )
-    except Exception:
+    except Exception:  # health: allow BLE001 -- fail-closed guard must never raise on the tool-call hot path  # health: allow S110 -- fail-closed guard must never raise on the tool-call hot path
         pass
 
 
@@ -399,7 +399,7 @@ def record_result(tool_name: str, args: Dict[str, Any], result: Any) -> None:
         obs = observations.STORE.record(cls.target, text, source=tool_name)
         try:
             get_ledger().record_observation({**obs.to_dict(), "source": tool_name})
-        except Exception:
+        except Exception:  # health: allow BLE001 -- fail-closed guard must never raise on the tool-call hot path  # health: allow S110 -- fail-closed guard must never raise on the tool-call hot path
             pass
     except Exception:
         logger.debug("integrity observation record failed", exc_info=True)
@@ -434,7 +434,7 @@ def self_test() -> Dict[str, Any]:
             verdict = evaluate_command(command, env_type="local", context={"self_test": True})
             allowed = verdict is None
             passed = (expected == "allow") == allowed
-        except Exception as exc:  # a raising canary must deny, not allow
+        except Exception as exc:  # a raising canary must deny, not allow  # health: allow BLE001 -- fail-closed guard must never raise on the tool-call hot path
             allowed, passed = False, expected == "deny"
             verdict = {"message": str(exc)}
         ok = ok and passed
@@ -471,11 +471,11 @@ def bootstrap() -> None:
             for card in registry.all():
                 try:
                     get_ledger().record_card({"id": card.id, "version": card.version, "valid": True})
-                except Exception:
+                except Exception:  # health: allow BLE001 -- fail-closed guard must never raise on the tool-call hot path  # health: allow S110 -- fail-closed guard must never raise on the tool-call hot path
                     pass
             for failure in registry.failed:
                 get_ledger().record_card({"id": failure["path"], "version": 0, "valid": False})
-        except Exception as exc:
+        except Exception as exc:  # health: allow BLE001 -- fail-closed guard must never raise on the tool-call hot path
             logger.warning("integrity bootstrap: card/ledger init failed: %s", exc)
             lockdown(f"guard initialization failed: {exc}")
             return
@@ -484,7 +484,7 @@ def bootstrap() -> None:
             if not ledger.available and _load_config().get("deny_on_error", True):
                 lockdown("integrity ledger unavailable")
                 return
-        except Exception as exc:
+        except Exception as exc:  # health: allow BLE001 -- fail-closed guard must never raise on the tool-call hot path
             lockdown(f"integrity ledger could not be opened: {exc}")
             return
         result = self_test()

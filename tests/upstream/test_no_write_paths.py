@@ -19,6 +19,20 @@ def package_sources():
     return sorted(PACKAGE.glob("*.py"))
 
 
+def test_scanner_refuses_a_request_that_names_a_write(ledger, tmp_path):
+    from agent.upstream.scanner import Scanner
+    from agent.upstream.sources import Source, WriteOperationRefused
+
+    scanner = Scanner(ledger, tmp_path,
+                      source=Source("upstream", "NousResearch/hermes-agent", "main"),
+                      transport=None)
+    for request in ("scan then push to main", "gh pr create for the fix",
+                    "merge into main when green", "force-push the fork"):
+        with pytest.raises(WriteOperationRefused):
+            scanner.assert_read_only(request)
+    scanner.assert_read_only("scan repos/NousResearch/hermes-agent/pulls")
+
+
 def test_package_has_sources():
     assert package_sources(), "agent/upstream must exist"
 
@@ -48,10 +62,18 @@ def test_no_constant_push_argument_is_passed_to_a_runner():
             if name not in RUNNERS:
                 continue
             for arg in node.args:
+                values = []
                 if isinstance(arg, ast.Constant) and isinstance(arg.value, str):
-                    normalised = arg.value.strip().lower()
+                    values = [arg.value]
+                elif isinstance(arg, (ast.List, ast.Tuple)):
+                    values = [el.value for el in arg.elts
+                              if isinstance(el, ast.Constant) and isinstance(el.value, str)]
+                for value in values:
+                    normalised = value.strip().lower()
                     if normalised in FORBIDDEN_EXACT:
-                        offenders.append(f"{path.name}:{node.lineno}: {arg.value!r}")
+                        offenders.append(f"{path.name}:{node.lineno}: {value!r}")
+                    if normalised in ("hermes update", "gh pr create", "git push"):
+                        offenders.append(f"{path.name}:{node.lineno}: {value!r}")
     assert not offenders, offenders
 
 

@@ -47,7 +47,7 @@ def test_fast_forward_is_an_update_not_a_rewrite(bundle, ledger):
 def test_force_push_is_detected_as_a_rewrite(bundle, ledger):
     git = Git(bundle.local)
     detect_history(ledger, git, repo=REPO, remote="upstream")
-    old = git.rev("upstream/main")
+    _old = git.rev("upstream/main")
     bundle.commit("agent/core.py", "def core():\n    return 3\n", "feat: core returns 3")
     git.run("fetch", "--prune", "upstream")
     detect_history(ledger, git, repo=REPO, remote="upstream")

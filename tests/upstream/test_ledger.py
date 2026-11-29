@@ -141,6 +141,13 @@ def test_release_clears_ownership_only_for_the_owner(ledger):
     assert ledger.get_candidate("cand-1").owner is None
 
 
+def test_claim_refuses_a_finished_candidate(ledger):
+    ledger.upsert_candidate(candidate(), state=STATE_VERIFIED)
+    assert ledger.claim("cand-1", "late-worker") is False
+    assert ledger.get_candidate("cand-1").state == STATE_VERIFIED
+    assert ledger.get_candidate("cand-1").owner is None
+
+
 def test_cached_step_runs_the_function_once(ledger):
     calls = []
 

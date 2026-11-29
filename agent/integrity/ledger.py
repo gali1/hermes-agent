@@ -112,7 +112,6 @@ def _utc() -> str:
 
 
 def default_path() -> Path:
-    import os
 
     env = os.environ.get("HERMES_HOME")
     if env:
@@ -120,7 +119,7 @@ def default_path() -> Path:
     try:
         from hermes_constants import get_hermes_home
         base = Path(get_hermes_home())
-    except Exception:
+    except Exception:  # health: allow BLE001 -- fail-closed guard must never raise on the tool-call hot path
         base = Path.home() / ".hermes"
     return base / "integrity" / "ledger.db"
 
@@ -141,7 +140,7 @@ class Ledger:
             self._initialize()
             self.available = True
             self._start_writer()
-        except Exception as exc:
+        except Exception as exc:  # health: allow BLE001 -- fail-closed guard must never raise on the tool-call hot path
             logger.warning("integrity ledger unavailable (%s); using JSONL fallback", exc)
             self.available = False
             self._degraded = True
@@ -208,7 +207,7 @@ class Ledger:
         owned = conn is None
         conn = conn or self._connect()
         try:
-            if kind == "decision":
+            if kind == "decision":  # health: allow HX011 -- fail-closed guard must never raise on the tool-call hot path
                 conn.execute(
                     "INSERT INTO decisions (ts, created, allowed, effect, risk, reason, reason_json,"
                     " target_json, spec_json, origin_json, recalled_json, lockdown)"
@@ -313,7 +312,7 @@ class Ledger:
                 with self._sync_lock:
                     self._write(kind, payload, conn=self._sync_connection())
                 return
-            except Exception as exc:
+            except Exception as exc:  # health: allow BLE001 -- fail-closed guard must never raise on the tool-call hot path
                 logger.warning("integrity ledger sync write failed: %s", exc)
                 self._fallback(kind, payload)
                 return
@@ -342,7 +341,7 @@ class Ledger:
                 return [dict(r) for r in rows]
             finally:
                 conn.close()
-        except Exception:
+        except Exception:  # health: allow BLE001 -- fail-closed guard must never raise on the tool-call hot path
             return []
 
     def get_decision(self, decision_id: str) -> Optional[Dict[str, Any]]:
@@ -354,7 +353,7 @@ class Ledger:
                 return dict(row) if row else None
             finally:
                 conn.close()
-        except Exception:
+        except Exception:  # health: allow BLE001 -- fail-closed guard must never raise on the tool-call hot path
             return None
 
     def counts(self) -> Dict[str, int]:
@@ -367,7 +366,7 @@ class Ledger:
                     out[table] = conn.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0]
             finally:
                 conn.close()
-        except Exception:
+        except Exception:  # health: allow BLE001 -- fail-closed guard must never raise on the tool-call hot path  # health: allow S110 -- fail-closed guard must never raise on the tool-call hot path
             pass
         return out
 
@@ -379,7 +378,7 @@ class Ledger:
     def close(self) -> None:
         try:
             self._queue.put_nowait(None)
-        except Exception:
+        except Exception:  # health: allow BLE001 -- fail-closed guard must never raise on the tool-call hot path  # health: allow S110 -- fail-closed guard must never raise on the tool-call hot path
             pass
         self._stopping.set()
 

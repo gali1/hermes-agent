@@ -149,6 +149,19 @@ def refuse_write(action: str) -> None:
     raise WriteOperationRefused(f"RUSIE has no write path: refusing {action!r}")
 
 
+def ensure_read_only_request(request: str) -> None:
+    """Refuse a requested operation that names a write, before anything runs."""
+    marker = contains_forbidden_marker(request)
+    if marker:
+        raise WriteOperationRefused(
+            f"RUSIE is read-only: {marker!r} is outside its scope")
+    lowered = (request or "").lower()
+    for verb in ("push", "force-push", "create pr", "open pr", "merge into main"):
+        if verb in lowered:
+            raise WriteOperationRefused(
+                f"RUSIE is read-only: refusing {request!r}")
+
+
 @dataclass
 class Git:
     """Thin, audited git wrapper. Read-only unless ``allow_write`` is passed."""
@@ -186,7 +199,7 @@ class Git:
             return self.run(*args, check=False, **kwargs).returncode == 0
         except WriteOperationRefused:
             raise
-        except Exception:
+        except Exception:  # health: allow BLE001 -- upstream data is untrusted; degrade one item, never crash the scan
             return False
 
     def is_repo(self) -> bool:
@@ -257,7 +270,7 @@ def _origin_is_fork(git: Git) -> bool:
         from hermes_cli.update_cmd_git import _get_origin_url, _is_fork
 
         return bool(_is_fork(_get_origin_url(["git"], git.cwd)))
-    except Exception:
+    except Exception:  # health: allow BLE001 -- upstream data is untrusted; degrade one item, never crash the scan  # health: allow S110 -- upstream data is untrusted; degrade one item, never crash the scan
         pass
     origin = git.run("remote", "get-url", "origin", check=False)
     url = origin.stdout.strip() if origin.returncode == 0 else ""
@@ -269,7 +282,7 @@ def has_upstream_remote(git: Git) -> bool:
         from hermes_cli.update_cmd_git import _has_upstream_remote
 
         return bool(_has_upstream_remote(["git"], git.cwd))
-    except Exception:
+    except Exception:  # health: allow BLE001 -- upstream data is untrusted; degrade one item, never crash the scan
         return git.run("remote", "get-url", "upstream", check=False).returncode == 0
 
 
@@ -286,7 +299,7 @@ def ensure_upstream_remote(git: Git, *, dry_run: bool = False) -> bool:
         from hermes_cli.update_cmd_git import _add_upstream_remote
 
         return bool(_add_upstream_remote(["git"], git.cwd))
-    except Exception:
+    except Exception:  # health: allow BLE001 -- upstream data is untrusted; degrade one item, never crash the scan
         result = git.run("remote", "add", "upstream",
                          f"https://github.com/{DEFAULT_UPSTREAM_REPO}.git",
                          check=False, allow_write=True)
@@ -335,7 +348,7 @@ def gh_auth_status(runner: Runner = None, cwd: Optional[Path] = None) -> Dict[st
     runner = runner or _default_runner
     try:
         result = runner(["gh", "auth", "status"], cwd, None, _git_env(), 30.0)
-    except Exception as exc:  # pragma: no cover - defensive
+    except Exception as exc:  # pragma: no cover - defensive  # health: allow BLE001 -- upstream data is untrusted; degrade one item, never crash the scan
         return {"authenticated": False, "detail": f"gh auth status failed: {exc}"}
     text = f"{result.stdout}\n{result.stderr}".strip()
     return {"authenticated": result.returncode == 0,

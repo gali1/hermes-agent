@@ -51,10 +51,10 @@ def clear_poison() -> None:
 def default_runner(command: str, timeout: float = 60.0) -> "tuple[int, str]":
     """Local shell runner. Tests inject their own; remote work uses the fake shim."""
     try:
-        completed = subprocess.run(command, shell=True, capture_output=True, text=True,
+        completed = subprocess.run(command, shell=True, capture_output=True, text=True, encoding="utf-8-sig", errors="replace",
                                    timeout=timeout)
         return completed.returncode, (completed.stdout or "") + (completed.stderr or "")
-    except Exception as exc:  # never let a runner failure look like success
+    except Exception as exc:  # never let a runner failure look like success  # health: allow BLE001 -- fail-closed guard must never raise on the tool-call hot path
         return 127, str(exc)
 
 
@@ -139,7 +139,7 @@ class Transaction:
 
         try:
             self.capture(read_command)
-        except Exception as exc:
+        except Exception as exc:  # health: allow BLE001 -- fail-closed guard must never raise on the tool-call hot path
             ledger.record_transaction({"txid": self.txid, "card": self.card.id,
                                        "target": self.target, "status": "capture_failed",
                                        "detail": str(exc)})

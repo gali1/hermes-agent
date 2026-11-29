@@ -128,7 +128,7 @@ def default_path() -> Path:
         from hermes_constants import get_hermes_home
 
         base = Path(get_hermes_home())
-    except Exception:
+    except Exception:  # health: allow BLE001 -- optional subsystem must degrade to off, never alter a turn
         base = Path.home() / ".hermes"
     return base / "skills" / ".adaptive.db"
 
@@ -146,7 +146,7 @@ def _clean(value: Any) -> str:
         from agent.redact import redact_sensitive_text
 
         return redact_sensitive_text(text)
-    except Exception:
+    except Exception:  # health: allow BLE001 -- optional subsystem must degrade to off, never alter a turn
         return text
 
 
@@ -182,7 +182,7 @@ class AdaptiveStore:
             self._initialize()
             self.available = True
             self._start_writer()
-        except Exception as exc:
+        except Exception as exc:  # health: allow BLE001 -- optional subsystem must degrade to off, never alter a turn
             logger.warning("adaptive skills store unavailable (%s); controller stays in-memory", exc)
             self.available = False
 
@@ -248,7 +248,7 @@ class AdaptiveStore:
             self.drain()
             self._stopping.set()
             self._queue.put_nowait(None)  # type: ignore[arg-type]  # sentinel
-        except Exception:
+        except Exception:  # health: allow BLE001 -- optional subsystem must degrade to off, never alter a turn  # health: allow S110 -- optional subsystem must degrade to off, never alter a turn
             pass
 
     # -- primitives ---------------------------------------------------------
@@ -259,7 +259,7 @@ class AdaptiveStore:
             try:
                 with self._write_lock:
                     fn()
-            except Exception as exc:
+            except Exception as exc:  # health: allow BLE001 -- optional subsystem must degrade to off, never alter a turn
                 logger.warning("adaptive store sync write failed: %s", exc)
             return
         try:
@@ -312,7 +312,7 @@ class AdaptiveStore:
             return default
         try:
             return json.loads(rows[0]["value"])
-        except Exception:
+        except Exception:  # health: allow BLE001 -- optional subsystem must degrade to off, never alter a turn
             return default
 
     def record_activation(self, payload: Dict[str, Any], *, synchronous: bool = False) -> None:

@@ -135,7 +135,7 @@ def test_diff_stat_counts_files_and_lines():
 def test_verifier_sees_only_the_work_item():
     item = WorkItem(batch=7, diff="", candidates=[{"id": "c"}],
                     test_commands=[["pytest"]])
-    verifier = Verifier.__new__(Verifier)
+    Verifier.__new__(Verifier)
     assert set(WorkItem.__dataclass_fields__) == {
         "batch", "diff", "candidates", "test_commands", "worktree", "base_ref", "files"}
     assert item.batch == 7

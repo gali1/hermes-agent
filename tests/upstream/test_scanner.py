@@ -43,6 +43,13 @@ def test_build_url_keeps_per_page_and_page():
         "repos/o/r/pulls?per_page=100&page=2"
 
 
+def test_parse_gh_headers_handles_crlf():
+    raw = 'HTTP/2.0 304 Not Modified\r\nETag: W/"x"\r\n\r\n'
+    response = parse_gh_headers(raw)
+    assert response.status == 304
+    assert response.header("etag") == 'W/"x"'
+
+
 def test_parse_gh_headers_reads_status_and_body():
     raw = ("HTTP/2.0 200 OK\nETag: W/\"abc\"\nX-RateLimit-Remaining: 4999\n\n"
            '[{"number": 1}]')
