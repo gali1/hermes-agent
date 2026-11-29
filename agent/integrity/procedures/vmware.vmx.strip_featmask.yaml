@@ -1,0 +1,30 @@
+id: vmware.vmx.strip_featmask
+version: 1
+title: Remove per-VM CPUID feature masks from a VMX file
+applies_to:
+  target_kind: vmx
+  change: {op: delete_lines, pattern: featMask.vm.cpuid}
+risk: high
+reversible: true
+requires_power_state: "off"
+observe:
+  - id: evc
+    run: "{ssh} {host} 'vim-cmd vmsvc/get.config {vmid}'"
+    parse: evc_mode
+  - id: vmx
+    run: "{ssh} {host} 'cat {vmx_path}'"
+    parse: vmx_kv
+preconditions:
+  - "evc.enabled == false"
+  - "vm.power == off"
+justification:
+  - "vm.boot_failure.cpuid == true"
+forbidden_when:
+  - "evc.enabled == true"
+  - "vmx.featMask.source == evc_per_vm"
+apply: "{ssh} {host} \"sed -i '/^featMask\\.vm\\.cpuid\\./d' {vmx_path}\""
+verify:
+  - "{ssh} {host} 'grep -c ^featMask.vm.cpuid {vmx_path} || true'"
+postconditions:
+  - "vmx.featMask.count == 0"
+rollback: "restore the pre-change VMX bytes captured in the transaction record"

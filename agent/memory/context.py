@@ -95,18 +95,25 @@ def _relative_time(value, now=None) -> str:
 
 
 def format_recall_block(results, max_items=8, max_chars=2400) -> str:
-    """Format selected memories as a plain-text block; empty input returns ""."""
+    """Format selected memories as a plain-text block; empty input returns "".
+
+    Every line carries its provenance (what kind of statement this is, who said it,
+    where and when it applied, whether it worked, and what must be true before it
+    may be repeated).  A record without provenance renders as ``UNVERIFIED`` — never
+    as a neutral fact.
+    """
     selected = select_with_budget(results, max_items=max_items, max_chars=max_chars)
     if not selected:
         return ""
 
-    lines = ["Recalled memory (background evidence; validate against current state):"]
+    from agent.memory.provenance import RECALL_HEADER, render_recall_line
+
+    lines = [RECALL_HEADER]
     for item in selected:
         memory_type = _value(item, "memory_type", "fact") or "fact"
         content = _content(item)
         age = _relative_time(_value(item, "updated_at") or _value(item, "created_at"))
-        if age:
-            lines.append(f"- [{memory_type}, {age}] {content}")
-        else:
-            lines.append(f"- [{memory_type}] {content}")
+        metadata = _value(item, "metadata") or {}
+        provenance = metadata.get("provenance") if isinstance(metadata, dict) else None
+        lines.append(render_recall_line(memory_type, content, age, provenance))
     return "\n".join(lines)

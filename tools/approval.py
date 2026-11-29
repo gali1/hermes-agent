@@ -1048,7 +1048,21 @@ def _floor_block(command: str, *, sudo_guard: bool = False) -> dict | None:
         if is_sudo_guess:
             logger.warning("Sudo stdin guard block: %s (command: %s)", sudo_guess_desc, command[:200])
             return _sudo_stdin_block_result(sudo_guess_desc)
-    return _user_deny_block(command)
+    blocked = _user_deny_block(command)
+    if blocked is not None:
+        return blocked
+    # Execution integrity guard (agent/integrity): the deterministic, effect-based
+    # check that recognises infrastructure commands the regex danger list misses.
+    # It runs here, at the same depth as the hardline floor, so no approval mode
+    # (smart/manual/off/yolo/cron) can bypass it. It fails closed internally.
+    try:
+        from agent.integrity import evaluate_command
+        return evaluate_command(command, "local")
+    except Exception:
+        # Dispatch depth (model_tools.handle_function_call) still evaluates this call
+        # and fails closed there; never turn an import problem into an allow.
+        logger.debug("integrity floor unavailable", exc_info=True)
+        return None
 
 
 def check_dangerous_command(command: str, env_type: str,
@@ -1176,6 +1190,16 @@ def check_execute_code_guard(code: str, env_type: str, has_host_access: bool = F
     """
     pattern_key = "execute_code"
     description = _EXECUTE_CODE_DESCRIPTION
+
+    # Execution integrity: a script that spawns processes or talks to a management
+    # API is a consequential action even though it never passes through terminal().
+    try:
+        from agent.integrity import evaluate_call as _integrity_evaluate
+        _decision = _integrity_evaluate("execute_code", {"code": code})
+        if not _decision.allowed:
+            return _decision.as_block_result()
+    except Exception:
+        logger.debug("integrity execute_code guard unavailable", exc_info=True)
 
     # Isolated backends already sandbox the child. vercel_sandbox has no host-bind concept so it stays always-skipped.
     if env_type == "vercel_sandbox":

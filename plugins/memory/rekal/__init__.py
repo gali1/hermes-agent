@@ -204,6 +204,12 @@ def _format_relative_time(iso_timestamp: str) -> str:
 def _format_prefetch_context(results: List[Dict[str, Any]], max_results: int) -> str:
     if not results:
         return ""
+    try:
+        from agent.memory.provenance import RECALL_HEADER, render_recall_line
+    except Exception:  # standalone plugin import — keep the old shape rather than crash
+        RECALL_HEADER = "The following is background context from long-term memory."
+        render_recall_line = None
+
     lines = []
     for item in results[:max_results]:
         content = item.get("content", "")
@@ -211,23 +217,23 @@ def _format_prefetch_context(results: List[Dict[str, Any]], max_results: int) ->
             continue
         mtype = item.get("memory_type", "fact")
         rel = _format_relative_time(item.get("updated_at", ""))
-        prefix_bits = []
-        if rel:
-            prefix_bits.append(f"[{rel}]")
+        metadata = item.get("metadata") or {}
+        provenance = metadata.get("provenance") if isinstance(metadata, dict) else None
+        if render_recall_line is not None:
+            line = render_recall_line(mtype, content, rel, provenance)
+        else:
+            line = f"- [{mtype}, {rel}] {content}" if rel else f"- [{mtype}] {content}"
+        # importance is still surfaced, but never as a substitute for provenance
         try:
             importance = float(item.get("importance", 0) or 0)
         except (TypeError, ValueError):
             importance = 0.0
         if importance >= 0.7:
-            prefix_bits.append("[important]")
-        prefix = " ".join(prefix_bits)
-        lines.append(f"- {prefix} [{mtype}] {content}".strip())
+            line = line.replace("] ", " · important] ", 1)
+        lines.append(line)
     if not lines:
         return ""
-    intro = (
-        "The following is background context from long-term memory. Use it silently when relevant. "
-        "Do not force memories into the conversation."
-    )
+    intro = RECALL_HEADER if render_recall_line is not None else "The following is background context from long-term memory."
     body = "\n".join(lines)
     return f"<mempalace_context>\n{intro}\n\n{body}\n</mempalace_context>"
 

@@ -284,6 +284,11 @@ class EnhancedMemoryBackend:
 
     def _store_candidates(self, candidates: List[Dict[str, Any]], *,
                           session_id: str = "", skip_existing: bool = False) -> int:
+        from agent.memory.provenance import (
+            TRANSIENT_KINDS,
+            classify_provenance,
+        )
+
         stored = 0
         stored_ids: List[str] = []
         for candidate in candidates or []:
@@ -292,12 +297,25 @@ class EnhancedMemoryBackend:
                 continue
             if skip_existing and self._store.has_content(content):
                 continue
+            role = str(candidate.get("role") or "assistant")
+            provenance = classify_provenance(content, role=role)
+            if provenance.kind in TRANSIENT_KINDS:
+                # A current observation / one-off instruction stops being current
+                # the moment the turn ends; persist it as history, not as "now".
+                provenance.kind = (
+                    "historical_observation"
+                    if provenance.kind == "current_observation"
+                    else "user_preference"
+                )
             result = self._store.store(
                 content,
                 memory_type=candidate.get("memory_type") or "fact",
                 scope="global",
                 session_id=session_id or self._session_id,
-                source={"type": "conversation", "session_id": session_id or self._session_id},
+                source={"type": "conversation", "session_id": session_id or self._session_id,
+                        "role": role},
+                tags=["provenance:" + provenance.kind, "origin:" + role],
+                metadata={"provenance": provenance.to_dict()},
             )
             if result.get("success"):
                 stored += 1
