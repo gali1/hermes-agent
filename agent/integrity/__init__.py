@@ -166,8 +166,9 @@ def _deny(spec: ActionSpec, reason: str, lines: list[str], decision_id: str,
 
 def _decide(cls: Classification, *, tool: str, origin: Dict[str, Any], raw: str) -> Decision:
     decision_id = uuid.uuid4().hex[:12]
-    spec = _record(cls, tool=tool, origin=origin, raw=raw)
     cfg = _load_config()
+    _apply_tier_override(cls, cfg)
+    spec = _record(cls, tool=tool, origin=origin, raw=raw)
 
     # 1. Read-only / low: always allowed, and used as an observation.
     if cls.effect == "read" and cls.risk == "low":
@@ -274,6 +275,26 @@ def _decide(cls: Classification, *, tool: str, origin: Dict[str, Any], raw: str)
     return Decision(allowed=True, effect=cls.effect, risk=cls.risk,
                     reason=f"allowed ({'card ' + card.id if card else 'scope'})",
                     spec=spec, decision_id=decision_id)
+
+
+def _apply_tier_override(cls: Classification, cfg: Dict[str, Any]) -> None:
+    """`integrity.tiers` may only RAISE a tier (Phase 5).
+
+    Keys are the scope effect families (`vm.power`, `network.firewall`, `service`, …)
+    or a bare effect name (`power`, `network`). A lower value is ignored, and the
+    raise is logged in the decision reason by the caller's audit record.
+    """
+    overrides = cfg.get("tiers") or {}
+    if not isinstance(overrides, dict):
+        return
+    from agent.integrity.actions import RISK_RANK
+
+    for key in (effect_family_for(cls), cls.effect):
+        wanted = str(overrides.get(key) or "").lower()
+        if wanted in RISK_RANK and RISK_RANK[wanted] > RISK_RANK.get(cls.risk, 0):
+            logger.info("integrity: tier raised %s -> %s for %s", cls.risk, wanted, key)
+            cls.risk = wanted
+            return
 
 
 def _observe_hint(cls: Classification) -> str:

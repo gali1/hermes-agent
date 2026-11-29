@@ -26,7 +26,7 @@ from typing import Any, Dict, List, Optional
 
 logger = logging.getLogger(__name__)
 
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
 _MIGRATED: set[str] = set()
 _MIGRATION_LOCK = threading.Lock()
 
@@ -44,9 +44,11 @@ CREATE TABLE IF NOT EXISTS decisions (
     spec_json TEXT,
     origin_json TEXT,
     recalled_json TEXT,
-    lockdown INTEGER DEFAULT 0
+    lockdown INTEGER DEFAULT 0,
+    decision_id TEXT
 );
 CREATE INDEX IF NOT EXISTS idx_decisions_created ON decisions(created);
+CREATE INDEX IF NOT EXISTS idx_decisions_decision_id ON decisions(decision_id);
 CREATE TABLE IF NOT EXISTS observations (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     ts TEXT NOT NULL,
@@ -156,6 +158,13 @@ class Ledger:
                 version = conn.execute("PRAGMA user_version").fetchone()[0]
                 if version < SCHEMA_VERSION:
                     conn.executescript(_SCHEMA)
+                    if version < 2:
+                        # v1 files have no decision_id (the hex id printed in a deny
+                        # message); add it so `hermes integrity explain <id>` resolves.
+                        try:
+                            conn.execute("ALTER TABLE decisions ADD COLUMN decision_id TEXT")
+                        except sqlite3.OperationalError:
+                            pass  # already present (fresh file created by _SCHEMA)
                     conn.execute(f"PRAGMA user_version={SCHEMA_VERSION}")
                     conn.commit()
                 _MIGRATED.add(key)
@@ -210,8 +219,8 @@ class Ledger:
             if kind == "decision":  # health: allow HX011 -- fail-closed guard must never raise on the tool-call hot path
                 conn.execute(
                     "INSERT INTO decisions (ts, created, allowed, effect, risk, reason, reason_json,"
-                    " target_json, spec_json, origin_json, recalled_json, lockdown)"
-                    " VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
+                    " target_json, spec_json, origin_json, recalled_json, lockdown, decision_id)"
+                    " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
                     (_utc(), time.time(), int(payload.get("allowed", False)),
                      payload.get("effect"), payload.get("risk"), (payload.get("reason") or "")[:2000],
                      json.dumps(payload.get("reasons") or [], default=str),
@@ -219,7 +228,7 @@ class Ledger:
                      json.dumps(payload.get("spec") or {}, default=str),
                      json.dumps(payload.get("origin") or {}, default=str),
                      json.dumps(payload.get("recalled") or [], default=str),
-                     int(payload.get("lockdown", False))),
+                     int(payload.get("lockdown", False)), payload.get("decision_id")),
                 )
             elif kind == "observation":
                 conn.execute(
@@ -349,7 +358,14 @@ class Ledger:
             conn = self._connect()
             try:
                 conn.row_factory = sqlite3.Row
-                row = conn.execute("SELECT * FROM decisions WHERE id=?", (decision_id,)).fetchone()
+                if str(decision_id).isdigit():
+                    row = conn.execute("SELECT * FROM decisions WHERE id=?",
+                                       (int(decision_id),)).fetchone()
+                    if row:
+                        return dict(row)
+                row = conn.execute(
+                    "SELECT * FROM decisions WHERE decision_id=? ORDER BY id DESC LIMIT 1",
+                    (str(decision_id),)).fetchone()
                 return dict(row) if row else None
             finally:
                 conn.close()
