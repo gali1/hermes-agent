@@ -297,6 +297,20 @@ class CLICommandsSessionToolsMixin:
             _cprint(f"  {_DIM}{_t('image.now_type_prompt', text=_remainder)}{_RST}")
 
     # ---- /tools, /profile -----------------------------------------------------------------
+    def _handle_keep_artifacts_command(self, cmd: str) -> None:
+        """In-session ``/keep-artifacts`` — never clean what this session's skills created."""
+        from agent.skill_artifacts import cleanup_enabled, keep_all_enabled, mark_keep
+
+        session_id = getattr(getattr(self, "agent", None), "session_id", None)
+        if not cleanup_enabled():
+            _cp("  Skill artifact cleanup is disabled "
+                "(skills.session_cleanup.enabled: false) — nothing would be removed.")
+            return
+        if keep_all_enabled() or mark_keep(session_id):
+            _cp(f"  Keeping skill artifacts for this session ({session_id or 'current'}).")
+        else:
+            _cp("  Could not mark this session's artifacts as kept.")
+
     def _handle_tools_command(self, cmd: str):
         """Handle /tools [list|disable|enable]. Bare shows the tool list; ``list`` shows per-toolset
         status; disable/enable save to config and reset the session so the new tool set takes

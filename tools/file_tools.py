@@ -860,6 +860,27 @@ def _whole_file_rewrite_hint(task_id: str, resolved: str | None, new_content: st
     )
 
 
+def _record_skill_artifact(handle, path) -> None:
+    """Record a successful write as a session skill artifact (no-op when cleanup is off)."""
+    try:
+        from agent.skill_artifacts import record_write
+
+        record_write(handle, path)
+    except Exception:
+        logger.debug("Could not record skill artifact", exc_info=True)
+
+
+def _begin_skill_artifact(path, session_id):
+    """Pre-write stat for the skill artifact manifest (no-op when cleanup is off)."""
+    try:
+        from agent.skill_artifacts import begin_write
+
+        return begin_write(path, session_id=session_id)
+    except Exception:
+        logger.debug("Could not begin skill artifact tracking", exc_info=True)
+        return None
+
+
 def write_file_tool(path: str, content: str, task_id: str = "default",
                     cross_profile: bool = False,
                     session_id: str | None = None) -> str:
@@ -885,6 +906,7 @@ def write_file_tool(path: str, content: str, task_id: str = "default",
         # Resolution failure falls back to the legacy unlocked path (the write
         # still proceeds; the per-task staleness check still runs).
         _resolved = _resolve_or_none(path, task_id)
+        _artifact_handle = _begin_skill_artifact(_resolved or path, session_id)
         path_to_resolved = {path: _resolved}
         with ExitStack() as _lock:
             if _resolved:
@@ -918,6 +940,7 @@ def write_file_tool(path: str, content: str, task_id: str = "default",
                     # same-task writes stay unblocked (patch_tool carries it).
                     _mark_full_write_baseline(_resolved, task_id, getattr(result, "_content_sha256", None))
                 _note_edited(task_id, [path], path_to_resolved, session_id)
+                _record_skill_artifact(_artifact_handle, _resolved or path)
         return json.dumps(result_dict, ensure_ascii=False)
     except Exception as e:
         if _is_expected_write_exception(e):
@@ -984,6 +1007,10 @@ def patch_tool(mode: str = "replace", path: str = None, old_string: str = None,
         # the same order). An unresolvable path is simply not locked.
         _path_to_resolved: dict[str, str] = {_p: _resolve_or_none(_p, task_id) for _p in _paths_to_check}
         _path_to_entry: dict[str, str] = {_p: _resolve_or_none(_p, task_id, entry=True) for _p in _entry_paths}
+        # Pre-write stat per target: a file this patch CREATES is a skill artifact candidate.
+        _artifact_handles = {
+            _p: _begin_skill_artifact(_p, session_id) for _p in _paths_to_check
+        }
         with ExitStack() as _locks:
             for _r in sorted({_r for _r in (*_path_to_resolved.values(), *_path_to_entry.values()) if _r}):
                 _locks.enter_context(file_state.lock_path(_r))
@@ -1022,6 +1049,8 @@ def patch_tool(mode: str = "replace", path: str = None, old_string: str = None,
                 if len(_resolved_modified) == 1:
                     result_dict["resolved_path"] = _resolved_modified[0]
                 _note_edited(task_id, _paths_to_check, _path_to_resolved, session_id)
+                for _p in _paths_to_check:
+                    _record_skill_artifact(_artifact_handles.get(_p), _path_to_entry.get(_p) or _path_to_resolved.get(_p) or _p)
                 _carry_full_write_baselines(task_id, _known, getattr(result, "_writes", ()), _path_to_resolved)
                 # Clear failure counters so a future miss starts a fresh count.
                 _reset_patch_failures(task_id, [_r for _r in _path_to_resolved.values() if _r])

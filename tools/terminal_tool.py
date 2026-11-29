@@ -1237,6 +1237,31 @@ def _yield_kwargs(command: str, **ctx) -> dict:
     return {"yield_handler": handler} if handler is not None else {}
 
 
+def _begin_artifact_snapshot(command: str, cwd: Any, env_type: str):
+    """Before-listing for skill artifact tracking (local backends only; never raises)."""
+    if env_type != "local":
+        return None
+    try:
+        from agent.skill_artifacts import begin_process_output_snapshot, command_scan_dirs
+
+        return begin_process_output_snapshot(command_scan_dirs(command, cwd))
+    except Exception:  # health: allow BLE001 -- tracking must never block a terminal command
+        logger.debug("Skill artifact snapshot unavailable", exc_info=True)
+        return None
+
+
+def _end_artifact_snapshot(snapshot) -> None:
+    """Record files a terminal command created while a skill was active (never raises)."""
+    if not snapshot:
+        return
+    try:
+        from agent.skill_artifacts import end_process_output_snapshot
+
+        end_process_output_snapshot(snapshot)
+    except Exception:  # health: allow BLE001 -- tracking must never alter a terminal result
+        logger.debug("Skill artifact recording failed", exc_info=True)
+
+
 def _run_foreground(
     command: str, env: Any, plan: _ExecPlan, *,
     task_id: Optional[str], session_id: Optional[str], session_key: str,
@@ -1268,11 +1293,15 @@ def _run_foreground(
             # bounded_capture: model-facing output keeps a head/tail window
             # while streaming so a verbose command can't OOM the gateway;
             # internal env.execute() consumers stay unbounded.
-            result = env.execute(
-                command, timeout=effective_timeout, cwd=command_cwd, bounded_capture=True,
-                **_yield_kwargs(command, env_type=env_type, cwd=command_cwd, effective_task_id=eff,
-                                task_id=task_id, session_key=session_key),
-            )
+            _artifact_snapshot = _begin_artifact_snapshot(command, command_cwd, env_type)
+            try:
+                result = env.execute(
+                    command, timeout=effective_timeout, cwd=command_cwd, bounded_capture=True,
+                    **_yield_kwargs(command, env_type=env_type, cwd=command_cwd, effective_task_id=eff,
+                                    task_id=task_id, session_key=session_key),
+                )
+            finally:
+                _end_artifact_snapshot(_artifact_snapshot)
             break
         except Exception as e:
             # A backend exception (e.g. an SSH connect timeout) never reached an exit status, so it

@@ -595,10 +595,42 @@ def _check_skills_hub(should_fix: bool, f: Finding) -> None:
                    ("No GITHUB_TOKEN", f"(60 req/hr rate limit — set in {_DHH}/.env for better rates)"))
 
 
+def _check_skill_cleanup(should_fix: bool, f: Finding) -> None:
+    """Session skill-artifact workspace: size, trash, last cleanup, and errors it reported."""
+    with warn_on_error("Skill artifacts", "(could not read: {e})"):
+        from agent import skill_artifacts
+
+        info = skill_artifacts.status()
+        enabled = bool(info.get("enabled"))
+        if not check_bool(
+            enabled,
+            ("Skill artifact cleanup enabled", f"({info.get('mode')} mode)"),
+            ("Skill artifact cleanup disabled",
+             "(skills.session_cleanup.enabled: false — skill scratch files are left in place)"),
+        ):
+            check_info(f"  workspace: {info.get('workspace_root')}")
+            return
+        check_info(f"  workspace: {_human_bytes(info.get('workspace_bytes'))} in "
+                   f"{len(info.get('sessions') or [])} session(s) — {info.get('workspace_root')}")
+        trash = info.get("trash") or {}
+        check_info(f"  trash: {trash.get('dirs', 0)} dir(s), {_human_bytes(trash.get('bytes'))} "
+                   f"(ttl {info.get('trash_ttl_hours')}h)")
+        last = info.get("last_cleanup")
+        if not last:
+            check_info("  last cleanup: none yet")
+            return
+        errors = last.get("errors") or []
+        if errors:
+            check_warn(f"Last skill cleanup reported {len(errors)} error(s)",
+                       f"({' ; '.join(map(str, errors))[:160]})")
+        else:
+            check_ok(f"Last skill cleanup {last.get('status')} "
+                     f"(session {last.get('session')}, moved {last.get('moved')})")
+
+
 # provider -> (checker, ImportError row, ImportError issue, label for "check failed"); every provider
 # still bundled or catalog-installed uses the generic check.
 _MEMORY_PROVIDER_CHECKS: dict = {}
-
 
 def _memory_provider_generic(name: str) -> None:
     """Generic check for every memory provider (honcho, hindsight, mem0, openviking, ...)."""

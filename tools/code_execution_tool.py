@@ -780,22 +780,52 @@ def execute_code(
         from tools.interrupt import clear_current_thread_interrupt
         clear_current_thread_interrupt()
     from hermes_cli.observability.shared_metrics_loop import record_execution_backend
+    _artifact_snapshot = None
+    try:
+        from agent.skill_artifacts import begin_process_output_snapshot
+        _artifact_snapshot = begin_process_output_snapshot()
+    except Exception as _exc:  # health: allow BLE001 -- tracking must never block execution
+        logger.debug("Skill artifact snapshot unavailable: %s", _exc)
     if env_type != "local":
-        return record_execution_backend("code", "remote", _execute_remote(code, task_id, enabled_tools, reset=bool(reset)))
+        _remote_out = _execute_remote(code, task_id, enabled_tools, reset=bool(reset))
+        try:
+            from agent.skill_artifacts import end_process_output_snapshot
+            end_process_output_snapshot(_artifact_snapshot)
+        except Exception as _exc:  # health: allow BLE001 -- tracking must never alter a result
+            logger.debug("Skill artifact recording failed: %s", _exc)
+        return record_execution_backend("code", "remote", _remote_out)
     from tools.interrupt import is_interrupted as _is_interrupted
     # Session kernels are always on locally (one interpreter per conversation); the guards above
     # already ran for this cell, and the kernel path shares env builder, RPC server and redaction.
     from tools.code_kernel import execute_in_session_kernel
     _cfg = _load_config()
     _mode = _get_execution_mode()
-    return record_execution_backend("code", "local", execute_in_session_kernel(
-        code, task_id=task_id or "", mode=_mode, child_python=_resolve_child_python(_mode),
-        child_cwd=_resolve_child_cwd(_mode, "", task_id=task_id or ""),
-        sandbox_tools=frozenset(_sandbox_tools_for(enabled_tools)),
-        timeout=_cfg.get("timeout", DEFAULT_TIMEOUT),
-        max_tool_calls=_cfg.get("max_tool_calls", DEFAULT_MAX_TOOL_CALLS),
-        reset=bool(reset), is_interrupted=_is_interrupted,
+    return record_execution_backend("code", "local", _local_code_with_artifacts(
+        _artifact_snapshot, code, task_id=task_id, enabled_tools=enabled_tools,
+        reset=bool(reset), mode=_mode, cfg=_cfg,
     ))
+
+
+def _local_code_with_artifacts(snapshot, code, *, task_id, enabled_tools, reset, mode, cfg) -> Any:
+    """Run the local session kernel, then record any files the cell created."""
+    from tools.code_kernel import execute_in_session_kernel
+    from tools.interrupt import is_interrupted as _is_interrupted
+
+    try:
+        return execute_in_session_kernel(
+            code, task_id=task_id or "", mode=mode, child_python=_resolve_child_python(mode),
+            child_cwd=_resolve_child_cwd(mode, "", task_id=task_id or ""),
+            sandbox_tools=frozenset(_sandbox_tools_for(enabled_tools)),
+            timeout=cfg.get("timeout", DEFAULT_TIMEOUT),
+            max_tool_calls=cfg.get("max_tool_calls", DEFAULT_MAX_TOOL_CALLS),
+            reset=reset, is_interrupted=_is_interrupted,
+        )
+    finally:
+        try:
+            from agent.skill_artifacts import end_process_output_snapshot
+            end_process_output_snapshot(snapshot)
+        except Exception as _exc:  # health: allow BLE001 -- tracking must never alter a result
+            logger.debug("Skill artifact recording failed: %s", _exc)
 
 
 def _kill_process_group(proc, escalate: bool = False):

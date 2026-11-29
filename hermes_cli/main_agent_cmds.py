@@ -176,6 +176,9 @@ def cmd_skills(args):
         _require_tty("skills config")
         from hermes_cli.skills_config import skills_command as skills_config_command
         skills_config_command(args)
+    elif action == "cleanup":
+        from hermes_cli.skills_cleanup_cli import skills_cleanup_command
+        return skills_cleanup_command(args)
     elif action in ("trust", "untrust"):
         _cmd_skills_trust(args)
     else:

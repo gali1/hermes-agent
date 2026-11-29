@@ -645,6 +645,9 @@ def skill_view(
         if deps_note:
             result["deps_note"] = deps_note
         _mark_background_review_read(skill_md)
+        # Loading a skill IS the activation moment for session artifact tracking.
+        from agent.skill_artifacts import note_skill_activity
+        note_skill_activity(str(skill_name))
         if frontmatter.get("compatibility"):  # agentskills.io optional fields
             result["compatibility"] = frontmatter["compatibility"]
         if isinstance(metadata, dict):

@@ -4,6 +4,18 @@ All notable changes to this project are documented here. Entries follow
 GitHub release-note style: feature, change, test, documentation and
 installation categories with a compare link per release.
 
+## Unreleased
+
+### Added
+
+- Automatic session-end cleanup of skill-generated files (`skills.session_cleanup`, off by default).
+  Skills get a per-session workspace (`${HERMES_SKILL_OUTPUT_DIR}`); files Hermes creates while a skill
+  is active are tracked in a per-session manifest and moved to a recoverable trash when the session
+  truly ends (`on_session_finalize` / `on_session_reset`), with an orphan sweep after crashes.
+  Pre-existing, modified, delivered, kept, git-tracked and protected files are never touched.
+- `hermes skills cleanup status|run|restore|purge-trash`, `/keep-artifacts`, `--keep-skill-artifacts`,
+  and a skills section in `hermes doctor`.
+
 ## 2026-10-15 — Rebased onto `main`: upstream catch-up, content compression, messaging restore (`2026-10-05-fastembed`)
 
 The branch is rebased onto `main` (`c060d225`) so it carries the full upstream

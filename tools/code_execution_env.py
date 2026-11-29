@@ -183,6 +183,17 @@ def _build_child_env(*, rpc_endpoint: str, rpc_token: str, tmpdir: str,
     if _existing_pp:
         _pp_parts.append(_existing_pp)
     child_env["PYTHONPATH"] = os.pathsep.join(_pp_parts)
+    # Per-session skill workspace (``${HERMES_SKILL_OUTPUT_DIR}``) for this turn's kernel.
+    try:
+        from agent.skill_artifacts import child_env_output_dir
+
+        _skill_out = child_env_output_dir()
+        if _skill_out:
+            child_env["HERMES_SKILL_OUTPUT_DIR"] = _skill_out
+        else:
+            child_env.pop("HERMES_SKILL_OUTPUT_DIR", None)
+    except Exception as _exc:  # health: allow BLE001 -- an optional env var must not block a spawn
+        logger.debug("Could not resolve HERMES_SKILL_OUTPUT_DIR: %s", _exc)
     return child_env
 
 
