@@ -3163,6 +3163,164 @@ def cmd_upstream(args):
     sys.exit(run_upstream_command(args))
 
 
+def _persist_adaptive_setting(key: str, value):
+    """Write one ``skills.adaptive.<key>`` value through the comment-preserving writer."""
+    from hermes_cli.config import get_config_path, read_raw_config, save_config
+
+    raw = read_raw_config() or {}
+    skills = raw.get("skills")
+    if not isinstance(skills, dict):
+        skills = {}
+        raw["skills"] = skills
+    adaptive = skills.get("adaptive")
+    if not isinstance(adaptive, dict):
+        adaptive = {}
+        skills["adaptive"] = adaptive
+    old = adaptive.get(key)
+    adaptive[key] = value
+    save_config(raw)
+    return _display_setting(old), get_config_path()
+
+
+def _display_setting(value):
+    """Render a stored setting for a confirmation line (YAML `off` arrives as False)."""
+    if value is None:
+        return "unset"
+    if isinstance(value, bool):
+        return "on" if value else "off"
+    return str(value)
+
+
+_ADAPTIVE_VALUE_FLAGS = ("--adaptive-skills", "--adaptive-skills-profile",
+                         "--adaptive-skills-max-active")
+
+
+def _argv_is_adaptive_setting_only(argv: list[str] | None = None) -> bool:
+    """True when the command line is nothing but adaptive run flags.
+
+    Such an invocation is a settings request: it must not be routed through the
+    first-run setup bootstrap (which prompts and exits) nor into a chat session.
+    """
+    tokens = list(sys.argv[1:] if argv is None else argv)
+    if not tokens:
+        return False
+    expect_value = False
+    for token in tokens:
+        if expect_value:
+            expect_value = False
+            continue
+        if token in _ADAPTIVE_VALUE_FLAGS:
+            expect_value = True
+            continue
+        if token.startswith("--adaptive-skills"):
+            continue
+        return False
+    return True
+
+
+def _apply_adaptive_flags(args):
+    """Apply and CONFIRM every ``--adaptive-skills*`` run flag.
+
+    Returns an exit code when the invocation was only a setting change (so it must
+    not fall through into a chat session), else ``None`` to continue.
+
+    Run-scoped flags (debug / report / no-parallel / learning) never write config.
+    Setting flags (mode / profile / max-active) persist, print the before → after
+    value, and stop when nothing else was asked for — `hermes --adaptive-skills auto`
+    is a request to change a setting, not to start a conversation.
+    """
+    def _given(attr: str) -> bool:
+        value = getattr(args, attr, None)
+        return value is not None and value is not False
+
+    if not any(_given(name) for name in (
+            "adaptive_skills", "adaptive_skills_profile", "adaptive_skills_max_active",
+            "adaptive_skills_debug", "adaptive_skills_report", "adaptive_skills_no_parallel",
+            "adaptive_skills_learning", "adaptive_skills_reset_learning",
+            "adaptive_skills_show_state")):
+        return None
+
+    # -- run-scoped: apply to this process only ------------------------------
+    runtime = {}
+    if getattr(args, "adaptive_skills_debug", False):
+        runtime["debug"] = True
+    if getattr(args, "adaptive_skills_no_parallel", False):
+        runtime["parallel"] = False
+    if getattr(args, "adaptive_skills_learning", False):
+        runtime["learning"] = True
+    if runtime:
+        try:
+            from agent.adaptive_skills.config import reload_config, set_runtime_overrides
+            reload_config()
+            set_runtime_overrides(**runtime)
+            shown = ", ".join(f"{k}={str(v).lower()}" for k, v in runtime.items())
+            print(f"adaptive skills: {shown} (this run only)")
+        except Exception as exc:
+            print(f"adaptive skills: could not apply {runtime}: {exc}", file=sys.stderr)
+
+    # -- one-shot actions ----------------------------------------------------
+    if getattr(args, "adaptive_skills_show_state", False):
+        from hermes_cli.subcommands.skills_adaptive import run_skills_adaptive_command
+        return run_skills_adaptive_command(argparse.Namespace(adaptive_command="status", json=False))
+
+    if getattr(args, "adaptive_skills_reset_learning", False):
+        from hermes_cli.subcommands.skills_adaptive import run_skills_adaptive_command
+        return run_skills_adaptive_command(
+            argparse.Namespace(adaptive_command="reset-learning", yes=True, json=False))
+
+    # -- persistent settings -------------------------------------------------
+    changed = False
+    try:
+        if getattr(args, "adaptive_skills", None):
+            mode = str(args.adaptive_skills).lower()
+            old, path = _persist_adaptive_setting("mode", mode)
+            print(f"skills.adaptive.mode = {mode} (was {old if old is not None else 'unset'})")
+            print(f"  saved to {path}")
+            changed = True
+        if getattr(args, "adaptive_skills_profile", None):
+            profile = str(args.adaptive_skills_profile)
+            old, path = _persist_adaptive_setting("profile", profile)
+            print(f"skills.adaptive.profile = {profile} (was {old if old is not None else 'unset'})")
+            changed = True
+        if getattr(args, "adaptive_skills_max_active", None) is not None:
+            value = int(args.adaptive_skills_max_active)
+            if value < 1:
+                print("--adaptive-skills-max-active must be >= 1", file=sys.stderr)
+                return 2
+            old, path = _persist_adaptive_setting("max_active", value)
+            print(f"skills.adaptive.max_active = {value} (was {old if old is not None else 'unset'})")
+            changed = True
+    except Exception as exc:
+        print(f"adaptive skills: could not save the setting: {exc}", file=sys.stderr)
+        return 1
+
+    # -- a settings-only invocation must not launch a session ---------------
+    bare = (getattr(args, "command", None) is None
+            and not getattr(args, "prompt", None)
+            and not getattr(args, "oneshot", None))
+    if changed and bare:
+        try:
+            from agent.adaptive_skills.config import reload_config
+            reload_config()
+        except Exception:
+            pass
+        return 0
+
+    if getattr(args, "adaptive_skills_report", False):
+        import atexit
+
+        def _report_at_exit():
+            try:
+                from hermes_cli.subcommands.skills_adaptive import run_skills_adaptive_command
+                print()
+                run_skills_adaptive_command(argparse.Namespace(adaptive_command="report", json=False))
+            except Exception:
+                pass
+        atexit.register(_report_at_exit)
+        print("adaptive skills: metrics report will print at session end")
+    return None
+
+
 def cmd_skills_adaptive(args):
     """Dispatch `hermes skills adaptive <subcmd>` (adaptive skill controller)."""
     from hermes_cli.subcommands.skills_adaptive import run_skills_adaptive_command
@@ -4529,7 +4687,7 @@ def main():
 
     _recover_update_debts_on_startup()  # owed fleet restarts, gateways a killed update paused
 
-    if _first_positional_argv() != "update":
+    if _first_positional_argv() != "update" and not _argv_is_adaptive_setting_only():
         from hermes_cli.boot_bootstrap import maybe_run_boot_bootstrap
         from pm.paths import install_root
         maybe_run_boot_bootstrap(install_root())
@@ -4547,14 +4705,19 @@ def main():
 
         logging.getLogger(__name__).debug("pm startup check failed", exc_info=True)
 
-    if _try_termux_fast_tui_launch():
-        return
-    if _try_termux_fast_cli_launch():
-        return
-    if _try_fast_serve_launch():
-        return
-    if _try_fast_chat_launch():
-        return
+    # A `--adaptive-skills*` invocation is a settings/one-shot request, never a
+    # reason to start a session: the fast-launch helpers read sys.argv themselves
+    # and would otherwise drop straight into the TUI before the flags are applied.
+    _adaptive_argv = any(a.startswith("--adaptive-skills") for a in sys.argv[1:])
+    if not _adaptive_argv:
+        if _try_termux_fast_tui_launch():
+            return
+        if _try_termux_fast_cli_launch():
+            return
+        if _try_fast_serve_launch():
+            return
+        if _try_fast_chat_launch():
+            return
 
     parser, subparsers = _build_cli_parser()
 
@@ -4580,6 +4743,12 @@ def main():
     # _YOLO_MODE_FROZEN at import; set later (inside cmd_chat) it does nothing.
     if getattr(args, "yolo", False):
         os.environ["HERMES_YOLO_MODE"] = "1"
+
+    # --adaptive-skills* : persist/apply with a confirmation, and stop when the
+    # invocation asked for nothing but the setting change.
+    _adaptive_rc = _apply_adaptive_flags(args)
+    if _adaptive_rc is not None:
+        sys.exit(_adaptive_rc)
 
     # Plugin discovery + shell hooks once, gated so introspection commands
     # (hooks list, cron list, gateway status, ...) pay no discovery cost and

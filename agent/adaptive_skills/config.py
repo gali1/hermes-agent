@@ -187,6 +187,27 @@ def _signature(path: Optional[Path]):
         return (str(path), None, None)
 
 
+#: Process-level overrides set by the ``--adaptive-skills-*`` run flags. Never
+#: persisted; cleared when the process exits, so a run flag cannot change the
+#: user's saved configuration behind their back.
+_RUNTIME: Dict[str, Any] = {}
+
+
+def set_runtime_overrides(**values: Any) -> None:
+    """Apply run-scoped overrides (``debug``, ``parallel``, ``learning``, …)."""
+    for key, value in values.items():
+        if value is not None:
+            _RUNTIME[key] = value
+
+
+def runtime_overrides() -> Dict[str, Any]:
+    return dict(_RUNTIME)
+
+
+def clear_runtime_overrides() -> None:
+    _RUNTIME.clear()
+
+
 def load_config(path: Optional[Path | str] = None, *, reload: bool = False) -> AdaptiveConfig:
     """Merged config from ``skills.adaptive``; cheap and cached by file signature."""
     explicit = Path(path) if path else None
@@ -208,7 +229,10 @@ def load_config(path: Optional[Path | str] = None, *, reload: bool = False) -> A
                 section = dict(skills["adaptive"])
         except Exception:
             logger.debug("adaptive skills config unreadable; using defaults", exc_info=True)
-    config = AdaptiveConfig(raw=_deep_merge(DEFAULTS, section))
+    merged = _deep_merge(DEFAULTS, section)
+    if _RUNTIME:
+        merged = _deep_merge(merged, dict(_RUNTIME))
+    config = AdaptiveConfig(raw=merged)
     with _CACHE_LOCK:
         _CACHE["key"] = signature
         _CACHE["config"] = config
