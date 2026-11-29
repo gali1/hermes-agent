@@ -82,6 +82,12 @@ def build_upstream_parser(subparsers, *, cmd_upstream) -> None:
     scan_parser.add_argument(
         "--full", action="store_true",
         help="Ignore the stored cursor and scan the whole branch (default: incremental)")
+    scan_parser.add_argument(
+        "--no-classify", action="store_true",
+        help="Skip the follow-up classification pass over Discovered candidates")
+    scan_parser.add_argument(
+        "--classify-limit", type=int, default=500, metavar="N",
+        help="Maximum candidates to classify in this pass (default: 500)")
     _common(scan_parser, json_help="Emit machine-readable JSON instead of text")
     scan_parser.set_defaults(func=cmd_upstream)
 
@@ -581,9 +587,39 @@ def _cmd_scan(args) -> int:
             print(f"scan failed for {source.repo}@{source.remote}: "
                   f"{type(exc).__name__}: {_scrub_text(_clip(exc, 200))}")
 
+    # Phase 17.5: classify + rank what the scan discovered, so the backlog carries
+    # category/eligibility/rank instead of a wall of `Discovered`. Bounded and
+    # read-only on the repo; a classification failure never fails the scan.
+    classified = 0
+    if reports and not getattr(args, "no_classify", False):
+        try:
+            classified = _classify_pass(int(getattr(args, "classify_limit", 500) or 500))
+            print(f"  classified      : {classified} candidate(s) in this pass")
+        except Exception as exc:  # health: allow BLE001 -- classification is best-effort
+            print(f"  classified      : skipped ({type(exc).__name__}: {_scrub_text(_clip(exc, 120))})")
+
     if getattr(args, "json", False):
-        _emit_json({"reports": reports, "failures": failures})
+        _emit_json({"reports": reports, "failures": failures, "classified": classified})
     return 0 if reports and not failures else 1
+
+
+def _classify_pass(limit: int = 500) -> int:
+    """Classify Discovered candidates in place (category, eligibility, rank)."""
+    from agent.upstream.classify import apply_classification, classify
+
+    done = 0
+    with _ledger_ctx() as ledger:
+        pending = [c for c in ledger.list_candidates(state="Discovered") if not c.category]
+        for cand in pending[:max(0, limit)]:
+            classification = classify(
+                subjects=[cand.title or ""],
+                files=list(cand.files or ()),
+                lines=int(cand.lines_changed or 0),
+                evidence_strength=float(cand.evidence_strength or 0.0),
+            )
+            apply_classification(ledger, cand.id, classification, actor="scan")
+            done += 1
+    return done
 
 
 def _print_scan_report(report, api_enabled: bool) -> None:
