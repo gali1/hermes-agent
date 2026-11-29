@@ -131,6 +131,8 @@ class Ledger:
         self.available = False
         self._queue: "queue.Queue[tuple]" = queue.Queue(maxsize=10000)
         self._writer: Optional[threading.Thread] = None
+        self._sync_conn: Optional[sqlite3.Connection] = None
+        self._sync_lock = threading.Lock()
         self._stopping = threading.Event()
         self._fallback_path = self.path.with_suffix(".fallback.jsonl")
         self._degraded = False
@@ -190,8 +192,21 @@ class Ledger:
             except Exception:
                 logger.debug("integrity ledger async write failed", exc_info=True)
 
-    def _write(self, kind: str, payload: Dict[str, Any]) -> None:
-        conn = self._connect()
+    def _sync_connection(self) -> sqlite3.Connection:
+        """One reused connection for synchronous (deny) writes.
+
+        Opening a fresh SQLite connection per deny cost ~20 ms at p99 (connect +
+        WAL setup + commit). Denies must be durable before the tool result returns,
+        but they do not need a new connection each time.
+        """
+        if self._sync_conn is None:
+            self._sync_conn = self._connect()
+        return self._sync_conn
+
+    def _write(self, kind: str, payload: Dict[str, Any],
+               conn: Optional[sqlite3.Connection] = None) -> None:
+        owned = conn is None
+        conn = conn or self._connect()
         try:
             if kind == "decision":
                 conn.execute(
@@ -260,7 +275,8 @@ class Ledger:
                 )
             conn.commit()
         finally:
-            conn.close()
+            if owned:
+                conn.close()
 
     # -- public API --------------------------------------------------------
     def record_decision(self, payload: Dict[str, Any], *, synchronous: bool = False) -> None:
@@ -294,7 +310,8 @@ class Ledger:
             return
         if synchronous:
             try:
-                self._write(kind, payload)
+                with self._sync_lock:
+                    self._write(kind, payload, conn=self._sync_connection())
                 return
             except Exception as exc:
                 logger.warning("integrity ledger sync write failed: %s", exc)
