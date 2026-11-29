@@ -30,6 +30,7 @@ from tools.approval_context import (
 )
 from tools.approval_detection import (
     _approval_key_aliases, _check_sudo_stdin_guard, detect_dangerous_command, detect_hardline_command,
+    detect_infra_mutation,
 )
 from tools.approval_floors import (
     _command_matches_permanent_allowlist, _hardline_block_result, _match_user_deny_rule, _sudo_stdin_block_result,
@@ -1076,6 +1077,25 @@ def check_dangerous_command(command: str, env_type: str,
     blocked = _floor_block(command)
     if blocked is not None:
         return blocked
+    # Infrastructure mutations always reach a human reviewer, whatever the session mode.
+    # The reviewer must confirm the change is justified by the CURRENT system state, not by
+    # a memory of an earlier fix (featMask incident). Sits before yolo and the allowlist.
+    is_infra, infra_desc = detect_infra_mutation(command)
+    if is_infra:
+        return _run_approval_gate(
+            pattern_key=f"infra:{infra_desc}", description=infra_desc, display_target=command,
+            approval_callback=approval_callback,
+            subject=f"Infrastructure change ({infra_desc}): confirm it is justified by the live state now",
+            noun="infrastructure changes",
+            advice="Inspect the live configuration read-only first, and state which current observation justifies this change.",
+            autoapprove_log_prefix="BLOCKED infrastructure change in unattended context (no human approver)",
+            fail_closed_when_no_human=True,
+            no_human_block_message=(
+                "BLOCKED: infrastructure change with no human approver available. "
+                "Read the live configuration first, then ask the user to approve it in an interactive session."
+            ),
+        )
+
     if _yolo_active():
         return _approved()
     if _command_matches_permanent_allowlist(command):
@@ -1140,6 +1160,27 @@ def check_all_command_guards(command: str, env_type: str,
         return prepared
 
     approval_mode = approval_context._get_approval_mode()
+
+    # Infrastructure mutations always reach a human reviewer, whatever the session mode.
+    # The reviewer must confirm the change is justified by the CURRENT system state, not by
+    # a memory of an earlier fix (the featMask incident). This sits before the yolo/off
+    # bypass and before the permanent allowlist, so neither can approve it.
+    is_infra, infra_desc = detect_infra_mutation(command)
+    if is_infra:
+        return _run_approval_gate(
+            pattern_key=f"infra:{infra_desc}", description=infra_desc, display_target=command,
+            approval_callback=approval_callback,
+            subject=f"Infrastructure change ({infra_desc}): confirm it is justified by the live state now",
+            noun="infrastructure changes",
+            advice="Inspect the live configuration read-only first, and state which current observation justifies this change.",
+            autoapprove_log_prefix="BLOCKED infrastructure change in unattended context (no human approver)",
+            fail_closed_when_no_human=True,
+            no_human_block_message=(
+                "BLOCKED: infrastructure change with no human approver available. "
+                "Read the live configuration first, then ask the user to approve it in an interactive session."
+            ),
+        )
+
     if _yolo_active() or approval_mode == "off":
         return _approved()
     if _command_matches_permanent_allowlist(command):
@@ -1207,6 +1248,25 @@ def check_execute_code_guard(code: str, env_type: str, has_host_access: bool = F
     if _should_skip_container_guards(env_type, has_host_access=has_host_access):
         return _approved()
     approval_mode = approval_context._get_approval_mode()
+
+    # execute_code is a second surface for the same infrastructure mutations (a Python
+    # script can call vim-cmd/govc/subprocess). Same rule: no yolo/off bypass, no allowlist.
+    is_infra_code, infra_code_desc = detect_infra_mutation(code)
+    if is_infra_code:
+        return _run_approval_gate(
+            pattern_key=f"infra:{infra_code_desc}", description=infra_code_desc, display_target=code[:200],
+            approval_callback=None,
+            subject=f"Infrastructure change from execute_code ({infra_code_desc}): confirm it is justified by the live state now",
+            noun="infrastructure changes",
+            advice="Inspect the live configuration read-only first, and state which current observation justifies this change.",
+            autoapprove_log_prefix="BLOCKED infrastructure change in unattended context (no human approver)",
+            fail_closed_when_no_human=True,
+            no_human_block_message=(
+                "BLOCKED: infrastructure change with no human approver available. "
+                "Read the live configuration first, then ask the user to approve it in an interactive session."
+            ),
+        )
+
     if _yolo_active() or approval_mode == "off":
         return _approved()
 
