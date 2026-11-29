@@ -931,6 +931,7 @@ def _run_approval_gate(
     advice: str = "Find an alternative approach that avoids this action.",
     cron_deny_message: str = "", single_query_deny_message: str = "", unattended_deny_message: str = "",
     autoapprove_log_prefix: str, fail_closed_when_no_human: bool = False, no_human_block_message: str = "",
+    always_review: bool = False,
 ) -> dict:
     """Shared human-approval gate for a flagged action (tool call or write): decision core for
     :func:`request_tool_approval` and the file-tool write gates.
@@ -939,7 +940,10 @@ def _run_approval_gate(
     prompt → persistence. Input-shape checks (hardline, allowlist, pattern detection) are the
     caller's job. ``fail_closed_when_no_human``: a non-interactive, non-gateway, non-cron
     context without an ask bridge BLOCKS instead of auto-approving, so a plugin-flagged action
-    never runs ungated.
+    never runs ungated. ``always_review``: skip both the yolo/``off`` bypass and the session
+    approval cache, so a consequential class (infrastructure mutations) reaches a human in every
+    mode and is never inherited from an earlier "always allow". Default False keeps every
+    existing caller's behaviour byte-identical.
     Unattended deny text is ``ctx.block_message(subject, noun, advice)`` unless the caller passes
     an explicit ``*_deny_message`` (the file-tool write gates word their own).
     """
@@ -947,10 +951,11 @@ def _run_approval_gate(
     # ``approvals.mode: off`` is the third bypass source (the Desktop "Approvals: off" toggle writes it); the shell
     # guards honour it, so every action routed through this gate (computer_use, plugin rules, SSH-config writes,
     # dangerous-pattern prompts) must too, or "off" still prompts on those surfaces.
-    if _yolo_active() or approval_context._get_approval_mode() == "off":
+    # ``always_review`` is the deliberate exception: a class the operator must see whatever the mode.
+    if not always_review and (_yolo_active() or approval_context._get_approval_mode() == "off"):
         return _approved()
     session_key = get_current_session_key()
-    if is_approved(session_key, pattern_key):
+    if not always_review and is_approved(session_key, pattern_key):
         return _approved()
 
     approval_callback, is_cli, is_gateway, is_ask = _presence(approval_callback)
@@ -1090,6 +1095,7 @@ def check_dangerous_command(command: str, env_type: str,
             advice="Inspect the live configuration read-only first, and state which current observation justifies this change.",
             autoapprove_log_prefix="BLOCKED infrastructure change in unattended context (no human approver)",
             fail_closed_when_no_human=True,
+            always_review=True,
             no_human_block_message=(
                 "BLOCKED: infrastructure change with no human approver available. "
                 "Read the live configuration first, then ask the user to approve it in an interactive session."
@@ -1175,6 +1181,7 @@ def check_all_command_guards(command: str, env_type: str,
             advice="Inspect the live configuration read-only first, and state which current observation justifies this change.",
             autoapprove_log_prefix="BLOCKED infrastructure change in unattended context (no human approver)",
             fail_closed_when_no_human=True,
+            always_review=True,
             no_human_block_message=(
                 "BLOCKED: infrastructure change with no human approver available. "
                 "Read the live configuration first, then ask the user to approve it in an interactive session."
@@ -1261,6 +1268,7 @@ def check_execute_code_guard(code: str, env_type: str, has_host_access: bool = F
             advice="Inspect the live configuration read-only first, and state which current observation justifies this change.",
             autoapprove_log_prefix="BLOCKED infrastructure change in unattended context (no human approver)",
             fail_closed_when_no_human=True,
+            always_review=True,
             no_human_block_message=(
                 "BLOCKED: infrastructure change with no human approver available. "
                 "Read the live configuration first, then ask the user to approve it in an interactive session."

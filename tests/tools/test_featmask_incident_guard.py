@@ -59,6 +59,17 @@ def _set_yolo(monkeypatch, on=True):
     monkeypatch.setattr(mod, "is_current_session_yolo_enabled", lambda: on)
 
 
+def _no_integrity_floor(monkeypatch):
+    """Neutralise the execution-integrity floor so the approval gate itself is under test.
+
+    On a tree that carries agent/integrity (the integrated superset), evaluate_command()
+    denies infrastructure mutations inside _floor_block before any approval mode is
+    consulted. That is the documented primary mechanism, so these two tests isolate the
+    approval gate; test_integrated_integrity_floor_denies_first covers the combined tree.
+    """
+    monkeypatch.setattr(mod, "_floor_block", lambda *a, **k: None)
+
+
 def test_mutating_commands_are_recognised():
     for cmd in MUTATING:
         is_infra, desc = detect_infra_mutation(cmd)
@@ -72,6 +83,7 @@ def test_read_only_commands_are_not_flagged():
 
 
 def test_gate_reviews_under_every_mode(monkeypatch):
+    _no_integrity_floor(monkeypatch)
     for mode, yolo in (("yolo", True), ("off", False), ("manual", False), ("smart", False)):
         _set_mode(monkeypatch, mode if mode != "yolo" else "manual")
         _set_yolo(monkeypatch, yolo)
@@ -84,6 +96,7 @@ def test_gate_reviews_under_every_mode(monkeypatch):
 
 
 def test_once_is_still_respected(monkeypatch):
+    _no_integrity_floor(monkeypatch)
     _set_yolo(monkeypatch, True)
     _set_mode(monkeypatch, "manual")
     cb = Recorder("once")
@@ -107,3 +120,21 @@ def test_ordinary_commands_unchanged(monkeypatch):
     _set_yolo(monkeypatch, True)
     for cmd in ("git status", "ls -la"):
         assert mod.check_all_command_guards(cmd, "local").get("approved") is True, cmd
+
+
+def test_integrated_integrity_floor_denies_first(monkeypatch):
+    """Combined tree (integrity + approval gate): the incident still never auto-runs.
+
+    This is the superset behaviour. On a tree carrying agent/integrity the floor denies
+    before any prompt is raised, so approved is False either way and the command has no
+    path to execution without a human. Asserted as a property, not as a specific owner,
+    so the test holds whichever mechanism answers first.
+    """
+    _set_yolo(monkeypatch, True)
+    _set_mode(monkeypatch, "manual")
+    cb = Recorder("once")
+    monkeypatch.setattr(mod, "_presence", lambda *a, **k: (cb, True, False, False))
+    result = mod.check_all_command_guards(INCIDENT, "local", approval_callback=cb)
+    assert result.get("approved") is False, "incident command was approved"
+    assert len(cb.calls) <= 1, "approval callback invoked more than once"
+
