@@ -492,6 +492,54 @@ DANGEROUS_PATTERNS = [
 
 
 DANGEROUS_PATTERNS_COMPILED = [(re.compile(p, _RE_FLAGS), d) for p, d in DANGEROUS_PATTERNS]
+
+# ---------------------------------------------------------------------------
+# Infrastructure mutations: hypervisor / VM config / firewall / network state.
+#
+# These are not "dangerous shell" in the classic sense — they are ordinary
+# admin commands whose blast radius depends on *current* system state. The
+# featMask incident showed why they cannot be judged by a command-only check:
+# a remembered fix was replayed against a host that no longer matched it.
+# Read-only forms (get.config, list, show, cat, grep) are deliberately NOT
+# matched, so inspection stays frictionless.
+# ---------------------------------------------------------------------------
+INFRA_MUTATION_PATTERNS = [
+    (r'\.vmx\b.*\b(sed\s+-i|perl\s+-i|tee|>>?)|'
+     r'\b(sed\s+-i|perl\s+-i)\b[^|;&]*\.vmx\b|>>?\s*\S*\.vmx\b',
+     "edit of a VMware .vmx file"),
+    (r'\bvim-cmd\s+\S*(power\.(on|off|shutdown|reboot|reset)|'
+     r'snapshot\.(revert|remove|removeall)|destroy|unregister|reload)\b',
+     "ESXi vim-cmd VM state change"),
+    (r'\besxcli\b(?![^|;&]*\b(list|get)\b)[^|;&]*\b(set|add|remove)\b',
+     "ESXi esxcli configuration change"),
+    (r'\bgovc\s+(vm\.(change|power|destroy|upgrade)|snapshot\.(revert|remove)|'
+     r'cluster\.change|host\.)',
+     "vSphere govc configuration change"),
+    (r'\b(Set|Remove|Stop|Restart|New)-VM\w*\b', "PowerCLI VM change"),
+    (r'\bpfctl\s+-(d|e|f|F)\b|\bconfigctl\b|\bpfSsh\.php\b', "pfSense/pf firewall change"),
+    (r'/conf/config\.xml\b.*\b(sed\s+-i|perl\s+-i|tee|>>?)|'
+     r'\b(sed\s+-i|perl\s+-i|tee)\b[^|;&]*/conf/config\.xml\b',
+     "edit of pfSense config.xml"),
+]
+INFRA_MUTATION_PATTERNS_COMPILED = [(re.compile(p, _RE_FLAGS), d) for p, d in INFRA_MUTATION_PATTERNS]
+
+
+def detect_infra_mutation(command: str) -> tuple:
+    """(is_infra_mutation, description).
+
+    Scans the same variants as :func:`detect_dangerous_command`, so payloads
+    wrapped in ``ssh host "<cmd>"``, ``bash -c`` and quotes are covered.
+    Read-only inspection (``vim-cmd vmsvc/get.config``, ``esxcli ... list``,
+    ``pfctl -sr``, ``grep featMask x.vmx``) intentionally returns ``False``.
+    """
+    for command_variant in _command_detection_variants(command):
+        if not command_variant:
+            continue
+        lowered = _lower_preserving_flags(command_variant)
+        for pattern_re, description in INFRA_MUTATION_PATTERNS_COMPILED:
+            if pattern_re.search(command_variant) or pattern_re.search(lowered):
+                return (True, description)
+    return (False, None)
 # Dynamic-word rules look for glob/brace characters, which are ordinary data inside quotes
 # (`find . -name 'log-del*'`), so they scan the quote-masked variant like the positionless hardline rules.
 _QUOTE_MASKED_DANGEROUS_DESCRIPTIONS = frozenset({
