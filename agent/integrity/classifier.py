@@ -94,6 +94,24 @@ FEATMASK_DELETE_RE = re.compile(
 
 _WRITE_REDIRECT_RE = re.compile(r"(?<![0-9<>])>{1,2}\s*[^\s|&;]+")
 
+
+def _writes_to_a_real_target(text: str) -> bool:
+    """True when a redirect actually writes a file.
+
+    ``2>/dev/null`` and ``2>&1`` are diagnostics plumbing, not edits. Treating them
+    as writes made a read-only ``ls`` over ssh look like a datastore mutation and the
+    guard denied it (live false positive, decision #90).
+    """
+    body = text or ""
+    for match in re.finditer(r"(\d?)(>>?)\s*([^\s|&;]+)", body):
+        fd, _op, target = match.groups()
+        if fd:                      # 2>, 3>, ... = stderr/other fd redirect
+            continue
+        if target.startswith("/dev/null") or target.startswith("&"):
+            continue
+        return True
+    return False
+
 _CRITICAL_UNITS = (
     "pfsense", "firewall", "dnsmasq", "unbound", "named", "dhcpd", "sshd", "vpxd",
     "vmware", "hermes", "docker", "postgres", "mysql",
@@ -249,6 +267,20 @@ def _vmx_create_change(text: str) -> Dict[str, Any]:
     return {"op": "edit_file"}
 
 
+def _has_vmx_mutation(text: str) -> bool:
+    """A real in-place edit of a VMX/datastore path — not a diagnostic redirect."""
+    body = text or ""
+    if re.search(r"(?:sed|perl)\s+-i", body):
+        return True
+    if re.search(r"(?:truncate|tee)", body):
+        return True
+    if re.search(r"(?:cp|mv)\s+\S+\s+\S*\.vmx", body):
+        return True
+    if re.search(r"(?:vi|vim|nano)", body):
+        return True
+    return _writes_to_a_real_target(body)
+
+
 def classify_payload(text: str, *, host: str = "", kind: str = "",
                      remote: bool = False) -> Classification:
     """Classify an already-unwrapped command payload."""
@@ -266,9 +298,9 @@ def classify_payload(text: str, *, host: str = "", kind: str = "",
                               False, "no payload to classify")
 
     # 1. VMX / datastore mutations — the incident class.
-    if re.search(r"\.vmx\b|/vmfs/volumes/", body) and VMX_MUTATION_RE.search(body):
-        if re.search(r"\b(?:cat|grep|head|tail|less|stat|md5sum|sha256sum)\b", body) and not \
-                re.search(r"(?:sed|perl)\s+-i|\btee\b(?!.*\|\s*$)|>>?\s*\S", body):
+    if re.search(r"\.vmx\b|/vmfs/volumes/", body) and _has_vmx_mutation(body):
+        if re.search(r"\b(?:cat|grep|head|tail|less|stat|md5sum|sha256sum|ls|find)\b", body) and not \
+                re.search(r"(?:sed|perl)\s+-i|\btee\b(?!.*\|\s*$)", body):
             return Classification("read", "low", target, {"op": "read_file"}, True)
         return Classification("write_remote" if base_remote or "/vmfs/" in body else "write_local",
                               "high", target, _vmx_create_change(body), False, "vmx/datastore edit")

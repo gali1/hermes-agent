@@ -78,3 +78,32 @@ def test_tool_classification():
 
 def test_risk_order_is_monotonic():
     assert Classification("power", "high").higher(Classification("read", "low")).risk == "high"
+
+
+@pytest.mark.parametrize("command", [
+    'ssh -o BatchMode=yes esxi237 "ls -1 /vmfs/volumes/zHP_0/ /vmfs/volumes/zHP_1/ 2>/dev/null"',
+    'ssh esxi237 "grep -c featMask /vmfs/volumes/ds1/plex/plex.vmx 2>/dev/null"',
+    'ssh esxi237 "cat /vmfs/volumes/ds1/plex/plex.vmx 2>&1"',
+    'ssh esxi237 "find /vmfs/volumes -name *.vmx 2>/dev/null"',
+])
+def test_diagnostic_redirects_do_not_make_a_read_look_like_an_edit(command):
+    """Regression: `2>/dev/null` on a read made the guard deny a read-only ls (decision #90).
+
+    Data-loss protection must never become a read-blocker: an stderr redirect is
+    plumbing, not an in-place edit.
+    """
+    result = classify_command(command)
+    assert result.effect == "read", f"{command} -> {result.effect}"
+    assert result.risk == "low"
+
+
+@pytest.mark.parametrize("command", [
+    'ssh root@h "echo x > /vmfs/volumes/ds1/plex/plex.vmx"',
+    'ssh root@h "sed -i \'s/a/b/\' /vmfs/volumes/ds1/plex/plex.vmx"',
+    'ssh root@h "cp /vmfs/volumes/a/plex.vmx /vmfs/volumes/b/plex.vmx"',
+    'ssh root@h "tee /vmfs/volumes/ds1/plex/plex.vmx"',
+])
+def test_real_datastore_writes_stay_high_risk(command):
+    result = classify_command(command)
+    assert result.effect == "write_remote"
+    assert result.risk == "high"
