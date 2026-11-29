@@ -204,7 +204,12 @@ def _format_relative_time(iso_timestamp: str) -> str:
 def _provenance_label(item: Dict[str, Any]) -> str:
     """Same labels as ``agent.memory.context._provenance_label`` for rekal rows."""
     source = item.get("source") or {}
-    role = source.get("role") if isinstance(source, dict) else (source or None)
+    if isinstance(source, dict):
+        role = source.get("role")
+    elif isinstance(source, str) and source in ("assistant", "user", "system"):
+        role = source
+    else:
+        role = None
     if not role:
         for tag in item.get("tags") or []:
             if isinstance(tag, str) and tag.startswith("origin:"):

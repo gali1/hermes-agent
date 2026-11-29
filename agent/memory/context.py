@@ -104,7 +104,9 @@ def _provenance_label(item) -> str:
     role = None
     if isinstance(source, dict):
         role = source.get("role")
-    elif isinstance(source, str):
+    elif isinstance(source, str) and source in ("assistant", "user", "system"):
+        # Search results carry ``source`` as a provenance KIND ("engine"), not a role:
+        # only an actual role word is taken here, everything else falls through to tags.
         role = source
     if not role:
         for tag in (_value(item, "tags") or []):

@@ -70,6 +70,17 @@ class TestProvenanceLabel:
         assert _provenance_label(_item(source="assistant")) == \
             "HISTORICAL ACTION/CLAIM by assistant"
 
+    def test_source_kind_string_does_not_mask_the_origin_tag(self):
+        # Live search results carry source="engine" (a provenance KIND, not a role), so the
+        # origin tag must still decide the label.
+        assert _provenance_label(_item(tags=["origin:user"], source="engine")) == \
+            "PAST USER STATEMENT"
+        assert _provenance_label(_item(tags=["origin:assistant"], source="engine")) == \
+            "HISTORICAL ACTION/CLAIM by assistant"
+
+    def test_engine_source_without_a_tag_is_unknown(self):
+        assert _provenance_label(_item(source="engine")) == "PAST RECORD (origin unknown)"
+
 
 class TestRecallBlockAttribution:
     def test_assistant_memory_renders_with_label_and_past_rule(self):
