@@ -48,7 +48,6 @@ CREATE TABLE IF NOT EXISTS decisions (
     decision_id TEXT
 );
 CREATE INDEX IF NOT EXISTS idx_decisions_created ON decisions(created);
-CREATE INDEX IF NOT EXISTS idx_decisions_decision_id ON decisions(decision_id);
 CREATE TABLE IF NOT EXISTS observations (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     ts TEXT NOT NULL,
@@ -165,6 +164,13 @@ class Ledger:
                             conn.execute("ALTER TABLE decisions ADD COLUMN decision_id TEXT")
                         except sqlite3.OperationalError:
                             pass  # already present (fresh file created by _SCHEMA)
+                    # The index must come after the column exists on old files: an
+                    # index in _SCHEMA would fail an upgrade of a v1 database.
+                    try:
+                        conn.execute("CREATE INDEX IF NOT EXISTS idx_decisions_decision_id"
+                                     " ON decisions(decision_id)")
+                    except sqlite3.OperationalError:
+                        pass
                     conn.execute(f"PRAGMA user_version={SCHEMA_VERSION}")
                     conn.commit()
                 _MIGRATED.add(key)

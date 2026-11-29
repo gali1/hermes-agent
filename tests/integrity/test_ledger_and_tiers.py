@@ -76,3 +76,33 @@ def test_raised_tier_changes_the_decision(monkeypatch):
     OBS.record({"unit": "nginx", "kind": "unit"}, "ActiveState=active\nLoadState=loaded")
     verdict = evaluate_command("systemctl restart nginx")
     assert verdict is not None and verdict["approved"] is False
+
+
+def test_v1_ledger_upgrades_in_place(tmp_path):
+    """A v1 file (no decision_id, index absent) must upgrade, not fail closed.
+
+    Regression: the decision_id index was created by the schema script before the
+    ALTER ran, so opening an existing v1 file raised and the guard locked down.
+    """
+    import sqlite3
+
+    path = tmp_path / "old.db"
+    conn = sqlite3.connect(path)
+    conn.executescript(
+        "CREATE TABLE decisions (id INTEGER PRIMARY KEY AUTOINCREMENT, ts TEXT NOT NULL,"
+        " created REAL NOT NULL, allowed INTEGER NOT NULL, effect TEXT, risk TEXT, reason TEXT,"
+        " reason_json TEXT, target_json TEXT, spec_json TEXT, origin_json TEXT,"
+        " recalled_json TEXT, lockdown INTEGER DEFAULT 0);"
+        "INSERT INTO decisions (ts, created, allowed, reason) VALUES ('t', 0, 0, 'old');"
+    )
+    conn.execute("PRAGMA user_version=1")
+    conn.commit()
+    conn.close()
+
+    ledger = Ledger(path)
+    assert ledger.available, "an existing v1 ledger must remain usable"
+    ledger.record_decision({"allowed": False, "decision_id": "abc999", "reason": "x"},
+                           synchronous=True)
+    assert ledger.get_decision("abc999") is not None
+    check = sqlite3.connect(path)
+    assert check.execute("PRAGMA user_version").fetchone()[0] == 2
