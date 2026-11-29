@@ -265,10 +265,11 @@ def _find_decision(token: str) -> Optional[Dict[str, Any]]:
 
     ledger = get_ledger()
     ledger.wait_idle(timeout=1.0)
-    if token.isdigit():
-        row = ledger.get_decision(token)
-        if row:
-            return row
+    # get_decision() accepts the numeric row id or the hex decision id that a deny
+    # message quotes, so both forms resolve here.
+    row = ledger.get_decision(token)
+    if row:
+        return row
     needle = token.strip().lower()
     if not needle:
         return None
@@ -286,9 +287,8 @@ def _cmd_explain(args) -> int:
     if row is None:
         print(f"no decision matching {token!r} in the ledger")
         if not token.isdigit():
-            print("  the ledger row id is the first column of `hermes integrity ledger`; "
-                  "a decision id shown in a block message is not (yet) a ledger column, "
-                  "so look the row up by id")
+            print("  pass either the ledger row id (first column of `hermes integrity ledger`) "
+                  "or the 12-hex decision id quoted in a deny message")
         return 2
 
     spec = _load_json(row.get("spec_json"), {}) or {}
