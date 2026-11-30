@@ -94,6 +94,58 @@ def _relative_time(value, now=None) -> str:
     return moment.strftime("%d %b %Y")
 
 
+def _origin_role(item):
+    """The author role stored as ``source.role`` (dict or bare string) or an ``origin:<role>`` tag.
+
+    Search results carry ``source`` as a provenance KIND ("engine"), not a role: only an
+    actual role word is taken here, everything else falls through to tags.
+    """
+    source = _value(item, "source") or {}
+    role = None
+    if isinstance(source, dict):
+        role = source.get("role")
+    elif isinstance(source, str) and source in ("assistant", "user", "system"):
+        role = source
+    if not role:
+        for tag in (_value(item, "tags") or []):
+            if isinstance(tag, str) and tag.startswith("origin:"):
+                role = tag.split(":", 1)[1]
+                break
+    return role
+
+
+def _provenance_label(item) -> str:
+    """Who authored this memory: a past assistant action, a user statement, or unknown.
+
+    The role is stored in ``source.role`` (dict) or as an ``origin:<role>`` tag.
+    Rendering it keeps a past action from reading like a current fact.
+    """
+    role = _origin_role(item)
+    if role == "assistant":
+        return "HISTORICAL ACTION/CLAIM by assistant"
+    if role == "user":
+        return "PAST USER STATEMENT"
+    return "PAST RECORD (origin unknown)"
+
+
+def _fallback_provenance(item):
+    """Minimal provenance for a record that carries a role but no stored Provenance.
+
+    Records written before provenance existed store the author as ``source.role`` or an
+    ``origin:<role>`` tag.  Mapping that onto the provenance model keeps their label —
+    a past assistant action must never render as a neutral fact — while the richer
+    stored provenance (kind/outcome/requires/confidence) wins whenever it is present.
+    """
+    role = _origin_role(item)
+    if role == "assistant":
+        return {"kind": "historical_action", "author_role": "assistant"}
+    if role == "user":
+        return {"kind": "historical_event", "author_role": "user"}
+    if role == "system":
+        return {"kind": "historical_event", "author_role": "system"}
+    return None
+
+
 def format_recall_block(results, max_items=8, max_chars=2400) -> str:
     """Format selected memories as a plain-text block; empty input returns "".
 
@@ -115,5 +167,7 @@ def format_recall_block(results, max_items=8, max_chars=2400) -> str:
         age = _relative_time(_value(item, "updated_at") or _value(item, "created_at"))
         metadata = _value(item, "metadata") or {}
         provenance = metadata.get("provenance") if isinstance(metadata, dict) else None
+        if not provenance:
+            provenance = _fallback_provenance(item)
         lines.append(render_recall_line(memory_type, content, age, provenance))
     return "\n".join(lines)

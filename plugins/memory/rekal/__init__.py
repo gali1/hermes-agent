@@ -219,6 +219,11 @@ def _format_prefetch_context(results: List[Dict[str, Any]], max_results: int) ->
         rel = _format_relative_time(item.get("updated_at", ""))
         metadata = item.get("metadata") or {}
         provenance = metadata.get("provenance") if isinstance(metadata, dict) else None
+        if not provenance:
+            # Records written before provenance existed carry the author as source.role
+            # or an origin:<role> tag; map that so a past action never reads as a fact.
+            from agent.memory.context import _fallback_provenance
+            provenance = _fallback_provenance(item)
         if render_recall_line is not None:
             line = render_recall_line(mtype, content, rel, provenance)
         else:
