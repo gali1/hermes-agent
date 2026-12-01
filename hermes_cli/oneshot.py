@@ -1,23 +1,25 @@
-"""Oneshot (-z) mode: send a prompt, get the final content block, exit.
+"""Output contract shared by the top-level ``hermes -z`` one-shot run.
 
-Toolsets = explicit --toolsets, else the user's "cli" toolsets from `hermes tools`. Rules /
-memory / AGENTS.md / preloaded skills = same as a normal chat turn. Approvals are auto-bypassed
-(HERMES_YOLO_MODE=1). Model/provider mirror `hermes chat`: both optional; only --model → auto-detect
-the provider; only --provider → error (ambiguous).
+The run itself goes through the gateway (``hermes_cli.gateway_chat_startup.launch_gateway_chat``);
+this module keeps the pieces that path and the gateway's CLI turns reuse: the exit-code mapping, the
+``--usage-file`` ledger (with its auxiliary-usage delta) and ``--toolsets`` flag normalization.
 """
 
 from __future__ import annotations
 
+import dataclasses
 import json
 import logging
 import os
 import sys
 from contextlib import redirect_stderr, redirect_stdout
-import dataclasses
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Optional
 
+# Not used here: re-exported only so ``hermes_cli.oneshot.get_fallback_chain`` stays importable and
+# patchable as on main (external operator scripts set it). The ``-z`` run reads the fallback chain
+# through the gateway from ``hermes_cli.fallback_config``, so patching this name does not change it.
 from gateway.session_context import declare_stateless_channel
 from hermes_cli.fallback_config import get_fallback_chain
 
@@ -43,19 +45,28 @@ _AUX_COUNTERS = (
 )
 
 
-def _auxiliary_usage(session_db, session_id: Optional[str]) -> dict[str, dict]:
-    """Per-task aux usage recorded for *session_id*'s lineage (``{}`` without a store / session)."""
-    if session_db is None or not session_id:
+def _auxiliary_usage(session_db, session_id: Optional[str], *, persistence=None) -> dict[str, dict]:
+    """Per-task aux usage recorded for *session_id*'s lineage, read through *persistence* (``{}`` without a
+    handle / session)."""
+    if persistence is None or not session_id:
         return {}
     try:
-        return session_db.auxiliary_usage_by_task(session_id)
+        return {
+            task: {
+                "api_calls": usage.api_call_count, "input_tokens": usage.tokens.input_tokens,
+                "output_tokens": usage.tokens.output_tokens, "cache_read_tokens": usage.tokens.cache_read_tokens,
+                "cache_write_tokens": usage.tokens.cache_write_tokens,
+                "reasoning_tokens": usage.tokens.reasoning_tokens, "estimated_cost_usd": usage.estimated_cost_usd,
+            }
+            for task, usage in persistence.usage.auxiliary_usage_by_task(session_id).items()
+        }
     except Exception:
         logging.debug("oneshot: auxiliary usage read failed", exc_info=True)
         return {}
 
 
 def _attach_auxiliary_usage(result: dict, session_db, before: dict[str, dict],
-                            fallback_session_id: Optional[str] = None) -> None:
+                            fallback_session_id: Optional[str] = None, *, persistence=None) -> None:
     """Store this run's auxiliary usage on *result* as the delta against the pre-turn snapshot
     (a resumed session already carries earlier runs' aux rows). Waits (bounded) for the auto-title
     thread first: it bills from a daemon thread and can still be in flight when the turn returns.
@@ -63,7 +74,7 @@ def _attach_auxiliary_usage(result: dict, session_db, before: dict[str, dict],
     from agent.title_generator import wait_for_title_upgrades
 
     wait_for_title_upgrades()
-    after = _auxiliary_usage(session_db, result.get("session_id") or fallback_session_id)
+    after = _auxiliary_usage(session_db, result.get("session_id") or fallback_session_id, persistence=persistence)
     by_task: dict[str, dict] = {}
     for task, counters in after.items():
         prior = before.get(task, {})

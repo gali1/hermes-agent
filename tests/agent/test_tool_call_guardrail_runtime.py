@@ -101,7 +101,7 @@ def test_gateway_platform_uses_hard_stop_default_without_cli_opt_in():
 
     _seed_exact_failures(agent, "web_search", args, count=5)
 
-    decision = getattr(agent, "_tool_guardrails").before_call("web_search", args)
+    decision = agent._tool_guardrails.before_call("web_search", args)
     assert decision.action == "block"
     assert decision.code == "repeated_exact_failure_block"
 
@@ -113,7 +113,7 @@ def test_interactive_platforms_keep_warning_only_default(platform):
 
     _seed_exact_failures(agent, "web_search", args, count=5)
 
-    decision = getattr(agent, "_tool_guardrails").before_call("web_search", args)
+    decision = agent._tool_guardrails.before_call("web_search", args)
     assert decision.action == "allow"
     assert decision.code == "allow"
 
@@ -186,7 +186,7 @@ def test_sequential_after_call_appends_guidance_to_tool_result_without_extra_mes
 
 def test_same_tool_failure_warning_tells_model_to_recover_with_tools():
     agent = _make_agent("terminal")
-    guardrails = getattr(agent, "_tool_guardrails")
+    guardrails = agent._tool_guardrails
     guardrails.after_call(
         "terminal",
         {"command": "bad-1"},
@@ -279,7 +279,6 @@ def test_relay_rewrite_precedes_sequential_policy_approval_checkpoint_and_dispat
 
     def observe_approval(name, args):
         observed["approval"].append((name, dict(args)))
-        return None
 
     def dispatch(name, args, task_id, **kwargs):
         del task_id, kwargs
@@ -460,6 +459,89 @@ def test_default_run_conversation_warns_without_guardrail_halt():
     assert result["final_response"] == "done"
     tool_contents = [m["content"] for m in result["messages"] if m.get("role") == "tool"]
     assert any("repeated_exact_failure_warning" in content for content in tool_contents)
+
+
+_REPLAY_CALLS = {
+    "kanban_comment": ({"task_id": "task-1", "body": "hello"}, lambda i: {"ok": True, "task_id": "task-1", "comment_id": i}),
+    "terminal": ({"command": "check progress"}, lambda i: {"output": f"progress {i}", "exit_code": 0}),
+    "mcp__ci__get_build_status": ({"build": "b1"}, lambda i: {"state": "running", "progress": 10 * i}),
+}
+
+
+@pytest.mark.parametrize("tool_name, config, platform, dispatched", [
+    ("kanban_comment", {}, "cli", 7),  # attended default: warned, never blocked
+    ("kanban_comment", _hard_stop_config(), "cli", 5),  # hard stops opted in
+    ("kanban_comment", {}, "telegram", 5),  # unattended platforms hard-stop by default
+    ("terminal", _hard_stop_config(), "cli", 7),  # changing command output is observation
+    ("mcp__ci__get_build_status", _hard_stop_config(), "cli", 7),  # a poll whose progress moves
+])
+def test_run_conversation_bounds_successful_replays_with_fresh_results(tool_name, config, platform, dispatched):
+    """#137170: an identical state-changing call that keeps succeeding with only a fresh id is warned
+    from the 3rd success and, with hard stops on, never reaches dispatch a 6th time; a call whose
+    result changes beyond its ids (progress) is observation and never counts."""
+    agent = _make_agent(tool_name, config=config, platform=platform)
+    args, result_for = _REPLAY_CALLS[tool_name]
+    agent.client.chat.completions.create.side_effect = [
+        _mock_response(
+            content="", finish_reason="tool_calls",
+            tool_calls=[_mock_tool_call(tool_name, json.dumps(args), f"c{i}")],
+        )
+        for i in range(7)
+    ] + [_mock_response(content="done", finish_reason="stop")]
+
+    with (
+        patch("model_tools.handle_function_call", side_effect=[json.dumps(result_for(i)) for i in range(7)]) as dispatch,
+        patch.object(agent, "_persist_session"),
+        patch.object(agent, "_save_trajectory"),
+        patch.object(agent, "_cleanup_task_resources"),
+    ):
+        result = agent.run_conversation("repeat the tool call")
+
+    tool_contents = [m["content"] for m in result["messages"] if m.get("role") == "tool"]
+    assert dispatch.call_count == dispatched
+    if tool_name != "kanban_comment":
+        assert result["final_response"] == "done"
+        assert not any("succeeded" in c for c in tool_contents)
+        return
+    assert ["each one succeeded" in c for c in tool_contents[:5]] == [False, False, True, True, True]
+    if dispatched == 5:
+        assert result["turn_exit_reason"] == "guardrail_halt"
+        assert "repeated_successful_call_block" in tool_contents[-1]
+    else:
+        assert result["final_response"] == "done"
+
+
+def test_run_conversation_successful_replay_notice_lands_on_multimodal_result():
+    """The successful-replay notice on a multimodal (image) tool result goes into its text part
+    instead of being string-concatenated onto the envelope dict."""
+    agent = _make_agent("mcp__img__render")
+    args = {"scene": "s1"}
+    agent.client.chat.completions.create.side_effect = [
+        _mock_response(
+            content="", finish_reason="tool_calls",
+            tool_calls=[_mock_tool_call("mcp__img__render", json.dumps(args), f"c{i}")],
+        )
+        for i in range(3)
+    ] + [_mock_response(content="done", finish_reason="stop")]
+
+    def envelope(*_a, **_kw):
+        return {
+            "_multimodal": True, "text_summary": "rendered",
+            "content": [{"type": "text", "text": "rendered"}, {"type": "image", "data": "iVBORw0KGgo=", "mimeType": "image/png"}],
+        }
+
+    with (
+        patch("model_tools.handle_function_call", side_effect=envelope) as dispatch,
+        patch.object(agent, "_persist_session"),
+        patch.object(agent, "_save_trajectory"),
+        patch.object(agent, "_cleanup_task_resources"),
+    ):
+        result = agent.run_conversation("render it")
+
+    assert dispatch.call_count == 3
+    assert result["final_response"] == "done"
+    tool_contents = [json.dumps(m["content"]) for m in result["messages"] if m.get("role") == "tool"]
+    assert ["each one succeeded" in c for c in tool_contents] == [False, False, True]
 
 
 

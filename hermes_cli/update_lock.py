@@ -33,6 +33,7 @@ import threading
 import time
 from contextlib import contextmanager, suppress
 from dataclasses import dataclass
+from functools import cache
 from pathlib import Path
 from stat import S_ISREG
 
@@ -47,6 +48,9 @@ CREATE_TIME_TOLERANCE_SECONDS = 2.0
 # Our own creation time re-probed by the same clock: only the marker's 3-decimal rounding differs,
 # while two processes are at least one scheduler tick (10 ms) apart.
 _OWN_CREATE_TIME_EPSILON = 0.005
+# macOS shells read a creation time from `ps -o lstart` and write it as whole seconds (`ct:N.000`),
+# truncated. A whole-second claim inside the second we started in is still our incarnation.
+_WHOLE_SECOND_CT = 1.0
 
 # A claim published by create-then-write (filesystems without hard links) is briefly empty; an
 # empty marker this young is a claim in flight, not a dead one (contract A3).
@@ -150,7 +154,10 @@ def _pid_alive(pid: int) -> bool:
 # --- process creation time ---------------------------------------------------------------
 
 
+@cache
 def _windows_kernel32():
+    """kernel32 with OpenProcess/GetProcessTimes/CloseHandle typed, built once: update-fence polls
+    reach it whenever psutil cannot read a marker pid's creation time."""
     import ctypes
     from ctypes import wintypes
 
@@ -162,6 +169,33 @@ def _windows_kernel32():
     kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
     kernel32.CloseHandle.restype = wintypes.BOOL
     return kernel32
+
+
+_LOCKFILE_FAIL_IMMEDIATELY = 0x1
+
+
+@cache
+def _windows_lockfile_api():
+    """kernel32 with LockFileEx/UnlockFileEx typed, plus the OVERLAPPED struct, built once.
+
+    Built per call, each fresh struct's ``ctypes.POINTER`` stays in ctypes' pointer-type cache
+    forever before Python 3.14, so a gateway polling the checkout lock would leak per probe.
+    """
+    import ctypes
+    from ctypes import wintypes
+
+    class _Overlapped(ctypes.Structure):
+        _fields_ = [("Internal", ctypes.c_void_p), ("InternalHigh", ctypes.c_void_p),
+                    ("Offset", wintypes.DWORD), ("OffsetHigh", wintypes.DWORD), ("hEvent", wintypes.HANDLE)]
+
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel32.LockFileEx.argtypes = [wintypes.HANDLE, wintypes.DWORD, wintypes.DWORD, wintypes.DWORD,
+                                    wintypes.DWORD, ctypes.POINTER(_Overlapped)]
+    kernel32.LockFileEx.restype = wintypes.BOOL
+    kernel32.UnlockFileEx.argtypes = [wintypes.HANDLE, wintypes.DWORD, wintypes.DWORD, wintypes.DWORD,
+                                      ctypes.POINTER(_Overlapped)]
+    kernel32.UnlockFileEx.restype = wintypes.BOOL
+    return kernel32, _Overlapped
 
 
 def _windows_create_filetime(pid: int) -> int | None:
@@ -205,6 +239,7 @@ def _stdlib_create_time(pid: int) -> float | None:
             ["ps", "-o", "lstart=", "-p", str(pid)], capture_output=True, text=True,
             encoding="utf-8", errors="replace", timeout=5, stdin=subprocess.DEVNULL,
             env={"PATH": os.environ.get("PATH") or "/bin:/usr/bin", "LC_ALL": "C", "TZ": "UTC0"},
+            check=False,
         ).stdout.strip()
         if not out:
             return None
@@ -295,7 +330,11 @@ def _incarnation(pid: int, recorded: float | None, w: _World) -> bool | None:
     if pid == w.pid:  # we are alive by definition: only the incarnation is in question
         if w.ct is None:
             return recorded is None
-        return recorded is not None and abs(w.ct - recorded) <= _OWN_CREATE_TIME_EPSILON
+        if recorded is None:
+            return False
+        if abs(w.ct - recorded) <= _OWN_CREATE_TIME_EPSILON:
+            return True
+        return recorded.is_integer() and 0 <= w.ct - recorded < _WHOLE_SECOND_CT
     if not w.alive(pid):
         return False
     actual = None if recorded is None else w.ct_of(pid)
@@ -328,11 +367,13 @@ def _handoff_pid() -> int | None:
     return pid if pid > 0 else None
 
 
-def _windows_parent_pid(pid: int) -> int | None:
-    """The parent of ``pid`` from a Toolhelp32 process snapshot (stdlib ctypes).
+@cache
+def _windows_toolhelp_api():
+    """kernel32 with the Toolhelp32 process walk typed, plus PROCESSENTRY32W, built once.
 
-    Windows keeps a dead parent's pid in the snapshot and reuses pids, so, like
-    psutil, a "parent" created after the child is a recycled pid, not our parent.
+    Like :func:`_windows_lockfile_api`: a struct built per call leaves its ``ctypes.POINTER`` in
+    ctypes' pointer-type cache forever before Python 3.14. A private DLL instance, so the walk's
+    prototypes always name the struct class returned with them.
     """
     import ctypes
     from ctypes import wintypes
@@ -352,7 +393,20 @@ def _windows_parent_pid(pid: int) -> int | None:
     for walk in (kernel32.Process32FirstW, kernel32.Process32NextW):
         walk.argtypes = [wintypes.HANDLE, ctypes.POINTER(PROCESSENTRY32W)]
         walk.restype = wintypes.BOOL
+    kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+    kernel32.CloseHandle.restype = wintypes.BOOL
+    return kernel32, PROCESSENTRY32W
 
+
+def _windows_parent_pid(pid: int) -> int | None:
+    """The parent of ``pid`` from a Toolhelp32 process snapshot (stdlib ctypes).
+
+    Windows keeps a dead parent's pid in the snapshot and reuses pids, so, like
+    psutil, a "parent" created after the child is a recycled pid, not our parent.
+    """
+    import ctypes
+
+    kernel32, PROCESSENTRY32W = _windows_toolhelp_api()
     snapshot = kernel32.CreateToolhelp32Snapshot(0x2, 0)  # TH32CS_SNAPPROCESS
     if not snapshot or snapshot == ctypes.c_void_p(-1).value:
         return None
@@ -972,6 +1026,11 @@ _JOBS: list = []
 
 
 def _try_lock(fd: int) -> bool:
+    """Take the checkout lock without waiting; False when the owner byte or any lease byte is held.
+
+    Windows keeps the owner byte locked and only test-locks the lease bytes; POSIX flocks the file.
+    The held? probe is :func:`_try_shared_lock`.
+    """
     if sys.platform == "win32":
         if not _lock_bytes(fd, _WINDOWS_LOCK_OFFSET):
             return False
@@ -984,6 +1043,37 @@ def _try_lock(fd: int) -> bool:
 
     try:
         fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        return False
+    return True
+
+
+def _try_shared_lock(fd: int) -> bool:
+    """The held? probe (:func:`checkout_lock_held`): a shared try over the owner byte and every
+    lease byte. Holders lock exclusively, so it fails only on a holder, and two Python probes never
+    read each other as one (the marker.sh / marker.ps1 probes still lock exclusively). POSIX drops
+    the shared lock when the caller closes ``fd``; Windows gives it straight back."""
+    if sys.platform == "win32":
+        # msvcrt has no shared mode: LockFileEx without LOCKFILE_EXCLUSIVE_LOCK over the owner byte
+        # and the 16 lease bytes. Any LockFileEx failure answers held, as the exclusive probe did;
+        # an OSError (get_osfhandle on a bad fd) reaches checkout_lock_held, which answers free.
+        import ctypes
+        import msvcrt
+        from ctypes import wintypes
+
+        kernel32, overlapped = _windows_lockfile_api()
+        handle = wintypes.HANDLE(msvcrt.get_osfhandle(fd))
+        span = 1 + _LEASE_SLOTS
+        if not kernel32.LockFileEx(handle, _LOCKFILE_FAIL_IMMEDIATELY, 0, span, 0,
+                                   ctypes.byref(overlapped(Offset=_WINDOWS_LOCK_OFFSET))):
+            return False
+        # The result is ignored: the caller closes fd next, which normally releases the lock too.
+        kernel32.UnlockFileEx(handle, 0, span, 0, ctypes.byref(overlapped(Offset=_WINDOWS_LOCK_OFFSET)))
+        return True
+    import fcntl
+
+    try:
+        fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
     except BlockingIOError:
         return False
     return True
@@ -1140,9 +1230,10 @@ def _acquire_checkout(install_root: Path) -> UpdateHolder | None:
     return None
 
 
-# A "held?" probe (marker.sh/marker.ps1 checkout_lock_held, Python checkout_lock_held) takes the
-# lock for microseconds: an updater that collides with one waits this long before "busy" (D17:
-# 257 of 3283 tight-loop acquires failed spuriously with no real holder).
+# A "held?" probe (marker.sh/marker.ps1 checkout_lock_held exclusively, Python checkout_lock_held
+# shared, which still blocks an exclusive take) holds the lock for microseconds: an updater that
+# collides with one waits this long before "busy" (D17: 257 of 3283 tight-loop acquires failed
+# spuriously with no real holder).
 CHECKOUT_CONTENTION_WAIT_SECONDS = 3.0
 
 
@@ -1318,15 +1409,20 @@ def update_in_progress(install_root: Path | str | None = None) -> bool:
 def checkout_lock_held(install_root: Path | str | None = None) -> bool:
     """True while some process (this one included) holds the checkout kernel lock.
 
-    A probe takes the lock for the microseconds of one try and drops it (closing the fd), the
-    way ``marker.sh::checkout_lock_held`` does; an updater acquiring at that instant waits
-    :data:`CHECKOUT_CONTENTION_WAIT_SECONDS` instead of failing (R6/D17).
+    A probe takes a SHARED lock on the owner byte and every lease byte for the microseconds of one
+    try and drops it (closing the fd). Holders lock exclusively, so the probe fails only on a real
+    holder, while two Python probes never read each other as one (``marker.sh`` / ``marker.ps1``
+    still probe exclusively): a client polling ``ensure`` and the gateway it just started both
+    probe while a killed update's dead marker is still there. An
+    updater acquiring at that instant waits :data:`CHECKOUT_CONTENTION_WAIT_SECONDS` instead of
+    failing (R6/D17).
 
     Only a missing lock file is free. One that exists but cannot be opened answers held, the same
     verdict ``marker.sh`` / ``marker.ps1`` and the Desktop probes give, so no reader admits a
-    launch the others would park. A lock call that fails outright (ENOLCK on NFS without lockd,
-    EOPNOTSUPP on some SMB shares) means nothing can hold it: free, so the interrupted-pull repair
-    runs unguarded there as designed."""
+    launch the others would park. A POSIX lock call that fails outright (ENOLCK on NFS without
+    lockd, EOPNOTSUPP on some SMB shares) means nothing can hold it: free, so the interrupted-pull
+    repair runs unguarded there as designed. On Windows any ``LockFileEx`` failure answers held;
+    only a descriptor with no OS handle answers free."""
     if holds_checkout_lock(install_root):
         return True
     path = checkout_lock_path(install_root)
@@ -1337,10 +1433,7 @@ def checkout_lock_held(install_root: Path | str | None = None) -> bool:
     except OSError:
         return True
     try:
-        if not _try_lock(fd):
-            return True
-        _unlock(fd)
-        return False
+        return not _try_shared_lock(fd)
     except OSError:
         return False
     finally:
@@ -1366,7 +1459,7 @@ def _publish_exclusive(path: Path, body: bytes) -> bool:
             return True
         except FileExistsError:
             return False
-        except OSError as exc:
+        except (OSError, AttributeError) as exc:
             logger.debug("No hard link for the update marker (%s); exclusive create instead", exc)
     finally:
         with suppress(OSError):
@@ -1568,7 +1661,114 @@ class UpdateLock:
             self.acquired = self._claimed = False
             self._drop_checkout()
 
-    def __enter__(self) -> "UpdateLock":
+    def _claim_marker(self) -> bool:
+        try:
+            self.path.parent.mkdir(parents=True, exist_ok=True)
+        except OSError as exc:
+            self.holder = UpdateHolder(pid=0, age_seconds=0.0, reason=_marker_unwritable(self.path.parent, exc))
+            return False
+        _sweep_dead_tmp_siblings(self.path)
+        if _CLAIMS.get(str(self.path)) is None:
+            legacy = [claim for claim in legacy_profile_claims(self.path.parent)
+                      if not self._is_partner(claim.pid)]
+            if legacy:
+                self.holder = legacy[0]
+                return False
+        body = f"{os.getpid()}\n{int(time.time())}\n{_identity_line()}\n".encode()
+        try:
+            for _attempt in range(3):
+                # A7 rule 2: an exclusive create needs no mutex — it only succeeds on no marker.
+                if _publish_exclusive(self.path, body):
+                    self.acquired = True
+                    return True
+                with marker_mutex(self.path):
+                    existing = _read_marker(self.path)
+                    if existing is None:
+                        continue  # vanished between publish and read: retry
+                    if _live_partners(existing):
+                        return self._adopt_or_refuse(existing)
+                    if self._checkout_held_elsewhere():
+                        # R6: the marker's owner is dead but a process it started (completion,
+                        # build, git) still holds the checkout. The update is not over: keep
+                        # its marker and refuse as ``held``.
+                        self.holder = UpdateHolder(
+                            pid=0, held=True,
+                            age_seconds=max(existing.age(), 0.0) if existing.started_at is not None else 0.0)
+                        return False
+                    # Dead or malformed, judged under the mutex: reclaim and claim in one hold.
+                    with suppress(FileNotFoundError):
+                        self.path.unlink()
+                    if _publish_exclusive(self.path, body):
+                        self.acquired = True
+                        return True
+        except MarkerBusy:
+            self.holder = UpdateHolder(pid=0, age_seconds=0.0)
+            return False
+        except OSError as exc:
+            self.holder = UpdateHolder(pid=0, age_seconds=0.0, reason=_marker_unwritable(self.path, exc))
+            return False
+        self.holder = read_live_update(path=self.path, install_root=self.install_root) \
+            or UpdateHolder(pid=0, age_seconds=0.0)
+        return False
+
+    def _checkout_held_elsewhere(self) -> bool:
+        """The checkout lock is held, and not by this process's own update tree (our hold, or
+        a lock fd inherited from the update that spawned us — that tree may reclaim)."""
+        if self._checkout:
+            return False
+        path = checkout_lock_path(self.install_root)
+        if _HELD is not None and _HELD["path"] == str(path):
+            return False
+        # Only when held: a free lock is not taken by the inherited-fd lookup below.
+        return checkout_lock_held(self.install_root) and _inherited_lock_fd(path) is None
+
+    @staticmethod
+    def _is_partner(pid: int) -> bool:
+        return pid == os.getpid() or (pid and (pid == _handoff_pid() or _is_ancestor_pid(pid)))
+
+    def _adopt_or_refuse(self, existing: _Marker) -> bool:
+        """C1 rule 4: a LIVE claim by us, an ancestor or the hand-off partner is run under.
+        Called inside the marker mutex."""
+        partners = _live_partners(existing)
+        if not any(self._is_partner(p) and (p == os.getpid() or not _runtime_host_below(p)) for p in partners):
+            self.holder = UpdateHolder(pid=partners[0], age_seconds=existing.age() if existing.started_at else 0.0)
+            return False
+        own = _identity_line()
+        if os.getpid() not in partners and existing.delegate_pid not in partners \
+                and existing.create_time is not None and own:
+            # Rule 6: name ourselves as the delegate (line 4) so the claim stays visible if the
+            # partner (a hand-off script, the Tauri updater) dies while this update still runs.
+            base = existing.base if existing.base.endswith(b"\n") else existing.base + b"\n"
+            delegated = base + f"delegate:{os.getpid()} {own}\n".encode() \
+                + "".join(f"run:{run}\n" for run in existing.runs).encode()
+            _compare_and_swap(self.path, existing.raw, delegated)
+        return True
+
+    def _drop_checkout(self) -> None:
+        if self._checkout:
+            self._checkout = False
+            _release_checkout()
+
+    def release(self) -> None:
+        """Give back our part of the claim (A7 rule 5), decided under the marker mutex by
+        identity, not by the bytes we once wrote: whatever names this incarnation — as owner, or
+        as a delegate someone else wrote in (the hand-off script names its child) — is released;
+        a live delegate inherits an owner's claim. Only the outermost claim of a process
+        releases. Never raises."""
+        try:
+            if self._claimed:
+                key = str(self.path)
+                _CLAIMS[key] = _CLAIMS.get(key, 1) - 1
+                if _CLAIMS[key] <= 0:
+                    _CLAIMS.pop(key, None)
+                    _release_marker(self.path)
+        except OSError as exc:
+            logger.debug("Could not release update marker %s: %s", self.path, exc)
+        finally:
+            self.acquired = self._claimed = False
+            self._drop_checkout()
+
+    def __enter__(self) -> UpdateLock:
         self.acquire()
         return self
 

@@ -47,10 +47,10 @@ class CatalogEntry:
 
     name: str
     description: str
-    schema: Dict[str, Any]  # the full {"type":"function", "function": {...}} entry
+    schema: dict[str, Any]  # the full {"type":"function", "function": {...}} entry
     source: str  # "mcp" | "plugin" | "other"
     source_name: str  # toolset name, e.g. "mcp-github" or "kanban"
-    _tokens: List[str] = field(default_factory=list)  # pre-tokenized for BM25
+    _tokens: list[str] = field(default_factory=list)  # pre-tokenized for BM25
 
 
 _TOKEN_RE = re.compile(r"[A-Za-z0-9]+")
@@ -75,13 +75,13 @@ def _stem(token: str) -> str:
     return _thread_local.stemmer.stemWord(token)
 
 
-def _tokenize(text: str) -> List[str]:
+def _tokenize(text: str) -> list[str]:
     """Lowercase alphanumeric tokens, Snowball-stemmed (English); shared by the index and
     query paths so "issues" matches ``create_issue``."""
     return [_stem(token.lower()) for token in _TOKEN_RE.findall(text)] if text else []
 
 
-def _fn(td: Dict[str, Any]) -> Dict[str, Any]:
+def _fn(td: dict[str, Any]) -> dict[str, Any]:
     """The ``function`` block of a tool-def (``{}`` when absent/None)."""
     return td.get("function") or {}
 
@@ -102,22 +102,21 @@ def _registry_toolset(name: str) -> Optional[str]:
     return toolset if isinstance(toolset, str) else None
 
 
-def _entry_search_text(td: Dict[str, Any], source_label: str = "") -> str:
+def _entry_search_text(td: dict[str, Any], source_label: str = "") -> str:
     """Search-text blob: split name words + source label + description + top-level parameter
     names (schema bodies are noise with no recall gain). The ``mcp__`` prefix is dropped — it
     is in every MCP document, so its IDF is ~0. The source label lets a service-name query
     ("linear") reach a tool whose own name omits the vendor."""
     fn = _fn(td)
     name = fn.get("name", "")
-    if name.startswith("mcp__"):
-        name = name[len("mcp__"):]
+    name = name.removeprefix("mcp__")
     name_words = re.sub(r"[_.:-]", " ", name)
     extra = source_label if source_label and source_label not in name_words.split() else ""
     param_names = " ".join(((fn.get("parameters") or {}).get("properties") or {}).keys())
     return f"{name_words} {extra} {fn.get('description', '') or ''} {param_names}"
 
 
-def _classify_source(name: str) -> Tuple[str, str]:
+def _classify_source(name: str) -> tuple[str, str]:
     """Return (source_kind, source_name) for a registered tool name."""
     toolset = _registry_toolset(name)
     if toolset is None:
@@ -125,9 +124,9 @@ def _classify_source(name: str) -> Tuple[str, str]:
     return ("mcp" if toolset.startswith("mcp-") else "plugin", toolset)
 
 
-def build_catalog(tool_defs: List[Dict[str, Any]]) -> List[CatalogEntry]:
+def build_catalog(tool_defs: list[dict[str, Any]]) -> list[CatalogEntry]:
     """Build the deferred-tool catalog from the deferrable subset of tool-defs."""
-    catalog: List[CatalogEntry] = []
+    catalog: list[CatalogEntry] = []
     for td in tool_defs:
         fn = _fn(td)
         name = fn.get("name", "")
@@ -142,8 +141,8 @@ def build_catalog(tool_defs: List[Dict[str, Any]]) -> List[CatalogEntry]:
     return catalog
 
 
-def _bm25_score(query_tokens: List[str], doc_tokens: List[str], doc_lengths: List[int],
-                avg_dl: float, doc_freq: Dict[str, int], n_docs: int, k1: float = 1.5,
+def _bm25_score(query_tokens: list[str], doc_tokens: list[str], doc_lengths: list[int],
+                avg_dl: float, doc_freq: dict[str, int], n_docs: int, k1: float = 1.5,
                 b: float = 0.75) -> float:
     """Standard BM25 for one query against one document (inlined; the catalog is bounded —
     typically < 500 tools — so a dependency is not worth it)."""
@@ -158,10 +157,10 @@ def _bm25_score(query_tokens: List[str], doc_tokens: List[str], doc_lengths: Lis
     return score
 
 
-_CorpusStats = Tuple[List[int], float, Dict[str, int], int]  # doc_lengths, avg_dl, df, n_docs
+_CorpusStats = tuple[list[int], float, dict[str, int], int]  # doc_lengths, avg_dl, df, n_docs
 
 
-def _corpus_stats(catalog: List[CatalogEntry]) -> _CorpusStats:
+def _corpus_stats(catalog: list[CatalogEntry]) -> _CorpusStats:
     """Compute the BM25 statistics shared by every query over a catalog."""
     doc_lengths = [len(entry._tokens) for entry in catalog]
     avg_dl = sum(doc_lengths) / max(len(doc_lengths), 1)
@@ -169,7 +168,7 @@ def _corpus_stats(catalog: List[CatalogEntry]) -> _CorpusStats:
     return doc_lengths, avg_dl, dict(doc_freq), len(catalog)
 
 
-def _gate_token(query_tokens: List[str], doc_freq: Dict[str, int], n_docs: int) -> str:
+def _gate_token(query_tokens: list[str], doc_freq: dict[str, int], n_docs: int) -> str:
     """The query token with the highest IDF: the word that names the intent. ``send``,
     ``read``, ``create`` sit in dozens of tool documents and separate nothing; ``gmail``,
     ``github``, ``incident`` sit in a few and separate everything. A document without this
@@ -284,6 +283,28 @@ _RELIABILITY_SQL = (
 )
 
 
+def _state_db_path() -> Path:
+    """The state DB path, across both layouts.
+
+    Upstream split ``hermes_state`` into ``persistence/sqlite`` and left ``hermes_state`` as a
+    deprecation stand-in, so the old ``_default_db_path`` no longer exists. Resolve it where it
+    lives now and fall back to ``$HERMES_HOME/state.db``.
+    """
+    import os
+
+    for module_name in ("persistence.sqlite._state.paths", "persistence.sqlite._state",
+                        "sqlite_support"):
+        try:
+            mod = __import__(module_name, fromlist=["default_db_path"])
+            fn = getattr(mod, "default_db_path", None)
+            if callable(fn):
+                return Path(fn())
+        except Exception:
+            continue
+    home = os.environ.get("HERMES_HOME") or str(Path.home() / ".hermes")
+    return Path(home) / "state.db"
+
+
 def _recent_tool_results(db_path: Optional[Path], *, days: int, max_calls: int,
                          now: Optional[float]) -> List[Tuple[Any, Any]]:
     """Newest recorded ``(tool_name, content)`` tool results, or ``[]``.
@@ -294,10 +315,19 @@ def _recent_tool_results(db_path: Optional[Path], *, days: int, max_calls: int,
     is the only safe direction for this to fail. Read-only, no write lock, bounded row count.
     """
     try:
-        from hermes_state import _default_db_path, _ensure_test_isolation
-        from hermes_state_holders import read_only_db_uri
+        # The state-DB helpers moved out of the hermes_state monolith when upstream split it
+        # (hermes_state is now a deprecation stand-in). Import from their real homes, and fall
+        # back to the compatibility modules so this loader keeps working across generations.
+        try:
+            from persistence.sqlite._holder import _ensure_test_isolation
+            from persistence.sqlite._state.holders import read_only_db_uri
+        except Exception:
+            from sqlite_support import read_only_db_uri  # type: ignore[no-redef]
 
-        path = Path(db_path) if db_path is not None else _default_db_path()
+            def _ensure_test_isolation(_path) -> None:  # type: ignore[misc]
+                return None
+
+        path = Path(db_path) if db_path is not None else _state_db_path()
         _ensure_test_isolation(path)
         cutoff = (time.time() if now is None else now) - days * 86400
         conn = sqlite3.connect(read_only_db_uri(path), uri=True, timeout=1.0)
@@ -395,7 +425,12 @@ def search_catalog(catalog: List[CatalogEntry], query: str, limit: int = 5, *,
 _SENTENCE_END_RE = re.compile(r"(?<!\be\.g)(?<!\bi\.e)(?<!\betc)[.!?](?=\s|$)")
 
 
-def _short_desc(description: str, max_chars: int = 60) -> str:
+# A catalog line is its tool's first sentence: built-in tools keep that sentence within this cap
+# and lead with the key capability (tests/tools/test_tool_search.py pins it), so no line clips.
+CATALOG_SUMMARY_MAX_CHARS = 80
+
+
+def _short_desc(description: str, max_chars: int = CATALOG_SUMMARY_MAX_CHARS) -> str:
     """First sentence of a tool description, clipped to ``max_chars`` on a word boundary.
     ``e.g.``/``i.e.``/``etc.`` do not end a sentence; whitespace normalization and the regex
     search stay linear-time on hostile input."""
@@ -412,20 +447,20 @@ def _short_desc(description: str, max_chars: int = 60) -> str:
 def _listing_group_label(source_name: str) -> str:
     """Human-facing group heading for a toolset, e.g. ``mcp-github`` -> ``github``."""
     label = source_name or "other"
-    return label[4:] if label.startswith("mcp-") else label
+    return label.removeprefix("mcp-")
 
 
-def hidden_declared_sources() -> List[Dict[str, Any]]:
+def hidden_declared_sources() -> list[dict[str, Any]]:
     """Return deterministic summaries for declared MCP servers hidden by their check."""
     from hermes_platform import declaration
-    from tools.mcp_liveness import unavailable_details
+    from tools.mcp.liveness import unavailable_details
     from tools.registry import registry
 
-    grouped: Dict[str, List[Any]] = {}
+    grouped: dict[str, list[Any]] = {}
     for entry in registry.get_all_entries():
         if entry.toolset.startswith("mcp-"):
             grouped.setdefault(entry.toolset[4:], []).append(entry)
-    rows: List[Dict[str, Any]] = []
+    rows: list[dict[str, Any]] = []
     for server_name in sorted(grouped):
         if declaration.lookup(server_name) is None:
             continue
@@ -441,14 +476,14 @@ def hidden_declared_sources() -> List[Dict[str, Any]]:
 
 
 def build_catalog_listing_with_form(
-    deferrable: List[Dict[str, Any]], *, max_tokens: int = 4000) -> Tuple[Optional[str], str]:
+    deferrable: list[dict[str, Any]], *, max_tokens: int = 4000) -> tuple[Optional[str], str]:
     """Render the deferred-catalog manifest: ``- name: short desc`` lines grouped per source.
     Returns ``(text, form)``; form is ``"full"``, ``"names"``, ``"mixed"`` (oversized servers
     collapsed to a name + count line), ``"groups"`` (every server summarized) or ``"none"``
     (over budget even summarized -> text is None). Ordering is deterministic (sorted groups
     and tools) so the block is byte-stable — the request prefix stays cacheable. Degradation
     is PER SERVER, largest first: one huge server must not cost a small one its listing."""
-    groups: Dict[str, List[Tuple[str, str]]] = {}
+    groups: dict[str, list[tuple[str, str]]] = {}
     for td in deferrable:
         fn = _fn(td)
         name = fn.get("name", "")
@@ -466,18 +501,23 @@ def build_catalog_listing_with_form(
         if mode == "summary":
             return (f"{label} ({len(tools)} tools — names not listed; "
                     f"discover via `{TOOL_SEARCH_NAME}`)")
-        lines = [f"{label} tools ({len(tools)}):"]
         if mode == "full":
-            lines.extend(f"- {name}: {desc}" if desc else f"- {name}" for name, desc in tools)
+            lines = [f"- {name}: {desc}" if desc else f"- {name}" for name, desc in tools]
         else:
-            lines.append(", ".join(name for name, _ in tools))
-        return "\n".join(lines)
+            lines = [", ".join(name for name, _ in tools)] if len(tools) > 1 else [f"- {tools[0][0]}"]
+        # A one-tool group's "<label> tools (1):" heading says nothing its single line does not.
+        return "\n".join(lines if len(tools) == 1 else [f"{label} tools ({len(tools)}):", *lines])
 
     header = ("Deferred tool catalog (call schemas via "
               f"`{TOOL_DESCRIBE_NAME}`, invoke via `{TOOL_CALL_NAME}`):")
 
-    def assemble_if_fits(modes: Dict[str, str]) -> Optional[str]:
-        available_blocks = {label: render_group(label, modes[label]) for label in groups}
+    def assemble_if_fits(modes: dict[str, str]) -> Optional[str]:
+        # Headless one-tool lines go first, straight under the catalog header: placed between
+        # groups they would read as members of the group above them.
+        singles = [render_group(label, modes[label]) for label in sorted(groups)
+                   if len(groups[label]) == 1 and modes[label] != "summary"]
+        available_blocks = {label: render_group(label, modes[label]) for label in groups
+                            if len(groups[label]) > 1 or modes[label] == "summary"}
         unavailable_blocks = {
             row["name"]: (
                 f"{row['name']} ({row['tool_count']} tools unavailable: {row['unavailable']})"
@@ -490,18 +530,20 @@ def build_catalog_listing_with_form(
             available_blocks[label] if label in available_blocks else unavailable_blocks[label]
             for label in sorted(available_blocks | unavailable_blocks)
         ]
-        text = "\n".join([header] + blocks)
+        text = "\n".join([header] + singles + blocks)
         return text if math.ceil(len(text) / CHARS_PER_TOKEN) <= max_tokens else None
 
     for mode in ("full", "names"):  # 1. everything full; 2. everything names-only
-        modes = {lbl: mode for lbl in groups}
-        text = assemble_if_fits(modes)
+        text = assemble_if_fits({lbl: mode for lbl in groups})
         if text is not None:
             return text, mode
-    # 3. Collapse the LARGEST rendered groups first (deterministic: size then label).
+    # 3. Collapse the LARGEST rendered groups first (deterministic: size then label); the servers
+    # left uncollapsed get their full lines back when those fit, else names-only.
+    summarized: set[str] = set()
     for lbl in sorted(groups, key=lambda lbl: (-len(render_group(lbl, "names")), lbl)):
-        modes[lbl] = "summary"
-        text = assemble_if_fits(modes)
-        if text is not None:
-            return text, "groups" if all(m == "summary" for m in modes.values()) else "mixed"
+        summarized.add(lbl)
+        for rest in ("full", "names"):
+            text = assemble_if_fits({g: "summary" if g in summarized else rest for g in groups})
+            if text is not None:
+                return text, "groups" if len(summarized) == len(groups) else "mixed"
     return None, "none"
