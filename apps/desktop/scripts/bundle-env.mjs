@@ -1,4 +1,4 @@
-// Defaults must run before bundled modules resolve paths or onboarding flags.
+// Defaults must run before bundled modules resolve paths or feature flags.
 // An esbuild define would replace reads, not populate the child process env.
 // Match scripts/releases/bundle_env.py and the channel request decoder.
 const ALLOWED_KEYS = new Set([
