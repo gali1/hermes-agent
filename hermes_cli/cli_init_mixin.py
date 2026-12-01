@@ -121,6 +121,17 @@ def lease_handed_over(cli, held):
         raise RuntimeError("session_already_owned")
 
 
+def session_history_path(hermes_home, session_id) -> "Path":
+    """The prompt-history file for one session.
+
+    Up-arrow must cycle what was asked in THIS conversation, not every prompt ever typed.
+    Keying the file by session id gives that, and resuming the same session keeps its own
+    history. With no id we fall back to the shared file so nothing is ever lost.
+    """
+    sid = "".join(c if (c.isalnum() or c in "-_") else "_" for c in str(session_id or ""))[:64]
+    return (Path(hermes_home) / f".hermes_history.{sid}") if sid else (Path(hermes_home) / ".hermes_history")
+
+
 class CLIInitMixin:
     """HermesCLI constructor phases: display options, model/provider routing, turn limits, toolsets, checkpoints, prompt/reasoning, runtime state, session store and UI state."""
 
@@ -432,7 +443,11 @@ class CLIInitMixin:
         self.session_id = resume or new_session_id(self.session_start)
         getattr(self, "_write_terminal_breadcrumb", lambda: None)()
 
-        self._history_file = _hermes_home / ".hermes_history"
+        # Prompt history is scoped to THIS session: up-arrow cycles what you asked in this
+        # conversation, not every prompt ever typed across every session. The file is keyed by
+        # session id, so resuming the same session keeps its own history, and a fresh session
+        # starts clean. Falls back to the shared file only when there is no session id.
+        self._history_file = session_history_path(_hermes_home, self.session_id)
         self._last_invalidate: float | None = None  # throttles UI repaints (None = never; monotonic epoch is arbitrary)
         self._init_ui_state()
 
