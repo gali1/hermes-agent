@@ -17,8 +17,7 @@ _SOURCE_CHOICES = [
     "nvidia", "openai", "anthropic", "huggingface", "voltagent", "gstack", "minimax"]
 
 
-def build_skills_parser(subparsers, *, cmd_skills: Callable,
-                        cmd_skills_adaptive: Callable | None = None) -> None:
+def build_skills_parser(subparsers, *, cmd_skills: Callable) -> None:
     """Attach the ``skills`` subcommand to ``subparsers``."""
     skills_parser = subparsers.add_parser(
         "skills", help="Search, install, configure, and manage skills",
@@ -174,13 +173,5 @@ def build_skills_parser(subparsers, *, cmd_skills: Callable,
     # config sub-action: interactive enable/disable
     skills_subparsers.add_parser(
         "config", help="Interactive skill configuration — enable/disable individual skills")
-
-    # `hermes skills adaptive ...` (Release 2, Phase 16.11). Kept optional so
-    # existing callers and tests that build the parser still work unchanged.
-    from hermes_cli.subcommands.skills_adaptive import build_skills_adaptive_parser
-    build_skills_adaptive_parser(
-        skills_subparsers,
-        cmd_skills_adaptive=cmd_skills_adaptive or cmd_skills,
-    )
 
     skills_parser.set_defaults(func=cmd_skills)

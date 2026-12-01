@@ -193,24 +193,6 @@ def _add_top_level_flags(parser: argparse.ArgumentParser) -> None:
         "runs that can't prompt."))
     inherited(parser, "--skills", "-s", action="append", default=None,
               help="Preload one or more skills for the session (repeat flag or comma-separate)")
-    inherited(parser, "--adaptive-skills", choices=["off", "always", "auto", "semi"], default=None,
-              help="Adaptive skill controller mode for this run (default: skills.adaptive.mode)")
-    inherited(parser, "--adaptive-skills-profile", default=None,
-              help="Named adaptive weights/profile (default: skills.adaptive.profile)")
-    inherited(parser, "--adaptive-skills-debug", action="store_true", default=False,
-              help="Print per-turn adaptive scoring to the debug log")
-    inherited(parser, "--adaptive-skills-report", action="store_true", default=False,
-              help="Print the adaptive metrics report at session end")
-    inherited(parser, "--adaptive-skills-no-parallel", action="store_true", default=False,
-              help="Suppress the controller's delegation recommendations (delegate_task keeps working)")
-    inherited(parser, "--adaptive-skills-max-active", type=int, default=None,
-              help="Override skills.adaptive.max_active for this run")
-    inherited(parser, "--adaptive-skills-learning", action="store_true", default=False,
-              help="Enable adaptive learning writes for this run")
-    inherited(parser, "--adaptive-skills-reset-learning", action="store_true", default=False,
-              help="Clear learned adaptive tables (writes a backup first) and exit")
-    inherited(parser, "--adaptive-skills-show-state", action="store_true", default=False,
-              help="Print the adaptive controller state and exit")
     inherited(parser, "--yolo", action="store_true", default=False,
               help="Bypass all dangerous command approval prompts (use at your own risk)")
     inherited(parser, "--pass-session-id", action="store_true", default=False,
