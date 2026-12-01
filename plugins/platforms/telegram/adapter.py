@@ -399,6 +399,46 @@ def _separate_chunk_indicator_from_fence(text: str) -> str:
     return _CHUNK_INDICATOR_ON_FENCE_RE.sub(r'```\n\g<indicator>', text)
 
 
+# Code regions Telegram parses as opaque: fenced blocks first, then inline spans.
+_MDV2_CODE_REGION_RE = re.compile(r'(```[\s\S]*?```|`[^`]+`)')
+# An unescaped `||` — the spoiler delimiter — outside those regions.
+_SPOILER_DELIM_RE = re.compile(r'(?<!\\)\|\|')
+# Trailing " (N/M)" chunk marker that truncate_message() appends (parens escaped by the caller).
+_CHUNK_INDICATOR_SUFFIX_RE = re.compile(r'( \\?\(\d+/\d+\\?\))$')
+
+
+def _count_spoiler_delims(text: str) -> int:
+    """Count unescaped ``||`` outside fenced/inline code — i.e. what Telegram's parser sees."""
+    return sum(
+        len(_SPOILER_DELIM_RE.findall(seg))
+        for idx, seg in enumerate(_MDV2_CODE_REGION_RE.split(text)) if idx % 2 == 0)
+
+
+def _balance_spoiler_chunks(chunks: List[str]) -> List[str]:
+    """Keep ``||spoiler||`` balanced across chunk boundaries.
+
+    ``truncate_message()`` closes and reopens fenced blocks at a split but knows nothing about
+    spoilers, so a cut inside ``||spoiler||`` leaves one delimiter in each chunk. Telegram then
+    rejects *both* chunks — the trailing opener with "can't find end of spoiler entity", and the
+    orphan closer (which just opens a new one) the same way — and the reply silently degrades to
+    plain text. Close the spoiler at the chunk end and reopen it in the next chunk.
+    """
+    out: List[str] = []
+    reopen = False
+    for chunk in chunks:
+        if reopen and chunk:
+            chunk = '||' + chunk
+        if _count_spoiler_delims(chunk) % 2:
+            m = _CHUNK_INDICATOR_SUFFIX_RE.search(chunk)
+            cut = m.start() if m else len(chunk)  # keep the " (N/M)" marker outside the spoiler
+            chunk = chunk[:cut] + '||' + chunk[cut:]
+            reopen = True
+        else:
+            reopen = False
+        out.append(chunk)
+    return out
+
+
 # MarkdownV2 has no table syntax, so pipe tables become bullet groups via convert_table_to_bullets().
 from gateway.platforms.helpers import (
     TABLE_SEPARATOR_RE as _TABLE_SEPARATOR_RE, compile_mention_patterns, convert_table_to_bullets as _wrap_markdown_tables)
@@ -3501,6 +3541,26 @@ class TelegramAdapter(TelegramHeldInboundMixin, BasePlatformAdapter):
             _TimedOut = None  # type: ignore[assignment,misc]
         return _NetErr, _BadReq, _TimedOut
 
+    def _format_and_chunk(self, content: str) -> List[str]:
+        """MarkdownV2 for ``content``, split for delivery.
+
+        A split can land inside a fenced block (``truncate_message()`` closes/reopens it) or inside a
+        ``||spoiler||`` (closed/reopened here) — either way every chunk still parses.
+        """
+        chunks = self.truncate_message(self.format_message(content), self.MAX_MESSAGE_LENGTH, len_fn=utf16_len)
+        if len(chunks) > 1:
+            # truncate_message appends a raw " (1/2)" suffix; escape the MarkdownV2-special parentheses.
+            chunks = [
+                _separate_chunk_indicator_from_fence(re.sub(r" \((\d+)/(\d+)\)$", r" \\(\1/\2\\)", chunk))
+                for chunk in chunks
+            ]
+        balanced = _balance_spoiler_chunks(chunks)
+        if all(utf16_len(chunk) <= self.MAX_MESSAGE_LENGTH for chunk in balanced):
+            chunks = balanced
+        # else: the two inserted delimiters would overflow an already-cap-sized chunk — keep the raw
+        # split (that chunk degrades to plain text instead of failing with "message is too long").
+        return chunks
+
     async def _send_chunk_markdown_or_plain(self, chunk: str, send_kwargs: Dict[str, Any]):
         """MarkdownV2 first; on a parse/markdown rejection resend as stripped plain text."""
         try:
@@ -3714,13 +3774,7 @@ class TelegramAdapter(TelegramHeldInboundMixin, BasePlatformAdapter):
                     if rich_result.success:
                         await self._retrigger_typing(chat_id, metadata)
                     return rich_result
-            chunks = self.truncate_message(self.format_message(content), self.MAX_MESSAGE_LENGTH, len_fn=utf16_len)
-            if len(chunks) > 1:
-                # truncate_message appends a raw " (1/2)" suffix; escape the MarkdownV2-special parentheses.
-                chunks = [
-                    _separate_chunk_indicator_from_fence(re.sub(r" \((\d+)/(\d+)\)$", r" \\(\1/\2\\)", chunk))
-                    for chunk in chunks
-               ]
+            chunks = self._format_and_chunk(content)
             return await self._send_chunks(chat_id, chunks, delivered, reply_to, metadata, error_types)
         except Exception as e:
             classified = self._classify_send_exception(e, error_types)
