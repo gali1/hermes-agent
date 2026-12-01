@@ -301,12 +301,13 @@ def _windows_save(dest: Path) -> bool:
     return _ps_clipboard(ps, 15, "Windows", dest)
 
 
-# ── Clipboard image *files* (Explorer/Finder/URI-list copies) ────────────
+# ── Clipboard image *files* (a file copied in Explorer/Finder/Nautilus) ──
 #
-# Distinct from the bitmap strategies above: copying a file in Explorer puts a FileDrop list
-# on the clipboard, not a bitmap. Reading the file directly keeps the original bytes (no
-# re-encode) and works for any path the OS can open — other volumes, mapped drives, SMB
-# shares, NFS mounts. Paths travel as base64 so non-ASCII names survive the PowerShell hop.
+# A separate question from the bitmap strategies above. Copying a file puts a FileDrop
+# list on the clipboard, not a bitmap; reading the file itself keeps the original bytes
+# (no re-encode) and works for any path the OS can open — other volumes, mapped drives,
+# SMB shares, NFS mounts. Paths cross the PowerShell boundary base64'd so non-ASCII names
+# survive the console code page.
 
 _PS_FILE_LIST = (
     "try { "
@@ -320,6 +321,26 @@ _PS_FILE_LIST = (
 )
 
 
+def _decode_file_list(stdout: str, *, require_exists: bool = True) -> list[Path]:
+    """Base64 lines -> image paths (existence-checked on the PowerShell side by default)."""
+    out: list[Path] = []
+    for line in (stdout or "").splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            raw = base64.b64decode(line, validate=True).decode("utf-8")
+        except Exception:
+            continue
+        candidate = Path(raw)
+        if candidate.suffix.lower() not in _FILE_IMAGE_EXTS:
+            continue
+        if require_exists and not os.path.isfile(candidate):
+            continue
+        out.append(candidate)
+    return out
+
+
 def _windows_file_images() -> list[Path]:
     ps = _get_ps_exe()
     if ps is None:
@@ -329,18 +350,27 @@ def _windows_file_images() -> list[Path]:
     except Exception as e:
         logger.debug("Windows clipboard file-list probe failed: %s", e)
         return []
+    return _decode_file_list(r.stdout) if r.returncode == 0 else []
+
+
+def _windows_file_images_from_wsl() -> list[Path]:
+    """WSL2: the FileDrop list holds Windows paths; translate each to a mounted path."""
+    try:
+        r = subprocess.run(["powershell.exe", *_PS_FLAGS, "-Command", _PS_FILE_LIST],
+                           timeout=8, **_TEXT)
+    except Exception as e:
+        logger.debug("WSL clipboard file-list probe failed: %s", e)
+        return []
     if r.returncode != 0:
         return []
     out: list[Path] = []
-    for line in (r.stdout or "").splitlines():
-        line = line.strip()
-        if not line:
-            continue
+    for win_path in _decode_file_list(r.stdout, require_exists=False):
         try:
-            candidate = Path(base64.b64decode(line, validate=True).decode("utf-8"))
+            translated = subprocess.run(["wslpath", "-u", str(win_path)], timeout=3, **_TEXT)
         except Exception:
             continue
-        if candidate.suffix.lower() in _FILE_IMAGE_EXTS and os.path.isfile(candidate):
+        candidate = Path((translated.stdout or "").strip())
+        if candidate.name and candidate.suffix.lower() in _FILE_IMAGE_EXTS and os.path.isfile(candidate):
             out.append(candidate)
     return out
 
@@ -385,7 +415,11 @@ def _linux_file_images() -> list[Path]:
 
 
 def clipboard_image_files() -> list[Path]:
-    """Image files currently sitting on the clipboard (copied in a file manager), if any."""
+    """Image *files* currently on the clipboard (copied in a file manager), if any.
+
+    Returns only paths the current process can open; every probe is wrapped so a blocked
+    or absent clipboard degrades to "no file images" instead of breaking a paste.
+    """
     try:
         if sys.platform == "darwin":
             single = _macos_clipboard_file_image()
@@ -400,31 +434,6 @@ def clipboard_image_files() -> list[Path]:
     except Exception as e:  # a blocked clipboard must never break a paste
         logger.debug("clipboard image-file probe failed: %s", e)
         return []
-
-
-def _windows_file_images_from_wsl() -> list[Path]:
-    """WSL2: the Windows clipboard holds Windows paths — translate them to /mnt paths."""
-    try:
-        r = subprocess.run(["powershell.exe", *_PS_FLAGS, "-Command", _PS_FILE_LIST], timeout=8, **_TEXT)
-    except Exception:
-        return []
-    out: list[Path] = []
-    for line in (r.stdout or "").splitlines():
-        line = line.strip()
-        if not line:
-            continue
-        try:
-            win = Path(base64.b64decode(line, validate=True).decode("utf-8"))
-        except Exception:
-            continue
-        try:
-            translated = Path(subprocess.run(
-                ["wslpath", "-u", str(win)], timeout=3, **_TEXT).stdout.strip() or "")
-        except Exception:
-            continue
-        if translated and translated.suffix.lower() in _FILE_IMAGE_EXTS and os.path.isfile(translated):
-            out.append(translated)
-    return out
 
 
 # ── Linux: WSL (powershell.exe) → Wayland (wl-paste) → X11 (xclip) ───────

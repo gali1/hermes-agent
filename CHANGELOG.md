@@ -57,6 +57,7 @@ infrastructure merely because it once worked.
 - `tests/hermes_cli/ -k 'parser or subcommand'` passes; `hermes integrity` is registered
   alongside every existing subcommand (superset preserved) and `hermes integrity status`
   runs against an isolated `HERMES_HOME`.
+
 ## 2026-11-12 — Two runtime warnings fixed at their cause: the teardown-race RPC rejection and the 12.1s dashboard loop stall
 
 Both warnings were false alarms *about* a real event, so neither is silenced:

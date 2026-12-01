@@ -6,8 +6,9 @@ order the runtime guard (``check_all_command_guards``) applies them:
 
 1. container-skip gate (isolated backends bypass all guards), 2. hardline blocklist (never
 bypassable, fires before yolo/off), 3. sudo-stdin guard (unconditional), 4. user ``approvals.deny``
-rules (fire before yolo/off), 5. yolo / ``approvals.mode: off`` bypass, 6. permanent
-``command_allowlist``, 7. dangerous-pattern detection (would prompt).
+rules (fire before yolo/off), 5. infrastructure-mutation review (hypervisor / VM / firewall state
+changes always reach a human, whatever the mode), 6. yolo / ``approvals.mode: off`` bypass,
+7. permanent ``command_allowlist``, 8. dangerous-pattern detection (would prompt).
 """
 
 from __future__ import annotations
@@ -42,6 +43,9 @@ def evaluate_command(command: str, env_type: str = "local") -> dict:
         pass
 
     variants = list(approval_detection._command_detection_variants(command))
+    # A hypervisor / VM / firewall state change is reviewed by a human in EVERY mode, and an
+    # isolated backend does not weaken that: the change reaches the real host over ssh or an API.
+    is_infra, infra_desc = approval_detection.detect_infra_mutation(command)
 
     def result(verdict: str, rule=None, detail: str = "") -> dict:
         return {
@@ -52,7 +56,7 @@ def evaluate_command(command: str, env_type: str = "local") -> dict:
 
     # 1. Isolated container backends skip every guard except the operator's approvals.deny
     #    (fires BEFORE the hardline floor at runtime).
-    if approval._should_skip_container_guards(env_type):
+    if not is_infra and approval._should_skip_container_guards(env_type):
         deny_pattern = approval_floors._match_user_deny_rule(command)
         if deny_pattern is not None:
             return result(
@@ -89,7 +93,17 @@ def evaluate_command(command: str, env_type: str = "local") -> dict:
                    "config.yaml (blocked even under --yolo / mode=off)",
         )
 
-    # 5. Yolo / approvals.mode=off bypass.
+    # 5. Infrastructure mutations — human review required in every mode, never allowlisted.
+    if is_infra:
+        return result(
+            "ask-approval", rule=infra_desc,
+            detail=("infrastructure mutation: the runtime routes it to a human reviewer in "
+                    "every approval mode (yolo, off, manual, smart), never to the command-only "
+                    "smart reviewer, offers no permanent/session allowlist entry, and BLOCKS it "
+                    "when no interactive user or gateway is present"),
+        )
+
+    # 6. Yolo / approvals.mode=off bypass.
     if (approval._YOLO_MODE_FROZEN
             or approval.is_current_session_yolo_enabled()
             or approval_context._get_approval_mode() == "off"):
@@ -99,11 +113,11 @@ def evaluate_command(command: str, env_type: str = "local") -> dict:
                    "only hardline/deny rules would block",
         )
 
-    # 6. Permanent command_allowlist.
+    # 7. Permanent command_allowlist.
     if approval_floors._command_matches_permanent_allowlist(command):
         return result("allow", detail="matches command_allowlist in config.yaml (permanently approved)")
 
-    # 7. Dangerous-pattern detection → would prompt.
+    # 8. Dangerous-pattern detection → would prompt.
     is_dangerous, pattern_key, description = approval_detection.detect_dangerous_command(command)
     if is_dangerous:
         return result(

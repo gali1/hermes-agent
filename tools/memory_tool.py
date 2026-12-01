@@ -359,16 +359,6 @@ _ENHANCED_ADVERTISEMENT = (
     "(memory_id) returns one to recall. Use these instead of editing memories.db directly."
 )
 
-# Parameters only the enhanced actions read; withheld from the schema with them.
-_ENHANCED_ONLY_PARAMS = ("query", "limit", "memory_type", "graph_expand", "temporal", "memory_id")
-
-_ENHANCED_ADVERTISEMENT = (
-    "ENHANCED (when memory.enhanced is enabled): 'search' and 'recall' query the local "
-    "structured memory store ('recall' adds rank fusion, graph expansion and temporal "
-    "windows); 'conflicts' lists contradicting memories; 'timeline' and 'topics' browse; "
-    "'health' reports store status; 'reinforce' bumps a memory's evidence count."
-)
-
 
 def _enhanced_memory_action(
     action: str,

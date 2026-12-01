@@ -207,9 +207,9 @@ class CLICommandsSessionToolsMixin:
             if image_path.suffix.lower() not in _IMAGE_EXTENSIONS:
                 return _cp(_dim_line(_t("image.unsupported", name=image_path.name)))
             try:
-                _path, placeholder = self._stage_paste_image_file(image_path)
+                _staged, placeholder = self._stage_paste_image_file(image_path)
             except Exception as exc:
-                return _cp(_dim_line(f"(>_<) Could not stage {image_path.name}: {exc}"))
+                return _cp(_dim_line(f"  Could not stage {image_path.name}: {exc}"))
             return self._paste_image_reference(placeholder, label=f"Image staged from {image_path.name}")
 
         captured = self._capture_paste_image()

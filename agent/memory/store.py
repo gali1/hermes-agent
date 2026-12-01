@@ -432,6 +432,7 @@ def _apply_topical_gate(envelope: Dict[str, Any], topical_only: bool) -> Dict[st
     out["filtered_untopical"] = len(results) - len(kept)
     return out
 
+
 def _iso_ts(value: Any) -> Optional[str]:
     """Normalise an event timestamp to the store's ``YYYY-MM-DD HH:MM:SS`` form.
 

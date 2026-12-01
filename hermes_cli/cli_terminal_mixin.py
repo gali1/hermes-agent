@@ -593,19 +593,19 @@ class CLITerminalMixin:
         after the clipboard has moved on. Mirrors :meth:`_tui_collapse_paste` on purpose.
         Returns ``(path, placeholder)`` or ``None`` when the clipboard holds no image.
         """
-        from hermes_cli import paste_capture
+        from hermes_cli import paste_image
         counter = getattr(self, "_tui_paste_counter", 0) + 1
-        staged = paste_capture.capture_clipboard_image(get_hermes_home() / "pastes", counter)
-        if staged is None:
+        captured = paste_image.capture_clipboard(paste_image.paste_dir(), counter)
+        if captured is None:
             return None
-        path, origin = staged
+        path, origin = captured
         self._tui_paste_counter = counter
         if path not in self._attached_images:
             self._attached_images.append(path)
             # The attachment badge numbers itself from _image_counter, not from the paste
             # counter — without this a staged paste showed "Image #0" under a "#1" reference.
             self._image_counter = getattr(self, "_image_counter", 0) + 1
-        return path, paste_capture.image_placeholder(counter, path, origin=origin)
+        return path, paste_image.placeholder(counter, path, origin=origin)
 
     def _stage_paste_image_file(self, src):
         """Copy an image file from *src* into ``~/.hermes/pastes/`` and attach it.
@@ -614,14 +614,15 @@ class CLITerminalMixin:
         a mapped drive, an SMB share, an NFS mount — lands in the same place a paste would,
         byte-for-byte, and gets the same placeholder. Returns ``(path, placeholder)``.
         """
-        from hermes_cli import paste_capture
+        from hermes_cli import paste_image
         counter = getattr(self, "_tui_paste_counter", 0) + 1
-        staged = paste_capture.stage_image_file(src, get_hermes_home() / "pastes", counter)
+        staged = paste_image.stage_path(src, paste_image.paste_dir(), counter)
         self._tui_paste_counter = counter
         if staged not in self._attached_images:
             self._attached_images.append(staged)
+            # Badge numbering comes from _image_counter; keep it in step with the paste counter.
             self._image_counter = getattr(self, "_image_counter", 0) + 1
-        return staged, paste_capture.image_placeholder(counter, staged, origin=src)
+        return staged, paste_image.placeholder(counter, staged, origin=src)
 
     def _write_osc52_clipboard(self, text: str) -> None:
         """Copy *text* to the terminal clipboard via OSC 52.

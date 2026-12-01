@@ -283,6 +283,8 @@ def test_junk_purge_can_be_disabled(tmp_path):
     assert store.get(junk, track_access=False)["status"] == "active"
     backend.shutdown()
 
+
+
 def test_search_results_surface_evidence_attribution(tmp_path):
     """B6 travels through the facade without changing the result contract."""
     backend = EnhancedMemoryBackend(str(tmp_path), {"enabled": True})

@@ -708,7 +708,9 @@ class EnhancedMemoryBackend:
                     else "user_preference"
                 )
             tags = [*tags, "provenance:" + provenance.kind]
-            capture["provenance"] = provenance.to_dict()
+            # Provenance rides on `metadata["provenance"]` (read by recall); `capture`
+            # stays the audit record of role + filter version only, which is the
+            # contract the capture-gate audit reads back verbatim.
             result = store.store(
                 content,
                 memory_type=candidate.get("memory_type") or "fact",
