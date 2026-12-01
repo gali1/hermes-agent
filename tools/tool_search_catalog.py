@@ -27,7 +27,7 @@ try:  # optional: pure Python, but absent from lean/3.12 installs
 except ImportError:  # no stemmer -> raw tokens still index and match
     snowballstemmer = None  # type: ignore[assignment]
 
-from tools.delegate_tool_results import _looks_like_error_output
+from agent.subagents.results import _looks_like_error_output
 
 logger = logging.getLogger(__name__)
 
