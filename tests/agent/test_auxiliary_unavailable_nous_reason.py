@@ -5,6 +5,8 @@ back; the failure must still reach the operator (one WARNING) and the goal-loop 
 """
 import logging
 
+import pytest
+
 import hermes_yaml as yaml
 
 import agent.auxiliary_unavailable as unavailable
@@ -64,3 +66,43 @@ def test_never_logged_in_is_debug_but_a_dead_credential_warns(caplog, monkeypatc
     assert levels == {logging.DEBUG}, caplog.records
     assert {rec.levelno for rec in caplog.records if loud in rec.getMessage()} == {logging.WARNING}
     assert "hermes model" in quiet  # the goal judge still gets the remediation text
+
+
+def test_never_logged_in_vision_walk_logs_no_nous_warning(caplog, monkeypatch, tmp_path):
+    """The vision auto chain's Nous step (real resolver, no Nous login) must log no WARNING.
+
+    The resolver raises "not logged in" WITH ``code=nous_auth_missing``; the walk then reaches the
+    ``_try_nous`` and ``resolve_provider_client`` summaries too, so all three sites are covered.
+    """
+    _reset(monkeypatch)
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    from agent.auxiliary_client import resolve_provider_client
+
+    with caplog.at_level(logging.DEBUG):
+        assert resolve_provider_client("nous", None, is_vision=True) == (None, None)
+
+    assert "not logged into Nous Portal" in (unavailable.nous_credential_failure_detail() or "")
+    warned = [rec.getMessage() for rec in caplog.records if rec.levelno >= logging.WARNING and "Nous" in rec.getMessage()]
+    assert warned == []
+
+
+def _unreadable_auth_store(provider):
+    raise OSError("auth.json unreadable")
+
+
+@pytest.mark.parametrize("state_reader", [
+    lambda provider: {"tokens": {"access_token": "stale"}},
+    _unreadable_auth_store,
+], ids=["stored-login", "unreadable-store"])
+def test_dead_credential_with_missing_code_still_warns(caplog, monkeypatch, state_reader):
+    """A ``nous_auth_missing*`` code still warns when a login is stored, or the store can't be read."""
+    _reset(monkeypatch)
+    monkeypatch.setattr("hermes_cli.auth.get_provider_auth_state", state_reader)
+    dead = AuthError("Session expired and no refresh token is available.", provider="nous",
+                     code="nous_auth_missing_refresh_token", relogin_required=True)
+
+    with caplog.at_level(logging.DEBUG, logger="agent.auxiliary_unavailable"):
+        detail = unavailable.record_nous_credential_failure(dead)
+
+    levels = {rec.levelno for rec in caplog.records if detail in rec.getMessage()}
+    assert levels == {logging.WARNING}, caplog.records
