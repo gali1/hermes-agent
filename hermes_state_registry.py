@@ -26,6 +26,30 @@ Lifecycle rules:
   can escape while any handle for that path is still inside checkpoint/WAL-unlink.
 - Maintenance callers borrow handles with a temporary registry reference instead of
   iterating an unpinned snapshot.
+
+Phase 10 (execution-integrity directive) audit — why the remaining bare ``SessionDB()`` sites are
+NOT routed through this registry, recorded deliberately rather than left as an omission
+(``tests/hermes_state/test_session_db_construction_audit.py`` executes the counts):
+
+* The constructor cannot be the adoption point. ``acquire()`` *constructs* through
+  ``SessionDB(db_path=path)`` (see ``_open_session_db``), so routing ``__init__`` through the
+  registry would recurse. A ``__new__`` trick could return a live shared instance, but Python then
+  runs ``__init__`` on it again — re-opening the connection and resetting the read pool/token
+  writer under every holder — and would silently ignore the arguments the caller passed. Above all
+  ``acquire()`` always opens a WRITER, so a caller that asked for ``read_only=True`` would receive
+  one that writes: a contract break, not an optimisation.
+* 18 of the 21 construction sites in this tree (18 modules) are exactly that: ``read_only=True``
+  readers — ``gateway/wake.py``, ``hermes_cli/{status,main,main_agent_cmds,main_tui_launch,
+  cli_info_mixin,sessions_cmd,sessions_repair_profiles,terminal_breadcrumbs,update_cmd_maint,
+  web_server_sessions,console_engine}.py``, the achievements dashboard, and ``tools/*``. The
+  read/write split in ``hermes_state`` exists so those never add a writer beside a live gateway.
+* The 3 writer sites are one-shot CLI/recovery flows that close inside the function that opened
+  them (``sessions_cmd``'s post-repair count, ``session_recovery._fresh_destination``'s schema
+  bootstrap, ``console_engine``'s mutating commands). A single-threaded CLI holding one handle has
+  one writer either way, so ``acquire()`` would only add refcount/generation bookkeeping to code
+  that can never observe a second writer.
+* Every long-lived in-process writer already acquires here (gateway, tui_gateway, cron scheduler,
+  agent turn, kanban dispatch, goals/loops) — that is why 30 modules import this registry.
 """
 
 from __future__ import annotations

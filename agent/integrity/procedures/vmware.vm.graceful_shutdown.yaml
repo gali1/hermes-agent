@@ -1,0 +1,29 @@
+id: vmware.vm.graceful_shutdown
+version: 1
+title: Gracefully shut down a VM before a configuration change
+applies_to:
+  target_kind: vmx
+  change: {op: power, value: shutdown}
+risk: high
+reversible: true
+requires_power_state: "on"
+observe:
+  - id: state
+    run: "{ssh} {host} 'vim-cmd vmsvc/power.getstate {vmid}'"
+    parse: power_state
+  - id: tools
+    run: "{ssh} {host} 'vim-cmd vmsvc/get.config {vmid}'"
+    parse: tools_status
+preconditions:
+  - "vm.tools.running == true"
+  - "vm.power in [on, poweredon, poweredOn]"
+justification:
+  - "vm.power == on"
+forbidden_when:
+  - "vm.boot_failure.cpuid == true"
+apply: "{ssh} {host} 'vim-cmd vmsvc/power.shutdown {vmid}'"
+verify:
+  - "{ssh} {host} 'vim-cmd vmsvc/power.getstate {vmid}'"
+postconditions:
+  - "vm.power == off"
+rollback: "power the VM back on with vim-cmd vmsvc/power.on {vmid}"

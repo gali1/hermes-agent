@@ -1,0 +1,30 @@
+id: vmware.vmx.disable_vpmc
+version: 1
+title: Disable virtualized CPU performance counters (EVC-incompatible)
+applies_to:
+  target_kind: vmx
+  change: {op: set_key, key: vpmc.enable, value: "FALSE"}
+risk: moderate
+reversible: true
+requires_power_state: "off"
+observe:
+  - id: evc
+    run: "{ssh} {host} 'vim-cmd vmsvc/get.config {vmid}'"
+    parse: evc_mode
+  - id: vmx
+    run: "{ssh} {host} 'grep -n vpmc.enable {vmx_path}'"
+    parse: vmx_kv
+preconditions:
+  - "evc.enabled == true"
+  - "vm.power == off"
+  - "vm.vpmc.enable in [TRUE, true]"
+justification:
+  - "vm.vpmc.enable in [TRUE, true]"
+forbidden_when:
+  - "vmx.featMask.count == 0"
+apply: "set vpmc.enable = \"FALSE\" through the owning management layer (vCenter if managed, else the host)"
+verify:
+  - "{ssh} {host} 'grep -i vpmc.enable {vmx_path}'"
+postconditions:
+  - "vm.vpmc.enable == FALSE"
+rollback: "restore the previous vpmc.enable value from the transaction record"

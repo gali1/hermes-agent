@@ -1,0 +1,25 @@
+id: service.restart
+version: 1
+title: Restart a systemd unit
+applies_to:
+  target_kind: unit
+  change: {op: service_control}
+risk: moderate
+reversible: true
+requires_power_state: ""
+observe:
+  - id: unit
+    run: "systemctl show {unit} --property=LoadState,ActiveState"
+    parse: unit_state
+preconditions:
+  - "unit.exists == true"
+justification:
+  - "unit.active == true"
+forbidden_when:
+  - "unit.name in [hermes-gateway, hermes.service]"
+apply: "systemctl restart {unit}"
+verify:
+  - "systemctl is-active {unit}"
+postconditions:
+  - "unit.active == true"
+rollback: "systemctl restart the previous instance from its unit definition"

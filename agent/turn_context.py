@@ -122,11 +122,37 @@ def compose_user_api_content(
 
     Single source for the ``api_content`` sidecar and the wire bytes so they never drift
     (what turn N sends is what turn N+1 replays). ``None`` when nothing is injected or the
-    content is not a string (list content takes the text-part path)."""
+    content is not a string (list content takes the text-part path).
+
+    The user's own text is always **first**, then a printed role boundary, then the
+    fenced recall block. The bytes for a given turn stay stable (prompt-cache safe);
+    what changes is that no model can mistake recalled history for the user speaking.
+    """
     if not isinstance(content, str):
         return None
+    _register_turn_scope(content)
     injection = compose_multimodal_context_part(ext_prefetch_cache, plugin_user_context)
-    return None if injection is None else content + "\n\n" + injection
+    if injection is None:
+        return None
+    try:
+        from agent.memory.provenance import SEPARATOR
+    except Exception:  # pragma: no cover
+        SEPARATOR = "──── end of user message · the following is NOT from the user ────"
+    return content + "\n\n" + SEPARATOR + "\n" + injection
+
+
+def _register_turn_scope(content: str) -> None:
+    """Record this turn's authorization scope from the user's text only.
+
+    Recall spans, skills and prior assistant text never contribute scope (I-1, I-16).
+    Best-effort: the guard falls back to an empty scope, which denies consequential
+    calls, so a failure here can only make the guard stricter, never looser.
+    """
+    try:
+        from agent.integrity.authorization import set_turn_scope
+        set_turn_scope(content)
+    except Exception:
+        logger.debug("integrity turn scope registration unavailable", exc_info=True)
 
 
 def substitute_api_content(api_msg: Dict[str, Any]) -> Optional[str]:

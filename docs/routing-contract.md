@@ -747,9 +747,10 @@ Still open:
    bro-2 still cannot state modality for attachments delivered beside a *string* prompt,
    because `image_routing.py` runs after selection. Owner: bro-2, using oklab-1's helper
    as the reference shape.
-2. **C10 `moa_active` dict row** — done on oklab-1 (`routing_report(moa_active=True)`);
-   bro-2 returns before a decision object exists, so it needs the same early-skip record.
-   Owner: bro-2.
+2. **C10 `moa_active` dict row** — done on both. oklab-1:
+   `routing_report(moa_active=True)`; bro-2 at `2e961808af`:
+   `explain_routing(..., moa_active=True)` returns `skip_reason: "moa_active"` and
+   `moa_active: true` even when a hypothetical selection is still computed.
 2. **bro-2 defect — fixed, wiring still open** — `classify_request` no longer raises on a
    content-parts list and derives the modality flags from the parts (regression tests in
    `tests/agent/test_model_routing.py`). What remains is item 1's string-prompt path.
