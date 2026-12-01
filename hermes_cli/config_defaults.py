@@ -1976,6 +1976,11 @@ DEFAULT_CONFIG = {
             # one deferred tool exists ("auto" is an alias of "on" today, reserved for a future
             # budget-gated mode; keep it the default so explicit "on"/"off" pins are unaffected).
             # "off" = pass-through, no bridge.
+            # Re-rank admitted tool_search hits by how often each tool has
+            # actually worked (recent outcomes). Demote-only: it runs after the
+            # admission gate, so it can never hide a hit, and an exact-name match
+            # keeps first place. Fail-open and a no-op with no history.
+            "reliability_rerank": True,
             "enabled": "auto",
             # Listing budget as % of the model's context length; effective budget = min(this % of
             # context, listing_max_tokens). Range 0..100.

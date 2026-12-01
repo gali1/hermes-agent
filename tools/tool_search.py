@@ -114,7 +114,7 @@ class ToolSearchConfig:
     # purely lexical until asked for, and because the factor is applied after the admission
     # gate it can never hide a hit. Canonical key is ``reliability_rerank``; ``reliability``
     # is a deprecated alias resolved by _reliability_flag (canonical wins, alias warns).
-    reliability_rerank: bool = False
+    reliability_rerank: bool = True
     # Opt-in: on a zero-match query, make ONE bounded model call over the catalog listing to
     # recover candidates whose names are recognisable but whose descriptions did not match.
     # Off by default; steady-state cost is unchanged because it only fires when lexical
