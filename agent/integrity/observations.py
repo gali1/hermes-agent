@@ -119,6 +119,16 @@ def parse_facts(text: str, *, kind: str = "") -> Dict[str, Any]:
     if re.search(r"\binactive|failed|dead\b", body) and "unit.active" not in facts:
         facts["unit.active"] = False
 
+    # ``unit.exists`` is a precondition of the service reconciler, so it has to be
+    # observable or no service action could ever be approved. A loaded/known unit (the
+    # systemctl status header, is-enabled, cat, or a *.service UNIT FILE row) proves it
+    # exists; "could not be found" / "not-found" proves it does not.
+    if re.search(r"Loaded:\s+(loaded|masked|error)|\bis-enabled\b.*\b(enabled|disabled|static)\b"
+                 r"|\bsystemctl cat\b|\.service\s+(enabled|disabled|static|masked)\b", body):
+        facts["unit.exists"] = True
+    if re.search(r"could not be found|Unit \S+ not found|\bnot-found\b", body):
+        facts["unit.exists"] = False
+
     return facts
 
 
