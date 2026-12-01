@@ -1550,6 +1550,33 @@ DEFAULT_CONFIG = {
         # through the unchanged-file dedup and, if still over, drops the oldest entries (0 = keep
         # the ledger append-only forever, the previous behaviour).
         "ledger_max_bytes": 5 * 1024 * 1024,
+        # Adaptive Skill Intelligence Layer (Release 2, Phase 16). off = no controller, no
+        # scoring, no skills/.adaptive.db — behaviour byte-identical to before the feature.
+        # always|auto|semi run the deterministic per-turn controller; semi also learns and
+        # promotes (measured outcomes only, never frequency). Promoted sets are a second,
+        # adaptive list resolved beside skills.auto_load — never written into it.
+        "adaptive": {
+            "mode": "off",
+            "profile": "universal",
+            "max_active": 4,              # concurrent adaptively injected skills
+            "max_injected_tokens": 6000,  # per-session budget for injected bodies
+            "shadow_tasks": 30,           # score-only baseline window before injecting
+            "parallel": True,             # controller may recommend delegation skills
+            "max_retries": 2,             # bounded attempts before a task is Failed
+            "weights": {
+                "task_relevance": 25, "predicted_improvement": 20,
+                "historical_effectiveness": 15, "task_complexity": 15,
+                "coactivation": 10, "effort_savings": 10, "continuity": 5,
+            },
+            "penalties": {"token_cost": 12, "overlap": 15, "conflict": 10, "coordination": 8},
+            "hysteresis": {"enter_active": 60, "drop_below_ready": 45,
+                           "drop_turns": 2, "min_dwell": 2},
+            "promotion": {"min_observations": 10, "min_sessions": 3, "min_days": 3,
+                          "min_confidence": 0.80, "half_life_days": 14.0,
+                          "demotion_window": 10, "group_min_categories": 2},
+            # Background forks stay Passive: no context inflation, no skewed learning.
+            "contexts": {"cron": "passive", "subagent": "passive", "curator": "passive"},
+        },
     },
 
     # Curator — background maintenance of AGENT-CREATED skills (never hub-installed): marks
@@ -1856,6 +1883,42 @@ DEFAULT_CONFIG = {
         # enabled (e.g. `elevenlabs`). False = require explicit pip install for everything beyond
         # the base set (restricted/audited/air-gapped environments).
         "allow_lazy_installs": True,
+    },
+    # Execution-integrity guard (agent/integrity): screens consequential tool calls (remote
+    # writes, power, network, storage, service, identity, repo) at the tool boundary, using
+    # procedure cards and fresh observations. Read it with `hermes integrity status`.
+    "upstream": {
+        # RUSIE (Release 3). mode "off" keeps behaviour identical to today: no scan,
+        # no ledger writes, no sub-agents. "monitor" (alias "scan") scans and
+        # classifies read-only; "auto" also integrates when auto_integrate is true.
+        "mode": "off",
+        "repositories": ["NousResearch/hermes-agent"],
+        "interval_hours": 6,
+        "max_agents": 8,
+        "batch_max_features": 5,
+        "batch_max_lines": 1500,
+        # false = scan, classify and prepare automatically; integration into
+        # upstream/selective-integration only runs when true.
+        "auto_integrate": False,
+    },
+    "integrity": {
+        # off    = guard unloaded (consequential calls are unsupervised);
+        # shadow = evaluate and record every decision but never block;
+        # enforce = deny consequential calls that fail observation/precondition/scope checks.
+        "mode": "enforce",
+        # Fail closed when the guard itself raises: a crash denies consequential calls instead
+        # of letting them through. false trades that guarantee for availability.
+        "deny_on_error": True,
+        # Require the current user turn to name the effect (and target) before a consequential
+        # call runs. false = observations and cards alone can authorize.
+        "require_scope": True,
+        # Seconds a read-only observation stays fresh, per effect family. Older observations are
+        # ignored, so a state-dependent change must observe the target again in this task.
+        "observation_ttl": {"config": 300, "power": 60, "service": 120, "general": 300},
+        # Per-card risk overrides: {card_id: "low"|"moderate"|"high"|"critical"}. Reserved for
+        # tier changes recorded alongside a local card override in
+        # <hermes home>/integrity/procedures/; empty = use each card's own `risk:`.
+        "tiers": {},
     },
 
     "cron": {

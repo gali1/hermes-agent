@@ -4,6 +4,60 @@ All notable changes to this project are documented here. Entries follow
 GitHub release-note style: feature, change, test, documentation and
 installation categories with a compare link per release.
 
+## 2026-11-29 — Execution integrity guard, memory provenance, and `hermes integrity`
+
+Consequential tool calls are now screened at the tool boundary by a deterministic,
+fail-closed guard (`agent/integrity/`) instead of by prompt instruction. A remembered
+remediation from an unrelated incident can no longer be replayed against live
+infrastructure merely because it once worked.
+
+### ✨ Added
+
+- **Execution integrity guard** (`agent/integrity/`): every tool call is classified into an
+  effect (`read`, `write_local`, `write_remote`, `power`, `network`, `storage`, `service`,
+  `identity`, `repo`, `unknown`) and a risk tier, then decided deterministically. It runs at
+  two depths — the floor (`evaluate_command`, called from `tools/approval.py` before yolo /
+  `approvals.mode: off` / cron auto-approve, plus the `execute_code` gate) and dispatch
+  (`evaluate_call`, called unconditionally from `model_tools.handle_function_call`) — because
+  a plugin hook fails open and can be routed around. A guard exception denies consequential
+  calls rather than allowing them.
+- **Procedure cards** (`agent/integrity/procedures/*.yaml`): a card declares what a
+  procedure applies to, its preconditions, justification, forbidden conditions, observe /
+  apply / verify / rollback steps. Preconditions are evaluated without `eval` against fresh
+  observations; an unknown fact is not true. Shipped cards cover VMX feature-mask stripping,
+  vPMC disable, graceful VM shutdown, systemd unit restart and repo discard, and a local card
+  in `$HERMES_HOME/integrity/procedures/` overrides a shipped card with the same `id`.
+- **Fresh observations and scoped authorization**: state-dependent effects at moderate risk
+  or above need a read-only observation of the same target taken in the current task and
+  younger than its TTL (`integrity.observation_ttl`); `integrity.require_scope` additionally
+  requires the user's own turn to name the effect, derived after recall/skill spans are
+  stripped so recalled text cannot widen scope.
+- **Memory provenance**: recalled historical actions are parsed into structured records
+  (kind, environment, outcome, requirements) and used only to explain a denial or demand a
+  satisfied card — history never authorizes. Observations stay in-memory per task with a TTL
+  and are never promoted to long-term memory; each decision records the records it recalled.
+- **Decision ledger** (`$HERMES_HOME/integrity/ledger.db`, its own SQLite file, not
+  `state.db`): denials are written synchronously before the block returns, allows are queued
+  to a single writer thread, and an unwritable database falls back to JSONL without lifting
+  the denial.
+- **`hermes integrity`** (`hermes_cli/subcommands/integrity.py`): read-only inspection with
+  `status`, `self-test`, `ledger [--last N]`, `explain <decision-id>`, `cards [--id CARD]`,
+  and `--json` on each. `hermes integrity` alone behaves like `status`. Text output is plain,
+  deterministic and secret-redacted.
+- **Config** (`hermes_cli/config_defaults.py`): new `integrity` section —
+  `mode: enforce`, `deny_on_error: true`, `require_scope: true`,
+  `observation_ttl: {config: 300, power: 60, service: 120, general: 300}`, `tiers: {}`.
+  Purely additive; no existing key or default changed.
+- **Docs** (`website/docs/guides/execution-integrity.md`): the guard's model, why hooks are
+  not the enforcement point, the two depths, cards, tiers (including how to lower a tier for
+  one card via a local override), config keys, lockdown, and the ledger.
+
+### 🧪 Tests
+
+- `tests/hermes_cli/ -k 'parser or subcommand'` passes; `hermes integrity` is registered
+  alongside every existing subcommand (superset preserved) and `hermes integrity status`
+  runs against an isolated `HERMES_HOME`.
+
 ## 2026-10-15 — Rebased onto `main`: upstream catch-up, content compression, messaging restore (`2026-10-05-fastembed`)
 
 The branch is rebased onto `main` (`c060d225`) so it carries the full upstream

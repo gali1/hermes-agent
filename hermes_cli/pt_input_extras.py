@@ -323,3 +323,133 @@ def install_ignored_terminal_sequences() -> int:
     ``setdefault`` lets user/downstream registrations win.
     """
     return _install(lambda _seqs, keys: {"\x1b[I": keys.Ignore, "\x1b[O": keys.Ignore}, overwrite=False)
+
+
+# ---------------------------------------------------------------------------
+# Windows console input backend: Shift+Enter must be a newline, not a submit.
+#
+# On POSIX the terminal sends a distinguishable sequence for Shift+Enter (CSI-u
+# ESC[13;2u, modifyOtherKeys ESC[27;2;13~, or plain ESC+CR), and
+# ``install_shift_enter_alias`` / the ``('escape', 'enter')`` binding turn it into
+# a newline. The native Windows console is different: prompt_toolkit never sees
+# bytes, it reads ``KEY_EVENT_RECORD`` structs through ``ReadConsoleInputW`` and
+# maps them by CHARACTER — ``self.mappings[b"\r"] -> Keys.ControlM`` — consulting
+# ``SHIFT_PRESSED`` only for a fixed list of navigation keys. Enter is not in that
+# list, so Shift+Enter and Enter both came back as a bare ``ControlM`` and the
+# composer submitted the prompt. (Ctrl+Enter worked already because
+# prompt_toolkit special-cases the Ctrl+J record into ``[Escape, ControlM]``, the
+# exact tuple Alt+Enter produces.)
+#
+# Both Windows readers are covered here, because ``Win32Input`` picks one at
+# construction time (``_is_win_vt100_input_enabled()``):
+#   * ``ConsoleInputReader``        — console records (default path)
+#   * ``Vt100ConsoleInputReader``   — same records re-encoded as VT bytes
+# A modified Enter is rewritten to the ``(Escape, ControlM)`` tuple so the
+# existing Alt+Enter handler in ``HermesCLI._tui_build_key_bindings`` inserts
+# ``\n``. Plain Enter, Ctrl+Enter, Alt+Enter and bracketed paste are untouched.
+# ---------------------------------------------------------------------------
+
+# KEY_EVENT_RECORD.ControlKeyState bits (wincon.h) — duplicated as literals so the
+# predicate below is importable and testable on non-Windows hosts.
+WIN32_SHIFT_PRESSED = 0x0010
+WIN32_LEFT_CTRL_PRESSED = 0x0008
+WIN32_RIGHT_CTRL_PRESSED = 0x0004
+WIN32_LEFT_ALT_PRESSED = 0x0002  # right Alt is AltGr: it types characters, never a modifier
+WIN32_RIGHT_ALT_PRESSED = 0x0001
+
+
+def win32_shift_enter_is_newline(control_key_state: int) -> bool:
+    """True when a KEY_EVENT's control state means "Shift+Enter, nothing else".
+
+    Ctrl and left-Alt are excluded: Ctrl+Enter and Alt+Enter already produce the
+    newline tuple upstream, and double-rewriting would emit two newlines.
+    """
+    ctrl = WIN32_LEFT_CTRL_PRESSED | WIN32_RIGHT_CTRL_PRESSED
+    return bool(
+        control_key_state & WIN32_SHIFT_PRESSED
+        and not control_key_state & (ctrl | WIN32_LEFT_ALT_PRESSED)
+    )
+
+
+def install_win32_shift_enter_newline() -> int:
+    """Make Shift+Enter insert a newline on the native Windows console input backend.
+
+    Returns the number of readers patched (0 off Windows, or when prompt_toolkit's
+    input backend is missing/stubbed).
+
+    Terminals that already distinguish Shift+Enter in-band never reach this code:
+    kitty, iTerm2, WezTerm, Ghostty and xterm-with-modifyOtherKeys send
+    ``ESC[13;2u`` / ``ESC[27;2;13~`` (covered by ``install_shift_enter_alias``),
+    and any terminal that sends ``ESC`` + ``CR`` is covered by the existing
+    ``('escape', 'enter')`` binding — including through this console reader, which
+    reports the pair as two KeyPresses that the KeyProcessor matches as a sequence.
+
+    A terminal that emits a bare ``CR`` for Shift+Enter cannot be distinguished by
+    any application (the key event carries no Shift bit through ConPTY); see
+    ``website/docs/user-guide/windows-native.md`` for the Windows Terminal key
+    mapping that sends ``ESC CR`` instead.
+    """
+    import sys as _sys
+
+    if _sys.platform != "win32":
+        return 0
+    try:
+        from prompt_toolkit.input.win32 import ConsoleInputReader, Vt100ConsoleInputReader
+        from prompt_toolkit.key_binding import KeyPress
+        from prompt_toolkit.keys import Keys
+        from prompt_toolkit.win32_types import KEY_EVENT_RECORD, EventTypes
+    except Exception:
+        return 0
+
+    patched = 0
+
+    # --- 1. Character-mapped console reader (the default Windows path) ---------
+    orig_presses = ConsoleInputReader._event_to_key_presses
+    if not getattr(orig_presses, "_hermes_shift_enter_newline", False):
+
+        def _event_to_key_presses(self, ev):
+            presses = orig_presses(self, ev)
+            # Only a lone Enter (ControlM/ControlJ) is a candidate: a multi-press
+            # result is already an Alt/Ctrl encoding, and other keys are not Enter.
+            if (
+                len(presses) == 1
+                and presses[0].key in (Keys.ControlM, Keys.ControlJ)
+                and win32_shift_enter_is_newline(ev.ControlKeyState)
+            ):
+                return [KeyPress(Keys.Escape, ""), KeyPress(Keys.ControlM, "\r")]
+            return presses
+
+        setattr(_event_to_key_presses, "_hermes_shift_enter_newline", True)
+        ConsoleInputReader._event_to_key_presses = _event_to_key_presses
+        patched += 1
+
+    # --- 2. VT100-mode console reader (same records, re-encoded as bytes) ------
+    orig_get_keys = Vt100ConsoleInputReader._get_keys
+    if not getattr(orig_get_keys, "_hermes_shift_enter_newline", False):
+
+        def _get_keys(self, read, input_records):
+            for i in range(read.value):
+                ir = input_records[i]
+                if ir.EventType not in EventTypes:
+                    continue
+                ev = getattr(ir.Event, EventTypes[ir.EventType])
+                if not (isinstance(ev, KEY_EVENT_RECORD) and ev.KeyDown):
+                    continue
+                u_char = ev.uChar.UnicodeChar
+                if u_char == "\x00":
+                    continue
+                if (
+                    u_char in ("\r", "\n")
+                    and win32_shift_enter_is_newline(ev.ControlKeyState)
+                ):
+                    # ESC+CR is the sequence every VT parser (and this one) reads as
+                    # (Escape, ControlM) — i.e. the Alt+Enter newline tuple.
+                    yield "\x1b\r"
+                else:
+                    yield u_char
+
+        setattr(_get_keys, "_hermes_shift_enter_newline", True)
+        Vt100ConsoleInputReader._get_keys = _get_keys
+        patched += 1
+
+    return patched
