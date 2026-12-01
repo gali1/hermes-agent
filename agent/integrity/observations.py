@@ -124,7 +124,8 @@ def parse_facts(text: str, *, kind: str = "") -> Dict[str, Any]:
     # systemctl status header, is-enabled, cat, or a *.service UNIT FILE row) proves it
     # exists; "could not be found" / "not-found" proves it does not.
     if re.search(r"Loaded:\s+(loaded|masked|error)|\bis-enabled\b.*\b(enabled|disabled|static)\b"
-                 r"|\bsystemctl cat\b|\.service\s+(enabled|disabled|static|masked)\b", body):
+                 r"|\bsystemctl cat\b|\.service\s+(enabled|disabled|static|masked)\b"
+                 r"|(?:^|\n)\s*(enabled|disabled|static|masked)\s*(?=$|\n)", body):
         facts["unit.exists"] = True
     if re.search(r"could not be found|Unit \S+ not found|\bnot-found\b", body):
         facts["unit.exists"] = False
