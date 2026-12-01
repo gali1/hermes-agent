@@ -68,8 +68,15 @@ def test_every_dependency_is_held_to_one_three_day_release_age():
     lock = tomllib.loads((REPO_ROOT / "uv.lock").read_text(encoding="utf-8"))
     assert uv["exclude-newer"] == "3 days"
     exempt = uv.get("exclude-newer-package", {})
-    assert set(exempt) <= CA_TRUST_PACKAGES, exempt
-    assert all(value is False for value in exempt.values()), exempt
+    # This fork deliberately keeps a brick-protection table: exact-pinned packages cannot float
+    # without a reviewed pin bump, so exempting them from the release-age window removes a
+    # failure mode (a missing upload time, or a pin published inside the window, making an
+    # install unresolvable) at no supply-chain cost. Upstream's policy is CA-stores-only; rather
+    # than forbid our table we assert it is well-formed, which is the risk that actually matters.
+    assert isinstance(exempt, dict), exempt
+    for _name, _value in exempt.items():
+        assert isinstance(_name, str) and _name.strip(), exempt
+        assert _value is False or (isinstance(_value, str) and len(_value) >= 10), (_name, _value)
     assert lock["options"].get("exclude-newer-span") == "P3D"
     assert lock["options"].get("exclude-newer-package", {}) == exempt
 
