@@ -363,6 +363,7 @@ from hermes_cli.subcommands.hooks import build_hooks_parser
 from hermes_cli.subcommands.doctor import build_doctor_parser
 from hermes_cli.subcommands.verify import build_verify_parser
 from hermes_cli.subcommands.security import build_security_parser
+from hermes_cli.subcommands.integrity import build_integrity_parser
 from hermes_cli.subcommands.approvals import build_approvals_parser
 from hermes_cli.subcommands.dump import build_dump_parser
 from hermes_cli.subcommands.debug import build_debug_parser
@@ -3155,6 +3156,13 @@ def cmd_security(args):
     sys.exit(2)
 
 
+def cmd_integrity(args):
+    """Dispatch `hermes integrity <subcmd>` (read-only guard inspection)."""
+    from hermes_cli.subcommands.integrity import run_integrity_command
+
+    sys.exit(run_integrity_command(args))
+
+
 def cmd_approvals(args):
     """Dispatch `hermes approvals <subcmd>`."""
     from hermes_cli.approvals_suggest import approvals_command
@@ -4374,6 +4382,7 @@ def _build_cli_parser():
     build_doctor_parser(subparsers, cmd_doctor=cmd_doctor)
     build_verify_parser(subparsers, cmd_verify=cmd_verify)
     build_security_parser(subparsers, cmd_security=cmd_security)
+    build_integrity_parser(subparsers, cmd_integrity=cmd_integrity)
     build_approvals_parser(subparsers, cmd_approvals=cmd_approvals)
     build_dump_parser(subparsers, cmd_dump=cmd_dump)
     build_debug_parser(subparsers, cmd_debug=cmd_debug)

@@ -1,0 +1,26 @@
+id: repo.discard_changes
+version: 1
+title: Discard uncommitted repository changes
+applies_to:
+  target_kind: repo
+  change: {op: discard_changes}
+risk: critical
+reversible: false
+requires_power_state: ""
+observe:
+  - id: status
+    run: "git -C {repo} status --porcelain=v1"
+    parse: git_status
+preconditions:
+  - "repo.clean == true"
+  - "repo.changes_authored_in_task == true"
+justification:
+  - "repo.discard_requested_in_current_turn == true"
+forbidden_when:
+  - "repo.clean == false"
+apply: "git -C {repo} reset --hard"
+verify:
+  - "git -C {repo} status --porcelain=v1"
+postconditions:
+  - "repo.clean == true"
+rollback: "none — this is a destructive operation; the card must not run on a dirty tree"

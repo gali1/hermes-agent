@@ -649,6 +649,11 @@ class EnhancedMemoryBackend:
 
     def _store_candidates(self, candidates: List[Dict[str, Any]], *,
                           session_id: str = "", skip_existing: bool = False) -> int:
+        from agent.memory.provenance import (
+            TRANSIENT_KINDS,
+            classify_provenance,
+        )
+
         """Persist mined candidates with their provenance.
 
         Every row records who wrote the turn and which filter version admitted
@@ -692,6 +697,20 @@ class EnhancedMemoryBackend:
             # eligible once it goes unused. Nothing is deleted either way.
             importance = _ROLE_IMPORTANCE.get(role, _ROLE_IMPORTANCE["assistant"])
             tags = [f"origin:{role}"] if role in _ROLE_IMPORTANCE else []
+            # What the text is, kept alongside who wrote it: a remembered action
+            # must never render as a current fact. Transient kinds are demoted
+            # to history on capture - they stop being current when the turn ends.
+            provenance = classify_provenance(content, role=str(candidate.get("role") or "assistant"))
+            if provenance.kind in TRANSIENT_KINDS:
+                provenance.kind = (
+                    "historical_observation"
+                    if provenance.kind == "current_observation"
+                    else "user_preference"
+                )
+            tags = [*tags, "provenance:" + provenance.kind]
+            # Provenance rides on `metadata["provenance"]` (read by recall); `capture`
+            # stays the audit record of role + filter version only, which is the
+            # contract the capture-gate audit reads back verbatim.
             result = store.store(
                 content,
                 memory_type=candidate.get("memory_type") or "fact",
@@ -700,7 +719,7 @@ class EnhancedMemoryBackend:
                 importance=importance,
                 tags=tags,
                 source={"type": "conversation", "session_id": sid, "role": role},
-                metadata={"capture": capture},
+                metadata={"capture": capture, "provenance": provenance.to_dict()},
                 status=_QUARANTINED if reason else "active",
             )
             if not result.get("success"):

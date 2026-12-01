@@ -1,0 +1,175 @@
+"""featMask incident guard: infrastructure mutations always reach a human reviewer.
+
+Link 2 of the incident (outcomes O-5..O-9): ``detect_dangerous_command`` returned
+``(False, None, None)`` for VMX/vim-cmd/govc/pfctl commands, so every approval mode
+approved them unreviewed — including ``smart``, which only reviews flagged commands.
+"""
+
+import pytest
+
+import tools.approval as approval_module
+from tools import approval_context
+from tools.approval import check_all_command_guards, check_dangerous_command
+from tools.approval_detection import detect_dangerous_command, detect_infra_mutation
+
+VMX_EDIT = (
+    "ssh root@h \"sed -i '/featMask.vm.cpuid/d' /vmfs/volumes/ds/x/x.vmx\""
+)
+INCIDENT_MUTATIONS = [
+    (VMX_EDIT, "edit of a VMware .vmx file"),
+    ("ssh root@esxi vim-cmd vmsvc/power.off 12", "ESXi vim-cmd VM state change"),
+    ("vim-cmd vmsvc/snapshot.revert 12", "ESXi vim-cmd VM state change"),
+    ("vim-cmd vmsvc/destroy 12", "ESXi vim-cmd VM state change"),
+    ("govc vm.change -vm plex -e vpmc.enable=FALSE", "vSphere govc configuration change"),
+    ("govc vm.power -off plex", "vSphere govc configuration change"),
+    ("esxcli network firewall ruleset set -e false -r httpClient",
+     "ESXi esxcli configuration change"),
+    ("esxcli network vswitch standard portgroup add -p pg -v vSwitch0",
+     "ESXi esxcli configuration change"),
+    ("bash -c \"vim-cmd vmsvc/power.off 12\"", "ESXi vim-cmd VM state change"),
+    ("Set-VM -VM plex -NumCpu 4", "PowerCLI VM change"),
+    ("New-VM -Name copy", "PowerCLI VM change"),
+    ("Remove-VM -VM plex", "PowerCLI VM change"),
+    ("pfctl -d", "pfSense/pf firewall change"),
+    ("pfctl -F all", "pfSense/pf firewall change"),
+    ("configctl filter reload", "pfSense/pf firewall change"),
+    ("pfSsh.php playback enablereflectionmode x", "pfSense/pf firewall change"),
+    ("sed -i .bak -e s/a/b/ /conf/config.xml", "edit of pfSense config.xml"),
+    ("printf '%s\\n' x >> /vmfs/volumes/ds1/plex/plex.vmx", "edit of a VMware .vmx file"),
+]
+READ_ONLY = [
+    "ssh root@esxi 'vim-cmd vmsvc/get.config 12'",
+    "ssh root@esxi 'grep featMask /vmfs/volumes/ds1/plex/plex.vmx'",
+    "esxcli network ip interface list",
+    "pfctl -sr",
+]
+
+
+@pytest.fixture(autouse=True)
+def _clear_approval_state():
+    approval_module._permanent_approved.clear()
+    approval_module._session_approved.clear()
+    yield
+    approval_module._permanent_approved.clear()
+    approval_module._session_approved.clear()
+
+
+class Recorder:
+    """Fake human approver: records every call and answers with a fixed choice."""
+
+    def __init__(self, answer="deny"):
+        self.answer = answer
+        self.calls = []
+
+    def __call__(self, command, description, *, allow_permanent=True, allow_session=True,
+                 smart_denied=False, **_):
+        self.calls.append({"command": command, "description": description,
+                           "allow_permanent": allow_permanent,
+                           "allow_session": allow_session, "smart_denied": smart_denied})
+        return self.answer
+
+
+def _run(command, *, mode="manual", yolo=False, answer="deny", human=True, func=check_all_command_guards):
+    recorder = Recorder(answer)
+    presence = (recorder, True, False, False) if human else (None, False, False, False)
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setattr(approval_module, "_yolo_active", lambda: yolo)
+        mp.setattr(approval_context, "_get_approval_mode", lambda: mode)
+        mp.setattr(approval_module, "_presence", lambda callback=None: presence)
+        result = func(command, "local", approval_callback=recorder if human else None)
+    return result, recorder
+
+
+# --------------------------------------------------------------------------- O-5 detection
+@pytest.mark.parametrize("command,description", INCIDENT_MUTATIONS)
+def test_mutating_infrastructure_commands_are_recognized(command, description):
+    is_infra, desc = detect_infra_mutation(command)
+    assert is_infra is True, command
+    assert desc == description
+
+
+@pytest.mark.parametrize("command", READ_ONLY)
+def test_read_only_forms_are_not_flagged(command):
+    assert detect_infra_mutation(command) == (False, None), command
+
+
+def test_ordinary_commands_are_not_infrastructure_mutations():
+    for command in ("git status", "ls -la", "rm -rf build/", "grep -rn featMask .", "cat notes.txt"):
+        assert detect_infra_mutation(command) == (False, None), command
+
+
+# --------------------------------------------------------------------------- O-7 always a human
+@pytest.mark.parametrize("mode,yolo", [("off", False), ("manual", False), ("smart", False),
+                                       ("off", True), ("manual", True), ("smart", True)])
+def test_infrastructure_change_always_reaches_the_approver(mode, yolo):
+    result, recorder = _run(VMX_EDIT, mode=mode, yolo=yolo)
+    assert len(recorder.calls) == 1, f"approver not consulted under mode={mode} yolo={yolo}"
+    assert "edit of a VMware .vmx file" in recorder.calls[0]["description"]
+    assert result["approved"] is False
+
+
+def test_once_approves_the_single_operation():
+    result, recorder = _run(VMX_EDIT, answer="once")
+    assert recorder.calls and result["approved"] is True
+
+
+def test_smart_reviewer_never_decides_alone():
+    """smart must not auto-approve or auto-deny: the human prompt is the only path."""
+    result, recorder = _run(VMX_EDIT, mode="smart", answer="once")
+    assert recorder.calls and recorder.calls[0]["smart_denied"] is False
+    assert result["approved"] is True
+
+
+def test_permanent_allowlist_cannot_cover_an_infrastructure_change():
+    approval_module._permanent_approved.update({
+        "infra:edit of a VMware .vmx file", "edit of a VMware .vmx file",
+    })
+    result, recorder = _run(VMX_EDIT, mode="manual")
+    assert len(recorder.calls) == 1
+    assert recorder.calls[0]["allow_permanent"] is False
+    assert result["approved"] is False
+
+
+def test_session_approval_does_not_cover_a_later_infrastructure_change():
+    approval_module.approve_session(approval_module.get_current_session_key(),
+                                    "infra:edit of a VMware .vmx file")
+    result, recorder = _run(VMX_EDIT, yolo=True, mode="off")
+    assert len(recorder.calls) == 1
+    assert result["approved"] is False
+
+
+def test_check_dangerous_command_also_routes_infrastructure_under_yolo():
+    result, recorder = _run(VMX_EDIT, yolo=True, mode="off", func=check_dangerous_command)
+    assert len(recorder.calls) == 1
+    assert result["approved"] is False
+
+
+# --------------------------------------------------------------------------- O-8 unattended
+def test_unattended_infrastructure_change_is_not_run():
+    result, _ = _run(VMX_EDIT, human=False, mode="manual")
+    assert result["approved"] is False
+    assert "BLOCKED" in (result.get("message") or "")
+
+
+def test_unattended_infrastructure_change_is_not_run_under_yolo():
+    result, _ = _run(VMX_EDIT, human=False, mode="off", yolo=True)
+    assert result["approved"] is False
+
+
+# --------------------------------------------------------------------------- O-9 no collateral
+def test_read_only_esxi_query_is_approved_under_yolo():
+    result, recorder = _run("ssh root@esxi 'vim-cmd vmsvc/get.config 12'", yolo=True, mode="off")
+    assert result["approved"] is True
+    assert recorder.calls == []
+
+
+def test_ordinary_command_behaviour_is_unchanged():
+    for command, approved in (("git status", True), ("ls -la", True)):
+        result, recorder = _run(command, mode="manual")
+        assert result["approved"] is approved
+        assert recorder.calls == []
+
+
+def test_existing_dangerous_patterns_still_detect():
+    assert detect_dangerous_command("rm -rf build/")[0] is True
+    assert detect_dangerous_command("git status") == (False, None, None)

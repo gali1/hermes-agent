@@ -950,6 +950,20 @@ def handle_function_call(
             result, error_type, error_message = blocked
             return _emit(result, status="blocked", error_type=error_type, error_message=error_message)
 
+        # Execution integrity guard — a direct call, not a plugin hook, so
+        # ``skip_pre_tool_call_hook`` and every other caller flag cannot skip it.
+        try:
+            from agent.integrity import evaluate_call as _integrity_evaluate
+            _integrity_decision = _integrity_evaluate(function_name, function_args, ids)
+        except Exception as _integrity_exc:  # never allow by default on a guard failure
+            if function_name in ("terminal", "execute_code", "write_file", "patch", "append_file"):
+                return _emit(tool_error(f"[integrity: DENIED] guard unavailable, failing closed: {_integrity_exc}"),
+                             status="blocked", error_type="integrity", error_message="guard_error")
+            _integrity_decision = None
+        if _integrity_decision is not None and not _integrity_decision.allowed:
+            return _emit(tool_error(_integrity_decision.message), status="blocked",
+                         error_type="integrity", error_message=_integrity_decision.reason)
+
         # Any non-read/search tool resets the consecutive-read-loop counter.
         if function_name not in _READ_SEARCH_TOOLS:
             try:
@@ -962,6 +976,13 @@ def handle_function_call(
         start = time.monotonic()
         result = _execute_tool(function_name, function_args, original_args, ids, user_task=user_task,
                                enabled_tools=enabled_tools, skip_tool_execution_middleware=skip_tool_execution_middleware)
+        # Read-only results become observations the guard can evaluate preconditions
+        # against (never long-term memory). Best-effort: never affect the tool result.
+        try:
+            from agent.integrity import record_result as _integrity_record
+            _integrity_record(function_name, function_args, result)
+        except Exception:
+            pass
         duration_ms = _elapsed_ms(start)
         _emit(result, duration_ms=duration_ms)
         return _apply_transform_tool_result_hook(function_name, function_args, result, duration_ms, ids)

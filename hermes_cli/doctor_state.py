@@ -666,3 +666,31 @@ def _check_profiles(should_fix: bool, f: Finding) -> None:
     for line in duplicate_credential_findings():
         check_warn("Duplicate platform credential across profiles", f"({line})")
         f.manual_issues.append(line)
+
+
+@doctor_check(on_error="")
+def _check_integrity(should_fix: bool, f: Finding) -> None:
+    """Report the execution-integrity guard: mode, self-test, cards, ledger, lockdown."""
+    try:
+        from agent.integrity import status
+        state = status()
+    except Exception as exc:  # a broken guard is worth seeing, not hiding
+        check_warn(f"Execution integrity guard unavailable: {exc}",
+                   "(consequential calls fail closed)")
+        return
+    if not state.get("enabled"):
+        check_info("Execution integrity guard disabled (integrity.mode: off)")
+        return
+    if state.get("lockdown"):
+        check_warn(f"Execution integrity guard in LOCKDOWN: {state.get('lockdown_reason')}",
+                   "(only read-only calls run until restart)")
+        return
+    counts = state.get("ledger_counts") or {}
+    check_ok(f"Integrity guard active (mode {state.get('mode')}, {state.get('cards')} procedure "
+                f"card(s), {counts.get('decisions', 0)} decision(s) recorded)")
+    failures = state.get("card_failures") or []
+    if failures:
+        check_warn(f"{len(failures)} integrity procedure card(s) failed to load",
+                   "(run 'hermes integrity status' for the reasons)")
+    if not state.get("ledger_available"):
+        check_warn("Integrity ledger unavailable", "(decisions are going to the JSONL fallback)")

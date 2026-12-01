@@ -208,6 +208,22 @@ Windows Terminal passes `Ctrl+Enter` through as a dedicated key sequence. Hermes
 
 On legacy `cmd.exe` consoles `Ctrl+Enter` collapses to plain `Enter` — use `Esc Enter` instead, or upgrade to Windows Terminal (it's free and installed by default on Windows 11).
 
+## `Shift+Enter` for newline in the CLI
+
+Windows reads the console through `ReadConsoleInputW`, not a byte stream, and Windows' own key events used to reach Hermes as a bare `Enter` for `Shift+Enter` too — so the prompt submitted instead of wrapping. Hermes now rewrites a Shift-modified `Enter` key event into the same `(Escape, Enter)` sequence that `Alt+Enter` produces, which the composer turns into a newline. Plain `Enter` still submits; `Ctrl+Enter`/`Ctrl+J` and `Alt+Enter` are unchanged; pasted multi-line text still arrives as one paste.
+
+This covers a real console window and any terminal that reports the modifier (or sends `ESC` then `CR`). A terminal that sends a bare `CR` for `Shift+Enter` cannot be distinguished by any application — Windows Terminal under ConPTY is one. Map the key there instead, in `settings.json`:
+
+```jsonc
+{
+    "actions": [
+        { "command": { "action": "sendInput", "input": "\u001b\r" }, "keys": "shift+enter" }
+    ]
+}
+```
+
+`\u001b\r` is `ESC` + `Enter` — the exact sequence `Alt+Enter` sends, which Hermes already treats as "insert newline". `Ctrl+Enter` needs no mapping.
+
 ## Running the gateway at Windows login
 
 `hermes gateway install` on Windows uses **Scheduled Tasks** with a Startup-folder fallback — no admin required.

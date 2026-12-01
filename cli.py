@@ -233,6 +233,11 @@ try:
     _pt_extras.install_modify_other_keys_aliases()
     _pt_extras.install_keypress_data_normalization()
     _pt_extras.install_ignored_terminal_sequences()
+    # Native Windows console readers map Enter by character and drop the Shift bit, so
+    # Shift+Enter arrived as plain Enter and submitted the prompt. Rewrite it to the same
+    # (Escape, ControlM) tuple Alt+Enter produces, which the composer's newline binding owns.
+    # No-op off Windows. See hermes_cli/pt_input_extras.py.
+    _pt_extras.install_win32_shift_enter_newline()
     del _pt_extras
 except Exception:
     pass
@@ -1145,7 +1150,7 @@ class HermesCLI(CLIInitMixin, CLITuiRuntimeMixin, CLIProcessNotificationsMixin, 
         "statusbar": ("_cmd_statusbar", True), "verbose": ("_toggle_verbose", False), "yolo": ("_toggle_yolo", False),
         "compress": ("_manual_compress", True), "subscription": ("_show_subscription", False),
         "topup": ("_show_billing", True), "insights": ("_show_insights", True), "update": ("_cmd_update", True),
-        "version": ("_cmd_version", True), "paste": ("_handle_paste_command", False), "reload": ("_cmd_reload", True),
+        "version": ("_cmd_version", True), "paste": ("_handle_paste_command", True), "reload": ("_cmd_reload", True),
         "reload-mcp": ("_confirm_and_reload_mcp", True), "reload-skills": ("_cmd_reload_skills", True),
         "plugins": ("_cmd_plugins", True), "stop": ("_handle_stop_command", False),
         "agents": ("_handle_agents_command", False), "bg": ("_handle_background_command", True),
