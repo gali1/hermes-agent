@@ -40,6 +40,22 @@ def prepare_send_message_platforms() -> None:
     discover_plugins()
 
 
+def _mark_skill_artifacts_delivered(media_files) -> None:
+    """Files the user asked to receive are deliverables: session cleanup must never remove them.
+
+    Records the delivered paths in the session's skill-artifact manifest (no-op unless
+    ``skills.session_cleanup.enabled``), so ``cleanup_session`` skips them by name.
+    """
+    if not media_files:
+        return
+    try:
+        from agent.skill_artifacts import record_delivered
+
+        record_delivered([str(f if isinstance(f, str) else getattr(f, "path", f)) for f in media_files])
+    except Exception:  # health: allow BLE001 -- delivery bookkeeping must not affect sending
+        logger.debug("Could not mark delivered skill artifacts", exc_info=True)
+
+
 def send_message_tool(args, **kw):
     """Handle cross-channel send_message tool calls."""
     action = args.get("action", "send")
@@ -227,6 +243,8 @@ def _handle_send(args):
         if isinstance(result, dict) and result.get("success"):
             if used_home_channel:
                 result["note"] = f"Sent to {platform_name} home channel (chat_id: {chat_id})"
+            # A successfully delivered attachment is a deliverable, not scratch: mark it kept.
+            _mark_skill_artifacts_delivered(media_files)
             if mirror_text and _mirror_sent_message(platform_name, chat_id, mirror_text, thread_id):
                 result["mirrored"] = True
             if media_dropped:

@@ -1605,6 +1605,19 @@ def _is_boot_system_registration(xml: str) -> bool:
     return "<boottrigger" in lowered and ("s-1-5-18" in lowered or ">system<" in lowered)
 
 
+def _is_boot_system_registration(xml: str) -> bool:
+    """True for the supported boot-time variant (AtStartup + SYSTEM principal).
+
+    That variant is a deliberate choice: it starts with nobody signed in, stores no
+    password, and survives logoff. Comparing it against the logon template would report
+    drift and let ``reconcile_scheduled_task`` rewrite it back to a logon trigger.
+    """
+    if not xml:
+        return False
+    lowered = xml.lower()
+    return "<boottrigger" in lowered and ("s-1-5-18" in lowered or ">system<" in lowered)
+
+
 def compare_scheduled_task_drift(registered_xml: str, template_xml: str) -> list[str]:
     """Human-readable drift fragments between a registered task export and the current template,
     over ``_TASK_DRIFT_LEAVES`` plus the Task ``version``. Empty when aligned or when either side

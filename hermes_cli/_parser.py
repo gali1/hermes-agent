@@ -7,9 +7,12 @@ gateway, sessions, …) is built by ``hermes_cli/subcommands/<group>.py`` and wi
 
 import argparse
 import difflib
+import logging
 import re
 import sys
 from functools import lru_cache
+
+logger = logging.getLogger(__name__)
 
 # `--profile` / `-p` is consumed by ``main._apply_profile_override`` before argparse runs
 # (it sets ``HERMES_HOME`` and strips itself from ``sys.argv``), so it isn't on the parser.
@@ -86,6 +89,19 @@ def _inherited_flag(parser, *args, **kwargs):
     action = parser.add_argument(*args, **kwargs)
     action.inherit_on_relaunch = True
     return action
+
+
+class _KeepArtifactsAction(argparse.Action):
+    """``--keep-skill-artifacts``: latch "keep" at parse time, so no dispatch site has to know."""
+
+    def __call__(self, parser, namespace, values, option_string=None):
+        setattr(namespace, self.dest, True)
+        try:
+            from agent.skill_artifacts import set_keep_all
+
+            set_keep_all(True)
+        except Exception as exc:  # health: allow BLE001 -- a parse-time latch must not break the CLI
+            logger.debug("Could not latch --keep-skill-artifacts: %s", exc)
 
 
 _EPILOGUE = """
@@ -199,6 +215,27 @@ def _add_top_level_flags(parser: argparse.ArgumentParser) -> None:
         "runs that can't prompt."))
     inherited(parser, "--skills", "-s", action="append", default=None,
               help="Preload one or more skills for the session (repeat flag or comma-separate)")
+    inherited(parser, "--adaptive-skills", choices=["off", "always", "auto", "semi"], default=None,
+              help="Adaptive skill controller mode for this run (default: skills.adaptive.mode)")
+    inherited(parser, "--adaptive-skills-profile", default=None,
+              help="Named adaptive weights/profile (default: skills.adaptive.profile)")
+    inherited(parser, "--adaptive-skills-debug", action="store_true", default=False,
+              help="Print per-turn adaptive scoring to the debug log")
+    inherited(parser, "--adaptive-skills-report", action="store_true", default=False,
+              help="Print the adaptive metrics report at session end")
+    inherited(parser, "--adaptive-skills-no-parallel", action="store_true", default=False,
+              help="Suppress the controller's delegation recommendations (delegate_task keeps working)")
+    inherited(parser, "--adaptive-skills-max-active", type=int, default=None,
+              help="Override skills.adaptive.max_active for this run")
+    inherited(parser, "--adaptive-skills-learning", action="store_true", default=False,
+              help="Enable adaptive learning writes for this run")
+    inherited(parser, "--adaptive-skills-reset-learning", action="store_true", default=False,
+              help="Clear learned adaptive tables (writes a backup first) and exit")
+    inherited(parser, "--adaptive-skills-show-state", action="store_true", default=False,
+              help="Print the adaptive controller state and exit")
+    inherited(parser, "--keep-skill-artifacts", action=_KeepArtifactsAction, nargs=0, default=False,
+              help="Keep the files skills generate in this session instead of cleaning them up at "
+                   "session end (overrides skills.session_cleanup for this run)")
     inherited(parser, "--yolo", action="store_true", default=False,
               help="Bypass all dangerous command approval prompts (use at your own risk)")
     inherited(parser, "--pass-session-id", action="store_true", default=False,
@@ -261,6 +298,10 @@ def _build_chat_parser(subparsers) -> argparse.ArgumentParser:
         "this run only (same levels as the /reasoning slash command)."))
     inherited(chat_parser, "-s", "--skills", action="append", default=SUPPRESS,
               help="Preload one or more skills for the session (repeat flag or comma-separate)")
+    inherited(chat_parser, "--keep-skill-artifacts", action=_KeepArtifactsAction, nargs=0,
+              default=SUPPRESS,
+              help="Keep the files skills generate in this session instead of cleaning them up "
+                   "at session end (overrides skills.session_cleanup for this run)")
     # No `choices=` on --provider: user-defined providers from config.yaml `providers:` are valid
     # too; runtime resolution (resolve_runtime_provider) validates, same as the top-level flag.
     inherited(chat_parser, "--provider", default=SUPPRESS,

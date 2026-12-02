@@ -34,7 +34,10 @@ def invoke_hook(hook_name: str, **kwargs: Any) -> list[Any]:
     if safe_worker_enabled():
         return []
     _observe(hook_name, **kwargs)
-    return _plugin_hooks(hook_name, **kwargs)
+    results = _plugin_hooks(hook_name, **kwargs)
+    if hook_name in _SKILL_ARTIFACT_HOOKS:
+        _skill_artifacts_cleanup(hook_name, **kwargs)
+    return results
 
 
 async def ainvoke_hook(hook_name: str, **kwargs: Any) -> list[Any]:
@@ -43,7 +46,10 @@ async def ainvoke_hook(hook_name: str, **kwargs: Any) -> list[Any]:
     _observe(hook_name, **kwargs)
     from hermes_cli import plugins
 
-    return await plugins.ainvoke_hook(hook_name, **kwargs)
+    results = await plugins.ainvoke_hook(hook_name, **kwargs)
+    if hook_name in _SKILL_ARTIFACT_HOOKS:
+        _skill_artifacts_cleanup(hook_name, **kwargs)
+    return results
 
 
 def has_hook(hook_name: str) -> bool:
@@ -112,4 +118,6 @@ def finalize_session(**kwargs: Any) -> list[Any]:
         except Exception:
             logger.warning("Core Relay session finalization failed", exc_info=True)
 
-    return _plugin_hooks("on_session_finalize", **kwargs)
+    results = _plugin_hooks("on_session_finalize", **kwargs)
+    _skill_artifacts_cleanup("on_session_finalize", **kwargs)
+    return results

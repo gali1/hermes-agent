@@ -17,7 +17,8 @@ _SOURCE_CHOICES = [
     "nvidia", "openai", "anthropic", "huggingface", "voltagent", "gstack", "minimax"]
 
 
-def build_skills_parser(subparsers, *, cmd_skills: Callable) -> None:
+def build_skills_parser(subparsers, *, cmd_skills: Callable,
+                        cmd_skills_adaptive: Callable | None = None) -> None:
     """Attach the ``skills`` subcommand to ``subparsers``."""
     skills_parser = subparsers.add_parser(
         "skills", help="Search, install, configure, and manage skills",
@@ -173,5 +174,42 @@ def build_skills_parser(subparsers, *, cmd_skills: Callable) -> None:
     # config sub-action: interactive enable/disable
     skills_subparsers.add_parser(
         "config", help="Interactive skill configuration — enable/disable individual skills")
+
+    # `hermes skills adaptive ...` (Release 2, Phase 16.11). Optional: the adaptive-skills
+    # subsystem is not present in every build, so a missing module must not break the parser.
+    try:
+        from hermes_cli.subcommands.skills_adaptive import build_skills_adaptive_parser
+    except ImportError:
+        build_skills_adaptive_parser = None
+    if build_skills_adaptive_parser is not None:
+        build_skills_adaptive_parser(
+            skills_subparsers,
+            cmd_skills_adaptive=cmd_skills_adaptive or cmd_skills,
+        )
+    skills_cleanup = skills_subparsers.add_parser(
+        "cleanup",
+        help="Session skill-artifact workspace: status, run, restore, purge-trash",
+        description="Skills leave scratch files behind. With skills.session_cleanup.enabled, "
+            "Hermes tracks the files its tools create while a skill is active and moves them to "
+            "a recoverable trash when the session truly ends. These sub-actions inspect, run, "
+            "restore and purge that workspace.")
+    cleanup_subparsers = skills_cleanup.add_subparsers(dest="cleanup_action")
+    cleanup_status = cleanup_subparsers.add_parser(
+        "status", help="Workspace size, trash size, and the last cleanup result")
+    cleanup_status.add_argument("--session", default=None,
+        help="Also show one session's tracked artifacts")
+    add_json_flag(cleanup_status, "Output JSON")
+    cleanup_run = cleanup_subparsers.add_parser(
+        "run", help="Clean up now — the current session, or the one given by --session")
+    cleanup_run.add_argument("--session", default=None, help="Session id to clean")
+    _flag(cleanup_run, "--dry-run", help="Report what would move; change nothing")
+    add_json_flag(cleanup_run, "Output JSON")
+    cleanup_restore = cleanup_subparsers.add_parser(
+        "restore", help="Put a session's trashed artifacts back where they came from")
+    cleanup_restore.add_argument("session_id", help="Session id whose trash to restore")
+    add_json_flag(cleanup_restore, "Output JSON")
+    cleanup_purge = cleanup_subparsers.add_parser(
+        "purge-trash", help="Delete trash older than skills.session_cleanup.trash_ttl_hours")
+    add_json_flag(cleanup_purge, "Output JSON")
 
     skills_parser.set_defaults(func=cmd_skills)
