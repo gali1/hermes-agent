@@ -418,6 +418,46 @@ from plugins.platforms.telegram.telegram_chunking import (
 from plugins.platforms.telegram.telegram_split import _strip_mdv2, quotable_text
 
 
+# Code regions Telegram parses as opaque: fenced blocks first, then inline spans.
+_MDV2_CODE_REGION_RE = re.compile(r'(```[\s\S]*?```|`[^`]+`)')
+# An unescaped `||` — the spoiler delimiter — outside those regions.
+_SPOILER_DELIM_RE = re.compile(r'(?<!\\)\|\|')
+# Trailing " (N/M)" chunk marker that truncate_message() appends (parens escaped by the caller).
+_CHUNK_INDICATOR_SUFFIX_RE = re.compile(r'( \\?\(\d+/\d+\\?\))$')
+
+
+def _count_spoiler_delims(text: str) -> int:
+    """Count unescaped ``||`` outside fenced/inline code — i.e. what Telegram's parser sees."""
+    return sum(
+        len(_SPOILER_DELIM_RE.findall(seg))
+        for idx, seg in enumerate(_MDV2_CODE_REGION_RE.split(text)) if idx % 2 == 0)
+
+
+def _balance_spoiler_chunks(chunks: List[str]) -> List[str]:
+    """Keep ``||spoiler||`` balanced across chunk boundaries.
+
+    ``truncate_message()`` closes and reopens fenced blocks at a split but knows nothing about
+    spoilers, so a cut inside ``||spoiler||`` leaves one delimiter in each chunk. Telegram then
+    rejects *both* chunks — the trailing opener with "can't find end of spoiler entity", and the
+    orphan closer (which just opens a new one) the same way — and the reply silently degrades to
+    plain text. Close the spoiler at the chunk end and reopen it in the next chunk.
+    """
+    out: List[str] = []
+    reopen = False
+    for chunk in chunks:
+        if reopen and chunk:
+            chunk = '||' + chunk
+        if _count_spoiler_delims(chunk) % 2:
+            m = _CHUNK_INDICATOR_SUFFIX_RE.search(chunk)
+            cut = m.start() if m else len(chunk)  # keep the " (N/M)" marker outside the spoiler
+            chunk = chunk[:cut] + '||' + chunk[cut:]
+            reopen = True
+        else:
+            reopen = False
+        out.append(chunk)
+    return out
+
+
 # MarkdownV2 has no table syntax, so pipe tables become bullet groups via convert_table_to_bullets().
 from gateway.platforms.helpers import (
     TABLE_SEPARATOR_RE as _TABLE_SEPARATOR_RE, caption_is_command, compile_mention_patterns, hand_off_split, hash_for_log,
