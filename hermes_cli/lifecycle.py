@@ -27,6 +27,21 @@ def _plugin_hooks(hook_name: str, **kwargs: Any) -> list[Any]:
     return plugins.invoke_hook(hook_name, **kwargs)
 
 
+# Skill-artifact cleanup is dispatched for session-boundary hooks only; per-turn hooks fire on
+# every message and the workspace is swept at finalize/reset. cleanup_for_hook() is self-gating
+# (it no-ops unless skills.session_cleanup.enabled) and never raises into a turn or shutdown.
+_SKILL_ARTIFACT_HOOKS = frozenset({"on_session_finalize", "on_session_reset"})
+
+
+def _skill_artifacts_cleanup(hook_name: str, **kwargs: Any) -> None:
+    """Delegate to agent.skill_artifacts.cleanup_for_hook, swallowing any failure."""
+    try:
+        from agent.skill_artifacts import cleanup_for_hook
+
+        cleanup_for_hook(hook_name, **kwargs)
+    except Exception:
+        logger.warning("Skill artifact cleanup failed for %s", hook_name, exc_info=True)
+
 def invoke_hook(hook_name: str, **kwargs: Any) -> list[Any]:
     """Notify first-party observers, then invoke compatibility plugin hooks."""
     from agent.safe_worker_policy import safe_worker_enabled
