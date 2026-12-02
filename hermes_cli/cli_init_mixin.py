@@ -443,11 +443,13 @@ class CLIInitMixin:
         self.session_id = resume or new_session_id(self.session_start)
         getattr(self, "_write_terminal_breadcrumb", lambda: None)()
 
-        # Prompt history is scoped to THIS session: up-arrow cycles what you asked in this
-        # conversation, not every prompt ever typed across every session. The file is keyed by
-        # session id, so resuming the same session keeps its own history, and a fresh session
-        # starts clean. Falls back to the shared file only when there is no session id.
+        # Prompt history is scoped to THIS session: up-arrow starts with what you asked in this
+        # conversation, then continues into the shared history file so earlier prompts stay
+        # reachable instead of disappearing. The session file is keyed by session id, so
+        # resuming the same session keeps its own history at the front. With no id there is
+        # only the shared file.
         self._history_file = session_history_path(_hermes_home, self.session_id)
+        self._history_fallback = Path(str(_hermes_home)) / ".hermes_history"
         self._last_invalidate: float | None = None  # throttles UI repaints (None = never; monotonic epoch is arbitrary)
         self._init_ui_state()
 
