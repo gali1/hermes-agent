@@ -43,6 +43,16 @@ try { Start-Transcript -Path $transcript -Force | Out-Null } catch { }
 if (-not $Launcher) { $Launcher = Join-Path $HermesHome 'gateway-service\Hermes_Gateway.cmd' }
 if (-not (Test-Path $Launcher)) { throw "launcher not found: $Launcher" }
 
+# The launcher must NOT detach. A detached child makes the task action exit immediately, so the
+# task stops supervising the gateway and restart-on-failure never applies — the gateway then runs
+# unsupervised until the next boot. Keep it in the foreground so the task owns the process.
+$launcherText = Get-Content $Launcher -Raw
+if ($launcherText -match 'HERMES_GATEWAY_DETACHED=1') {
+    $launcherText = $launcherText -replace 'HERMES_GATEWAY_DETACHED=1', 'HERMES_GATEWAY_DETACHED=0'
+    Set-Content -Path $Launcher -Value $launcherText -NoNewline -Encoding ascii
+    Write-Host '[ok] launcher set to foreground (HERMES_GATEWAY_DETACHED=0)'
+}
+
 Write-Host "Launcher : $Launcher"
 Write-Host "Task     : $TaskName (SYSTEM / AtStartup / Highest)"
 
