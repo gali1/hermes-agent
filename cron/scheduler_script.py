@@ -412,7 +412,6 @@ def _resolve_cron_interpreter(interpreter: str) -> tuple[Optional[str], Optional
 
 
 def _is_wsl_stub(path: str) -> bool:
-<<<<<<< ours
     """True when *path* is the Windows WSL launcher rather than a real bash.
 
     ``C:\\Windows\\System32`` precedes Git Bash on PATH, so ``shutil.which("bash")``
@@ -420,9 +419,6 @@ def _is_wsl_stub(path: str) -> bool:
     "The file cannot be accessed by the system." when no distro is installed, which
     is exactly what a real Windows host without WSL reports every cron tick.
     """
-=======
-    """True when *path* is the Windows WSL launcher rather than a real bash."""
->>>>>>> theirs
     try:
         p = Path(path).resolve()
     except OSError:
@@ -434,11 +430,7 @@ def _is_wsl_stub(path: str) -> bool:
         return str(p.parent).lower().endswith("system32") and p.name.lower() == "bash.exe"
 
 
-<<<<<<< ours
 def _git_bash_candidates() -> list[str]:
-=======
-def _git_bash_candidates() -> list:
->>>>>>> theirs
     """Git Bash installs, most-specific first. Empty when Git for Windows is absent."""
     bases = (
         os.environ.get("ProgramW6432"),
@@ -446,11 +438,7 @@ def _git_bash_candidates() -> list:
         os.environ.get("ProgramFiles(x86)"),
     )
     local = os.environ.get("LOCALAPPDATA")
-<<<<<<< ours
     found: list[str] = []
-=======
-    found = []
->>>>>>> theirs
     for base in bases:
         if not base:
             continue
@@ -470,7 +458,6 @@ def _git_bash_candidates() -> list:
     return found
 
 
-<<<<<<< ours
 def _resolve_bash() -> Optional[str]:
     """A real bash for ``.sh`` cron scripts, or None.
 
@@ -478,10 +465,6 @@ def _resolve_bash() -> Optional[str]:
     The stub itself is never returned — failing with "bash not found" is a far better
     signal than a Windows error message with no context.
     """
-=======
-def _resolve_bash():
-    """A real bash for .sh cron scripts, or None. Never returns the WSL stub."""
->>>>>>> theirs
     if sys.platform == "win32":
         for cand in _git_bash_candidates():
             if not _is_wsl_stub(cand):
@@ -502,10 +485,6 @@ def _script_argv(
     / ``_windows_cron_python_invocation``. Interpreter selection reads PM's install records and
     may raise; callers run this inside their ``try``."""
     if path.suffix.lower() in {".sh", ".bash"}:
-<<<<<<< ours
-=======
-        # which() finds Git Bash on Windows; None there → clear error instead of a "[WinError 2]".
->>>>>>> theirs
         _bash = _resolve_bash()
         if _bash is None:
             return None, {}, (
