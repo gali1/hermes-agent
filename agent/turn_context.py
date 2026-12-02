@@ -1432,9 +1432,8 @@ def build_turn_context(
     plugin_user_context = _merge_gateway_notes(
         agent, messages, current_turn_user_idx, plugin_user_context
     )
-    plugin_user_context = _append_adaptive_skill_context(
-        agent, original_user_message, plugin_user_context
-    )
+    # The adaptive-skills (RUSIE) subsystem is stripped from this branch: there is no adaptive
+    # context to append, so the gateway notes merged above are the whole plugin context.
 
     _bind_interrupt_scope(agent, ra)
     # A vetoed prompt never leaves the host: no external-memory prefetch, no titling call.
