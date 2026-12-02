@@ -377,3 +377,535 @@ layer is explicitly enabled.
 - MemPalace pip-package-dependent knowledge-graph/diary/fact-check
   operations (available through the optional plugin when `mempalace` is
   installed).
+## 2026-10-15 — Rebased onto `main`: upstream catch-up, content compression, messaging restore (`2026-10-05-fastembed`)
+
+The branch is rebased onto `main` (`c060d225`) so it carries the full upstream
+history and every fork commit instead of sitting five weeks behind on a
+2026-10-05 base. The vector memory work is preserved as the three carried
+commits on top.
+
+[Compare `0e2c33ec1...8f632a266f`](https://github.com/gali1/hermes-agent/compare/0e2c33ec1...8f632a266f)
+
+### ✨ Now inherited from `main` (previously absent on this branch)
+
+- **Content-aware tool-output compression** (`agent/content_compression/`,
+  `compression.content_aware.*`): lossless folds and lossless per-type renders
+  (JSON, CSV, config) that are round-trip-verified, lossy elision gated on the
+  original being persistable and retrievable, and `read_lifecycle` for stale or
+  superseded `read_file` results.
+- **Agent-callable `send_message`** (`tools/send_message_tool.py`) plus the
+  restored `messaging` / `connections` toolsets and the saved
+  `platform_toolsets` migration — this branch's older code could not resolve
+  those toolsets at all.
+- **Reboot continuation** (`agent/session_continuation.py`,
+  `$HERMES_HOME/session_continuation.json`) and the shutdown/reboot
+  ask-approval tier. The branch's own port of this feature is dropped as
+  redundant with main's adapted version.
+- **~5 weeks of upstream work**: newer CLI/TUI/gateway internals, config schema
+  v51, plugin catalog updates, and security pin bumps.
+- Opt-in source builds restored (`HERMES_ALLOW_WHEEL_BUILD=1`).
+
+### 🔧 Changed
+
+- Rebased onto `main`; the branch's 2026-10-05 duplicates of the enhanced
+  memory layer, Rekal plugin, reinstall docs and changelog entry are dropped in
+  favour of the rebased upstream equivalents already on `main`.
+- Dropped the accidental `build/` commit — 876 tracked build artifacts plus a
+  pasted README fragment committed as the subject line. `build/` is untracked,
+  as on `main`.
+- Vector defaults re-homed to `hermes_cli/config_defaults.py`, the single live
+  source of `DEFAULT_CONFIG`; `hermes_cli/config.py` only re-exports it, so the
+  keys added there by the branch were dead code.
+- `pyproject.toml`: the `fastembed` extra re-added on top of main's newer pins
+  (`messaging`/`slack`/`matrix` keep main's versions, not the branch's older
+  ones); the stale `hindsight` extra is dropped, matching `main`.
+- `hermes_cli/config_defaults.py`: added `vector_backend`, `vector_model`,
+  `vector_weight`, `vector_max_share`, `vector_index_batch` and `vector_remote`
+  to `memory.enhanced`.
+- README: the vector-retrieval section is re-homed under Memory and Context and
+  now documents the uv and venv/pip install paths, the enable steps, and the
+  eval harness.
+
+### 🧪 Tests
+
+- 377 tests pass: the memory matrix (vector, eval, ranking, store, backend,
+  enhanced tool surface), session continuation, the hardline blocklist, and
+  project metadata.
+- End-to-end vector smoke against a throwaway store: 4/4 embeddings indexed,
+  `missing: 0`, correct top-1 on all three semantic queries.
+
+## 2026-10-05 — Retrieval calibration: query-aware boosts + lexical anchor (`2026-10-05-fastembed` branch)
+
+Follow-up to the branch's vector work, measured with `scripts/memory_eval.py`
+on 400 real session messages (200 memories, 732 queries).
+
+### ✨ Features
+
+- `infer_strategy_boosts()` (`agent/memory/ranking.py`): rule-based query
+  classification feeds the existing rank-space boosts — natural-language
+  questions lean on the vector/graph arms, identifiers/quoted spans/filenames/
+  versions/short keyword bags lean on FTS. Boosts are filtered to arms that
+  actually produced candidates, and a question classification with no semantic
+  arm degrades to plain RRF instead of damping FTS.
+- **Lexical anchoring**: for lookup-shaped queries the strongest BM25 candidate
+  is pinned at rank 1 when it is a strong match or a clear leader, so graph or
+  vector arms cannot displace exact matches. Exposed as `retrieval.anchored`
+  and a per-result `anchored` flag. Question-like queries are never anchored.
+- `DEFAULT_RRF_K` 60 → 20: sharpens rank differences for the handful of short
+  arms a memory store fuses.
+
+### 🔧 Changed
+
+- Deterministic candidate iteration in `MemoryStore._search_inner` (ordered
+  list instead of a set): set order varied with `PYTHONHASHSEED` across
+  processes, so identical searches could return different orderings run to run.
+- `MemoryStore.search(..., track_access=False)` added; the eval harness uses it
+  so benchmarking does not mutate access counts mid-run.
+
+### 📊 Eval (before → after)
+
+- hybrid overall: R@1 `0.30 → 0.54`, R@5 `0.75 → 0.79`, MRR `0.45 → 0.64`
+- exact lookups: R@1 `0.22 → 0.75–0.82`, R@5 `0.91 → 0.99`
+- keywords: R@1 `0.52 → 0.64–0.80`
+- concept: R@1 `0.23 → 0.32–0.38`; entity R@5 `0.51 → 0.55`
+
+### 🧪 Tests
+
+- 248 targeted tests pass; new tests cover the classifier, the anchor, the
+  effective-boost filtering, and the ordered candidate iteration.
+
+## 2026-10-05 — Experimental FastEmbed vector backend (`2026-10-05-fastembed` branch)
+
+Experimental branch for trying the vector path. Not intended to merge into
+`main` as-is.
+
+### ✨ Features
+
+- **Feature-flagged vector ladder** behind `memory.enhanced.vector_backend`:
+  `none` (default), `fastembed` (local ONNX, no PyTorch), `remote`
+  (OpenAI-compatible `/embeddings`), `mempalace` adapter.
+- **Async embedding indexer**: a daemon worker batches backfill of missing
+  embeddings (`vector_index_batch`), so store/search never block on embedding;
+  graceful degradation to FTS5-only when the provider is absent.
+- **Bounded influence**: `w_vec` is hard-capped at `0.4`, and vector-only
+  entries are capped at `vector_max_share` of fused results — the vector arm
+  can never dominate lexical retrieval.
+- **Recall@k eval harness** (`agent/memory/eval.py` + `scripts/memory_eval.py`):
+  mines durable candidates from a real `$HERMES_HOME/state.db`, derives
+  exact/keyword/entity/concept queries per memory, and reports recall@1,
+  recall@k and MRR for `fts`, `hybrid`, `vector` and `hybrid+vector` without
+  printing memory contents.
+
+### 🔧 Changed
+
+- `agent/memory/store.py`: `memory_embeddings` table (FK cascade), embedding
+  lifecycle methods, vector-id resolution into the hybrid candidate set,
+  `set_vector_weight` / `set_vector_max_share`, vector-only share cap in RRF,
+  embedding counts in `health()`.
+- `agent/memory/backend.py`: vector support lifecycle in `initialize`/`shutdown`,
+  enqueue on store/write/remember, `embedding` block in `health()`.
+- `hermes_cli/config.py`: `vector_backend`, `vector_model`, `vector_weight`,
+  `vector_max_share`, `vector_index_batch`, `vector_remote` defaults.
+- `pyproject.toml`: optional extra `fastembed = ["fastembed>=0.4,<1"]` (not in
+  `[all]`). `uv.lock` is not regenerated on this experimental branch (no `uv`
+  in the environment) — run `uv lock` before any merge.
+
+### 🧪 Tests
+
+- 17 new tests: `tests/agent/test_memory_vector.py` (12) and
+  `tests/agent/test_memory_eval.py` (5); 243 pass across the targeted memory
+  matrix.
+
+### 📊 Baseline (real session data, lexical/hybrid only)
+
+- 400 messages → 200 memories → 732 queries: overall R@5 `0.430` (fts) →
+  `0.757` (hybrid RRF); concept-query R@5 `0.025` → `0.555`; entity-query R@5
+  `0.023` → `0.508`. Vector columns require `pip install '.[fastembed]'` and a
+  one-time model download.
+
+## 2026-10-05 — Enhanced memory layer, upstream Rekal plugin & install docs
+
+**Full Changelog**:
+[`4d7f8ade3...98ac7de2b`](https://github.com/gali1/hermes-agent/compare/4d7f8ade3...98ac7de2b)
+
+Strictly additive: every existing memory capability (curated `MEMORY.md` /
+`USER.md`, the `memory` tool add/replace/remove/batch, external memory
+providers, prefetch/sync/session-end/pre-compress lifecycle, profile
+isolation, prompt-cache layering, context-engine sanitization, skill
+scaffolding stripping) is preserved and behaves identically unless the new
+layer is explicitly enabled.
+
+### ✨ Features
+
+- **Additive enhanced memory layer** (`agent/memory/`, opt-in via
+  `memory.enhanced.enabled`, data in the profile-scoped
+  `$HERMES_HOME/<memory.enhanced.data_dir>/`):
+  - Typed records: `MemoryRecord`, `MemoryQuery`, `MemoryResult`,
+    `MemoryScope`, `MemorySource`, `MemoryEvidence`, `MemoryLink`,
+    `MemoryConflict`, plus extensible type/scope/source constants.
+  - Retrieval intelligence: Reciprocal Rank Fusion, rank-space strategy
+    boosts, bounded multiplicative scoring, linear/exponential recency decay,
+    coarse-date handling, `proof_norm`.
+  - Temporal reasoning: rule-based query analysis (14 patterns), lexical
+    rewrite that preserves the original query, temporal proximity/coverage.
+  - Graph: bounded spreading activation with relation boosts, cycle
+    protection, budget and activation threshold.
+  - Quality: trigram/normalized dedup, degenerate filtering,
+    negation/polarity contradiction detection, bounded evidence confidence,
+    rule-based entity extraction, turn mining with secret/`<private>`/
+    transient filtering, budgeted recall formatting.
+  - Storage: stdlib SQLite + FTS5 with typed lifecycle
+    (store/update/supersede/delete/link/unlink/reinforce), idempotent
+    migrations, FTS self-heal, `proof_count`/`last_reinforced_at` evidence,
+    automatic contradiction links, hybrid retrieval (BM25 + optional vector
+    arm + RRF + graph + temporal), per-project weights,
+    scope/project/session filters, superseded-row exclusion, full failure
+    containment.
+  - `EnhancedMemoryBackend` facade with auto-recall, per-turn observation,
+    session-end and pre-compression mining, curated-write mirroring,
+    diagnostics and graceful degradation to built-in memory.
+- **Enhanced `memory` tool actions**: `search`, `recall`, `conflicts`,
+  `timeline`, `topics`, `health`, `reinforce` with optional
+  `query`/`limit`/`memory_type`/`graph_expand`/`temporal`/`memory_id`
+  parameters; clear configuration hint when the layer is disabled.
+- **Upstream Rekal plugin** (`plugins/memory/rekal/`): engine and Hindsight
+  primitives replaced with the current OpenCode implementations, provider
+  rewritten as the Hermes host of the single `mempalace` tool (31
+  operations, upstream result formatting and protocol text), auto-recall,
+  per-turn/session-end/pre-compression capture, and graceful degradation
+  when the optional `mempalace` pip package is absent.
+
+### 🔧 Changed
+
+- `agent/memory_manager.py`: accepts `enhanced_config`; fans prefetch, sync,
+  session-end, pre-compress, session-switch, memory-write and shutdown out
+  to the backend only when enabled; new `enhanced_requested`,
+  `enhanced_enabled`, `enhanced_backend` properties. Provider dispatch is
+  untouched.
+- `agent/agent_init.py`: creates the memory manager for enhanced-only
+  configurations (previously it existed only with an external provider).
+- `agent/system_prompt.py`: static memory protocol/trust block added to the
+  stable prompt tier only when the layer is active (cache-safe).
+- `hermes_cli/config.py`: `memory.enhanced` defaults (`enabled: false`,
+  `data_dir: memory_engine`, `auto_recall`, `auto_capture`, `max_recall`,
+  `recall_budget_chars`).
+- `tools/memory_tool.py` and both dispatch paths
+  (`agent/tool_executor.py`, `agent/agent_runtime_helpers.py`): enhanced
+  actions wired through without changing add/replace/remove/batch semantics,
+  budget checks, approval gate or error shapes.
+- Rekal plugin legacy data migrates in place (`source_id`/`target_id` links,
+  project-less config, 1–10 importance, missing project/wing/room columns,
+  legacy supersede state); old `rekal_engine.py` removed.
+
+### 🧪 Tests
+
+- **347 tests pass** — 72 new core/tool tests plus the existing
+  memory-provider, memory-tool and adjacent suites, and 45 plugin tests.
+- New suites: `test_memory_ranking`, `test_memory_temporal`,
+  `test_memory_graph`, `test_memory_dedup`, `test_memory_contradiction`,
+  `test_memory_evidence`, `test_memory_mining`, `test_memory_entities`,
+  `test_memory_context`, `test_memory_store`, `test_memory_backend`,
+  `test_memory_manager_enhanced`, `test_memory_tool_enhanced`, plus ported
+  `tests/plugins/memory/test_rekal_*`.
+- Schema-contract tests pin that every parameter the handlers read is
+  declared and that existing action enums/batch behavior are unchanged.
+
+### 📚 Documentation
+
+- **README**: reinstall-over-existing guidance (`pip install .` performs a
+  code-only replace in the active environment; caveats for managed copies,
+  PEP 668, running gateway, unsupported pip/PyPI policy) and system-wide
+  installs (`/opt/hermes/venv` + `/usr/local/bin` symlink with per-user
+  `HERMES_HOME`, plus Docker / pipx / uv tool / NixOS options).
+- **CHANGELOG**: this GitHub-styled release-note entry.
+
+### 📦 Install
+
+- Verified `pip install .` from source in a clean venv: the wheel builds,
+  ships `agent/memory/` (28 files) and the updated plugin, imports from
+  site-packages, and reinstalls cleanly over an existing `hermes-agent`.
+
+### 🚫 Not included (optional phases)
+
+- Default vector/embedding backend (the optional vector hook exists and
+  degrades to FTS5-only retrieval).
+- Automatic indexing of existing `MEMORY.md`/`USER.md` into the structured
+  store.
+- MemPalace pip-package-dependent knowledge-graph/diary/fact-check
+  operations (available through the optional plugin when `mempalace` is
+  installed).
+# Changelog
+
+All notable changes to this project are documented here. Entries follow
+GitHub release-note style: feature, change, test, documentation and
+installation categories with a compare link per release.
+
+## Unreleased
+
+### Added
+
+- Automatic session-end cleanup of skill-generated files (`skills.session_cleanup`, off by default).
+  Skills get a per-session workspace (`${HERMES_SKILL_OUTPUT_DIR}`); files Hermes creates while a skill
+  is active are tracked in a per-session manifest and moved to a recoverable trash when the session
+  truly ends (`on_session_finalize` / `on_session_reset`), with an orphan sweep after crashes.
+  Pre-existing, modified, delivered, kept, git-tracked and protected files are never touched.
+- `hermes skills cleanup status|run|restore|purge-trash`, `/keep-artifacts`, `--keep-skill-artifacts`,
+  and a skills section in `hermes doctor`.
+
+## 2026-10-15 — Rebased onto `main`: upstream catch-up, content compression, messaging restore (`2026-10-05-fastembed`)
+
+The branch is rebased onto `main` (`c060d225`) so it carries the full upstream
+history and every fork commit instead of sitting five weeks behind on a
+2026-10-05 base. The vector memory work is preserved as the three carried
+commits on top.
+
+[Compare `0e2c33ec1...8f632a266f`](https://github.com/gali1/hermes-agent/compare/0e2c33ec1...8f632a266f)
+
+### ✨ Now inherited from `main` (previously absent on this branch)
+
+- **Content-aware tool-output compression** (`agent/content_compression/`,
+  `compression.content_aware.*`): lossless folds and lossless per-type renders
+  (JSON, CSV, config) that are round-trip-verified, lossy elision gated on the
+  original being persistable and retrievable, and `read_lifecycle` for stale or
+  superseded `read_file` results.
+- **Agent-callable `send_message`** (`tools/send_message_tool.py`) plus the
+  restored `messaging` / `connections` toolsets and the saved
+  `platform_toolsets` migration — this branch's older code could not resolve
+  those toolsets at all.
+- **Reboot continuation** (`agent/session_continuation.py`,
+  `$HERMES_HOME/session_continuation.json`) and the shutdown/reboot
+  ask-approval tier. The branch's own port of this feature is dropped as
+  redundant with main's adapted version.
+- **~5 weeks of upstream work**: newer CLI/TUI/gateway internals, config schema
+  v51, plugin catalog updates, and security pin bumps.
+- Opt-in source builds restored (`HERMES_ALLOW_WHEEL_BUILD=1`).
+
+### 🔧 Changed
+
+- Rebased onto `main`; the branch's 2026-10-05 duplicates of the enhanced
+  memory layer, Rekal plugin, reinstall docs and changelog entry are dropped in
+  favour of the rebased upstream equivalents already on `main`.
+- Dropped the accidental `build/` commit — 876 tracked build artifacts plus a
+  pasted README fragment committed as the subject line. `build/` is untracked,
+  as on `main`.
+- Vector defaults re-homed to `hermes_cli/config_defaults.py`, the single live
+  source of `DEFAULT_CONFIG`; `hermes_cli/config.py` only re-exports it, so the
+  keys added there by the branch were dead code.
+- `pyproject.toml`: the `fastembed` extra re-added on top of main's newer pins
+  (`messaging`/`slack`/`matrix` keep main's versions, not the branch's older
+  ones); the stale `hindsight` extra is dropped, matching `main`.
+- `hermes_cli/config_defaults.py`: added `vector_backend`, `vector_model`,
+  `vector_weight`, `vector_max_share`, `vector_index_batch` and `vector_remote`
+  to `memory.enhanced`.
+- README: the vector-retrieval section is re-homed under Memory and Context and
+  now documents the uv and venv/pip install paths, the enable steps, and the
+  eval harness.
+
+### 🧪 Tests
+
+- 377 tests pass: the memory matrix (vector, eval, ranking, store, backend,
+  enhanced tool surface), session continuation, the hardline blocklist, and
+  project metadata.
+- End-to-end vector smoke against a throwaway store: 4/4 embeddings indexed,
+  `missing: 0`, correct top-1 on all three semantic queries.
+
+## 2026-10-05 — Retrieval calibration: query-aware boosts + lexical anchor (`2026-10-05-fastembed` branch)
+
+Follow-up to the branch's vector work, measured with `scripts/memory_eval.py`
+on 400 real session messages (200 memories, 732 queries).
+
+### ✨ Features
+
+- `infer_strategy_boosts()` (`agent/memory/ranking.py`): rule-based query
+  classification feeds the existing rank-space boosts — natural-language
+  questions lean on the vector/graph arms, identifiers/quoted spans/filenames/
+  versions/short keyword bags lean on FTS. Boosts are filtered to arms that
+  actually produced candidates, and a question classification with no semantic
+  arm degrades to plain RRF instead of damping FTS.
+- **Lexical anchoring**: for lookup-shaped queries the strongest BM25 candidate
+  is pinned at rank 1 when it is a strong match or a clear leader, so graph or
+  vector arms cannot displace exact matches. Exposed as `retrieval.anchored`
+  and a per-result `anchored` flag. Question-like queries are never anchored.
+- `DEFAULT_RRF_K` 60 → 20: sharpens rank differences for the handful of short
+  arms a memory store fuses.
+
+### 🔧 Changed
+
+- Deterministic candidate iteration in `MemoryStore._search_inner` (ordered
+  list instead of a set): set order varied with `PYTHONHASHSEED` across
+  processes, so identical searches could return different orderings run to run.
+- `MemoryStore.search(..., track_access=False)` added; the eval harness uses it
+  so benchmarking does not mutate access counts mid-run.
+
+### 📊 Eval (before → after)
+
+- hybrid overall: R@1 `0.30 → 0.54`, R@5 `0.75 → 0.79`, MRR `0.45 → 0.64`
+- exact lookups: R@1 `0.22 → 0.75–0.82`, R@5 `0.91 → 0.99`
+- keywords: R@1 `0.52 → 0.64–0.80`
+- concept: R@1 `0.23 → 0.32–0.38`; entity R@5 `0.51 → 0.55`
+
+### 🧪 Tests
+
+- 248 targeted tests pass; new tests cover the classifier, the anchor, the
+  effective-boost filtering, and the ordered candidate iteration.
+
+## 2026-10-05 — Experimental FastEmbed vector backend (`2026-10-05-fastembed` branch)
+
+Experimental branch for trying the vector path. Not intended to merge into
+`main` as-is.
+
+### ✨ Features
+
+- **Feature-flagged vector ladder** behind `memory.enhanced.vector_backend`:
+  `none` (default), `fastembed` (local ONNX, no PyTorch), `remote`
+  (OpenAI-compatible `/embeddings`), `mempalace` adapter.
+- **Async embedding indexer**: a daemon worker batches backfill of missing
+  embeddings (`vector_index_batch`), so store/search never block on embedding;
+  graceful degradation to FTS5-only when the provider is absent.
+- **Bounded influence**: `w_vec` is hard-capped at `0.4`, and vector-only
+  entries are capped at `vector_max_share` of fused results — the vector arm
+  can never dominate lexical retrieval.
+- **Recall@k eval harness** (`agent/memory/eval.py` + `scripts/memory_eval.py`):
+  mines durable candidates from a real `$HERMES_HOME/state.db`, derives
+  exact/keyword/entity/concept queries per memory, and reports recall@1,
+  recall@k and MRR for `fts`, `hybrid`, `vector` and `hybrid+vector` without
+  printing memory contents.
+
+### 🔧 Changed
+
+- `agent/memory/store.py`: `memory_embeddings` table (FK cascade), embedding
+  lifecycle methods, vector-id resolution into the hybrid candidate set,
+  `set_vector_weight` / `set_vector_max_share`, vector-only share cap in RRF,
+  embedding counts in `health()`.
+- `agent/memory/backend.py`: vector support lifecycle in `initialize`/`shutdown`,
+  enqueue on store/write/remember, `embedding` block in `health()`.
+- `hermes_cli/config.py`: `vector_backend`, `vector_model`, `vector_weight`,
+  `vector_max_share`, `vector_index_batch`, `vector_remote` defaults.
+- `pyproject.toml`: optional extra `fastembed = ["fastembed>=0.4,<1"]` (not in
+  `[all]`). `uv.lock` is not regenerated on this experimental branch (no `uv`
+  in the environment) — run `uv lock` before any merge.
+
+### 🧪 Tests
+
+- 17 new tests: `tests/agent/test_memory_vector.py` (12) and
+  `tests/agent/test_memory_eval.py` (5); 243 pass across the targeted memory
+  matrix.
+
+### 📊 Baseline (real session data, lexical/hybrid only)
+
+- 400 messages → 200 memories → 732 queries: overall R@5 `0.430` (fts) →
+  `0.757` (hybrid RRF); concept-query R@5 `0.025` → `0.555`; entity-query R@5
+  `0.023` → `0.508`. Vector columns require `pip install '.[fastembed]'` and a
+  one-time model download.
+
+## 2026-10-05 — Enhanced memory layer, upstream Rekal plugin & install docs
+
+**Full Changelog**:
+[`4d7f8ade3...98ac7de2b`](https://github.com/gali1/hermes-agent/compare/4d7f8ade3...98ac7de2b)
+
+Strictly additive: every existing memory capability (curated `MEMORY.md` /
+`USER.md`, the `memory` tool add/replace/remove/batch, external memory
+providers, prefetch/sync/session-end/pre-compress lifecycle, profile
+isolation, prompt-cache layering, context-engine sanitization, skill
+scaffolding stripping) is preserved and behaves identically unless the new
+layer is explicitly enabled.
+
+### ✨ Features
+
+- **Additive enhanced memory layer** (`agent/memory/`, opt-in via
+  `memory.enhanced.enabled`, data in the profile-scoped
+  `$HERMES_HOME/<memory.enhanced.data_dir>/`):
+  - Typed records: `MemoryRecord`, `MemoryQuery`, `MemoryResult`,
+    `MemoryScope`, `MemorySource`, `MemoryEvidence`, `MemoryLink`,
+    `MemoryConflict`, plus extensible type/scope/source constants.
+  - Retrieval intelligence: Reciprocal Rank Fusion, rank-space strategy
+    boosts, bounded multiplicative scoring, linear/exponential recency decay,
+    coarse-date handling, `proof_norm`.
+  - Temporal reasoning: rule-based query analysis (14 patterns), lexical
+    rewrite that preserves the original query, temporal proximity/coverage.
+  - Graph: bounded spreading activation with relation boosts, cycle
+    protection, budget and activation threshold.
+  - Quality: trigram/normalized dedup, degenerate filtering,
+    negation/polarity contradiction detection, bounded evidence confidence,
+    rule-based entity extraction, turn mining with secret/`<private>`/
+    transient filtering, budgeted recall formatting.
+  - Storage: stdlib SQLite + FTS5 with typed lifecycle
+    (store/update/supersede/delete/link/unlink/reinforce), idempotent
+    migrations, FTS self-heal, `proof_count`/`last_reinforced_at` evidence,
+    automatic contradiction links, hybrid retrieval (BM25 + optional vector
+    arm + RRF + graph + temporal), per-project weights,
+    scope/project/session filters, superseded-row exclusion, full failure
+    containment.
+  - `EnhancedMemoryBackend` facade with auto-recall, per-turn observation,
+    session-end and pre-compression mining, curated-write mirroring,
+    diagnostics and graceful degradation to built-in memory.
+- **Enhanced `memory` tool actions**: `search`, `recall`, `conflicts`,
+  `timeline`, `topics`, `health`, `reinforce` with optional
+  `query`/`limit`/`memory_type`/`graph_expand`/`temporal`/`memory_id`
+  parameters; clear configuration hint when the layer is disabled.
+- **Upstream Rekal plugin** (`plugins/memory/rekal/`): engine and Hindsight
+  primitives replaced with the current OpenCode implementations, provider
+  rewritten as the Hermes host of the single `mempalace` tool (31
+  operations, upstream result formatting and protocol text), auto-recall,
+  per-turn/session-end/pre-compression capture, and graceful degradation
+  when the optional `mempalace` pip package is absent.
+
+### 🔧 Changed
+
+- `agent/memory_manager.py`: accepts `enhanced_config`; fans prefetch, sync,
+  session-end, pre-compress, session-switch, memory-write and shutdown out
+  to the backend only when enabled; new `enhanced_requested`,
+  `enhanced_enabled`, `enhanced_backend` properties. Provider dispatch is
+  untouched.
+- `agent/agent_init.py`: creates the memory manager for enhanced-only
+  configurations (previously it existed only with an external provider).
+- `agent/system_prompt.py`: static memory protocol/trust block added to the
+  stable prompt tier only when the layer is active (cache-safe).
+- `hermes_cli/config.py`: `memory.enhanced` defaults (`enabled: false`,
+  `data_dir: memory_engine`, `auto_recall`, `auto_capture`, `max_recall`,
+  `recall_budget_chars`).
+- `tools/memory_tool.py` and both dispatch paths
+  (`agent/tool_executor.py`, `agent/agent_runtime_helpers.py`): enhanced
+  actions wired through without changing add/replace/remove/batch semantics,
+  budget checks, approval gate or error shapes.
+- Rekal plugin legacy data migrates in place (`source_id`/`target_id` links,
+  project-less config, 1–10 importance, missing project/wing/room columns,
+  legacy supersede state); old `rekal_engine.py` removed.
+
+### 🧪 Tests
+
+- **347 tests pass** — 72 new core/tool tests plus the existing
+  memory-provider, memory-tool and adjacent suites, and 45 plugin tests.
+- New suites: `test_memory_ranking`, `test_memory_temporal`,
+  `test_memory_graph`, `test_memory_dedup`, `test_memory_contradiction`,
+  `test_memory_evidence`, `test_memory_mining`, `test_memory_entities`,
+  `test_memory_context`, `test_memory_store`, `test_memory_backend`,
+  `test_memory_manager_enhanced`, `test_memory_tool_enhanced`, plus ported
+  `tests/plugins/memory/test_rekal_*`.
+- Schema-contract tests pin that every parameter the handlers read is
+  declared and that existing action enums/batch behavior are unchanged.
+
+### 📚 Documentation
+
+- **README**: reinstall-over-existing guidance (`pip install .` performs a
+  code-only replace in the active environment; caveats for managed copies,
+  PEP 668, running gateway, unsupported pip/PyPI policy) and system-wide
+  installs (`/opt/hermes/venv` + `/usr/local/bin` symlink with per-user
+  `HERMES_HOME`, plus Docker / pipx / uv tool / NixOS options).
+- **CHANGELOG**: this GitHub-styled release-note entry.
+
+### 📦 Install
+
+- Verified `pip install .` from source in a clean venv: the wheel builds,
+  ships `agent/memory/` (28 files) and the updated plugin, imports from
+  site-packages, and reinstalls cleanly over an existing `hermes-agent`.
+
+### 🚫 Not included (optional phases)
+
+- Default vector/embedding backend (the optional vector hook exists and
+  degrades to FTS5-only retrieval).
+- Automatic indexing of existing `MEMORY.md`/`USER.md` into the structured
+  store.
+- MemPalace pip-package-dependent knowledge-graph/diary/fact-check
+  operations (available through the optional plugin when `mempalace` is
+  installed).

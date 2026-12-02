@@ -4219,14 +4219,19 @@ def main():
 
         logging.getLogger(__name__).debug("pm startup check failed", exc_info=True)
 
-    if _try_termux_fast_tui_launch():
-        return
-    if _try_termux_fast_cli_launch():
-        return
-    if _try_fast_serve_launch():
-        return
-    if _try_fast_chat_launch():
-        return
+    # A `--adaptive-skills*` invocation is a settings/one-shot request, never a
+    # reason to start a session: the fast-launch helpers read sys.argv themselves
+    # and would otherwise drop straight into the TUI before the flags are applied.
+    _adaptive_argv = any(a.startswith("--adaptive-skills") for a in sys.argv[1:])
+    if not _adaptive_argv:
+        if _try_termux_fast_tui_launch():
+            return
+        if _try_termux_fast_cli_launch():
+            return
+        if _try_fast_serve_launch():
+            return
+        if _try_fast_chat_launch():
+            return
 
     parser, subparsers = _build_cli_parser()
 
@@ -4253,6 +4258,9 @@ def main():
     # _YOLO_MODE_FROZEN at import; set later (inside cmd_chat) it does nothing.
     if getattr(args, "yolo", False):
         os.environ["HERMES_YOLO_MODE"] = "1"
+
+    # --adaptive-skills* flags belonged to the adaptive-skills subsystem, which is not
+    # part of this build; the parser no longer offers them.
 
     # Plugin discovery + shell hooks once, gated so introspection commands
     # (hooks list, cron list, gateway status, ...) pay no discovery cost and

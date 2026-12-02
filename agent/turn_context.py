@@ -163,6 +163,20 @@ def _register_turn_scope(content: str) -> None:
         logger.debug("integrity turn scope registration unavailable", exc_info=True)
 
 
+def _register_turn_scope(content: str) -> None:
+    """Record this turn's authorization scope from the user's text only.
+
+    Recall spans, skills and prior assistant text never contribute scope (I-1, I-16).
+    Best-effort: the guard falls back to an empty scope, which denies consequential
+    calls, so a failure here can only make the guard stricter, never looser.
+    """
+    try:
+        from agent.integrity.authorization import set_turn_scope
+        set_turn_scope(content)
+    except Exception:
+        logger.debug("integrity turn scope registration unavailable", exc_info=True)
+
+
 def substitute_api_content(api_msg: dict[str, Any]) -> Optional[str]:
     """Pop the ``api_content`` sidecar and substitute it into ``content`` (keeps the
     prompt-cache prefix byte-stable). Returns the popped sidecar, or ``None``."""
@@ -1417,6 +1431,9 @@ def build_turn_context(
     stage_skills_index_note(agent, active_system_prompt, messages)
     plugin_user_context = _merge_gateway_notes(
         agent, messages, current_turn_user_idx, plugin_user_context
+    )
+    plugin_user_context = _append_adaptive_skill_context(
+        agent, original_user_message, plugin_user_context
     )
 
     _bind_interrupt_scope(agent, ra)

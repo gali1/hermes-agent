@@ -347,6 +347,18 @@ def _finalize_child_env(env: dict) -> dict:
     Kanban scrub. Returns the (possibly new) dict."""
     _apply_profile_home(env)
     _inject_session_context_env(env)
+    # Skill workspace for this turn (``${HERMES_SKILL_OUTPUT_DIR}``): derived from the live
+    # session id, so a multiplexed gateway child never inherits another session's path.
+    try:
+        from agent.skill_artifacts import child_env_output_dir
+
+        _skill_dir = child_env_output_dir()
+        if _skill_dir:
+            env["HERMES_SKILL_OUTPUT_DIR"] = _skill_dir
+        else:
+            env.pop("HERMES_SKILL_OUTPUT_DIR", None)
+    except Exception:  # health: allow BLE001 -- an optional env var must not block a spawn
+        logger.debug("Could not resolve HERMES_SKILL_OUTPUT_DIR for a child env", exc_info=True)
     _strip_hermes_owned_pythonpath_and_runtime_markers(env)
     strip_supervised_process_identity(env)
     _apply_windows_msys_bash_env_defaults(env)

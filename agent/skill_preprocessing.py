@@ -14,7 +14,7 @@ logger = logging.getLogger(__name__)
 
 # ${HERMES_SKILL_DIR} / ${HERMES_SESSION_ID} tokens. Unresolvable ones (e.g. no
 # session) are left as-is so the author can spot them.
-_SKILL_TEMPLATE_RE = re.compile(r"\$\{(HERMES_SKILL_DIR|HERMES_SESSION_ID)\}")
+_SKILL_TEMPLATE_RE = re.compile(r"\$\{(HERMES_SKILL_DIR|HERMES_SESSION_ID|HERMES_SKILL_OUTPUT_DIR)\}")
 # Inline shell snippets like !`date +%Y-%m-%d` — single-line only.
 _INLINE_SHELL_RE = re.compile(r"!`([^`\n]+)`")
 # Cap inline-shell output so a runaway command can't blow out the context.
@@ -34,14 +34,27 @@ def load_skills_config() -> dict:
 
 
 def substitute_template_vars(content: str, skill_dir: Path | None, session_id: str | None) -> str:
-    """Replace ${HERMES_SKILL_DIR} / ${HERMES_SESSION_ID}; tokens without a value stay in place."""
+    """Replace ${HERMES_SKILL_DIR} / ${HERMES_SESSION_ID} / ${HERMES_SKILL_OUTPUT_DIR}; tokens
+    without a value stay in place."""
     if not content:
         return content
     values = {
         "HERMES_SKILL_DIR": str(skill_dir) if skill_dir else None,
         "HERMES_SESSION_ID": str(session_id) if session_id else None,
+        "HERMES_SKILL_OUTPUT_DIR": _skill_output_dir(session_id),
     }
     return _SKILL_TEMPLATE_RE.sub(lambda m: values[m.group(1)] or m.group(0), content)
+
+
+def _skill_output_dir(session_id: str | None) -> str | None:
+    """``${HERMES_SKILL_OUTPUT_DIR}`` value: the session's skill workspace, when there is one."""
+    try:
+        from agent.skill_artifacts import skill_output_dir
+
+        return skill_output_dir(session_id) or None
+    except Exception:
+        logger.debug("Could not resolve HERMES_SKILL_OUTPUT_DIR", exc_info=True)
+        return None
 
 
 def run_inline_shell(command: str, cwd: Path | None, timeout: int) -> str:
