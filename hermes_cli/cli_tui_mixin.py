@@ -1851,6 +1851,7 @@ class CLITuiMixin(CLITuiComposerEditMixin):
         self._queue_edit_index: int | None = None
         # True while the numbered queued-prompt menu is showing: bare digits 1-9 select.
         self._queue_edit_picker: bool = False
+        # True when the composer holds a prompt restored from history (Enter submits).
         # True when the composer holds a prompt restored from history (Enter submits, not saves back).
         self._queue_edit_history: bool = False
 
