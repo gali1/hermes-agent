@@ -1020,6 +1020,43 @@ def _offer_elevated_install(headline: str, force: bool, start_now: bool, start_o
     return False
 
 
+def _disable_legacy_gateway_launchers() -> list[str]:
+    """A second launcher (legacy boot task, or the Startup folder) would start a competing
+    gateway on the same bot token. Disable — never delete — so it stays recoverable."""
+    notes: list[str] = []
+    for name in ("HermesGateway",):
+        rc, _out, _err = _exec_schtasks(["/Change", "/TN", name, "/DISABLE"])
+        if rc == 0:
+            notes.append(f"disabled legacy task {name} (reverse with Enable-ScheduledTask)")
+    return notes
+
+
+def _install_boot_task(launcher: Path, task_name: str) -> bool:
+    """Register the boot-time / SYSTEM task via ``scripts/windows/install-gateway-task.ps1``.
+
+    Equivalent reliability to a service (starts with nobody signed in, no stored password,
+    restarts on failure) without needing an SCM wrapper. Requires an elevated process.
+    """
+    script = Path(__file__).resolve().parent.parent / "scripts" / "windows" / "install-gateway-task.ps1"
+    if not script.is_file():
+        return False
+    try:
+        proc = subprocess.run(
+            [
+                "powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass",
+                "-File", str(script), "-TaskName", task_name, "-Launcher", str(launcher),
+            ],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=300,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return False
+    return proc.returncode == 0
+
+
 def install(
     force: bool = False, *, start_now: bool | None = None, start_on_login: bool | None = None,
     elevated_handoff: bool = False,
@@ -1051,6 +1088,20 @@ def install(
         # the current names, so a plain reconcile never heals them (#116157).
         from hermes_cli.gateway_windows_legacy import remove_legacy_launchers
         remove_legacy_launchers()
+
+    # Preferred: boot-time task running as SYSTEM — no stored password, starts with nobody
+    # signed in, restarts on failure. Requires elevation; the schtasks path below stays as fallback.
+    if _is_running_as_admin() and _install_boot_task(script_path, task_name):
+        print("✓ Gateway installed as a boot-time Scheduled Task (SYSTEM, restart on failure)")
+        print(f"  Task script: {script_path}")
+        for message in _disable_legacy_gateway_launchers():
+            print(f"✓ {message}")
+        if start_now:
+            _start_or_report_running()
+        else:
+            print("ℹ Gateway not started now. Start with: hermes gateway start")
+        _print_next_steps()
+        return
 
     # On locked-down accounts schtasks can sit for the full timeout before returning Access Denied.
     # All intent questions were asked above, so ask for UAC before touching schtasks.
@@ -1541,6 +1592,19 @@ _TASK_DRIFT_LEAVES = {
 _TASK_LOGON_TYPE_LEAF = "Task/Principals/Principal/LogonType"
 
 
+def _is_boot_system_registration(xml: str) -> bool:
+    """True for the supported boot-time variant (AtStartup + SYSTEM principal).
+
+    That variant is a deliberate choice: it starts with nobody signed in, stores no
+    password, and survives logoff. Comparing it against the logon template would report
+    drift and let ``reconcile_scheduled_task`` rewrite it back to a logon trigger.
+    """
+    if not xml:
+        return False
+    lowered = xml.lower()
+    return "<boottrigger" in lowered and ("s-1-5-18" in lowered or ">system<" in lowered)
+
+
 def compare_scheduled_task_drift(registered_xml: str, template_xml: str) -> list[str]:
     """Human-readable drift fragments between a registered task export and the current template,
     over ``_TASK_DRIFT_LEAVES`` plus the Task ``version``. Empty when aligned or when either side
@@ -1549,6 +1613,20 @@ def compare_scheduled_task_drift(registered_xml: str, template_xml: str) -> list
     want = _task_xml_leaf_values(template_xml)
     if live is None or want is None:
         return []
+    if _is_boot_system_registration(registered_xml):
+        # Boot/SYSTEM install: only the restart-on-failure contract is comparable; the logon
+        # trigger, its delay, the launcher arguments and the template version do not apply.
+        leaves = {"Task/Settings/RestartOnFailure/Interval": "RestartOnFailure"}
+        missing = [label for path, label in leaves.items() if path in want and path not in live]
+        differs = [
+            label for path, label in leaves.items()
+            if path in want and path in live and live[path] != want[path]
+        ]
+        drift = []
+        if missing:
+            drift.append(f"missing: {', '.join(missing)}")
+        drift.extend(f"{label} differs" for label in differs)
+        return drift
     missing = [label for path, label in _TASK_DRIFT_LEAVES.items() if path in want and path not in live]
     differs = [label for path, label in _TASK_DRIFT_LEAVES.items() if path in want and path in live and live[path] != want[path]]
     drift = []
