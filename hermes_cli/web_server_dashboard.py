@@ -1352,6 +1352,112 @@ def _offload_blocking_plugin_routes(router, plugin_name: str) -> List[str]:
     return moved
 
 
+_SUSPEND_OPCODES = frozenset({"GET_AWAITABLE", "GET_AITER", "GET_ANEXT", "BEFORE_ASYNC_WITH", "SEND"})
+# Parameters whose objects are created on the event loop and are not safe to hand to a worker thread.
+_LOOP_AFFINE_PARAMS = frozenset({"request", "raw_request", "websocket", "background_tasks", "response"})
+
+
+def _route_is_blocking_sync_work(endpoint) -> bool:
+    """True when a coroutine handler provably never suspends — i.e. blocking work wearing ``async def``.
+
+    An ``async def`` route runs on the dashboard event loop. A plugin that writes ``async def`` around
+    plain work (read config, open sqlite, build a payload) has nothing to await, so the loop is held
+    for the whole call. ``dis`` proves the negative: no await / async-for / async-with opcode means the
+    coroutine cannot suspend, so moving it to a worker thread cannot change its semantics. Handlers
+    that do suspend, or that take a loop-owned request/response object, are left untouched — offloading
+    those would move them to a thread with no running loop and break them.
+    """
+    if not inspect.iscoroutinefunction(endpoint):
+        return False
+    try:
+        if any(op.opname in _SUSPEND_OPCODES for op in dis.get_instructions(endpoint)):
+            return False
+        params = inspect.signature(endpoint).parameters
+    except (TypeError, ValueError):  # C callable / builtin: no signature to copy, leave it alone
+        return False
+    return not any(name in _LOOP_AFFINE_PARAMS for name in params)
+
+
+def _threadpool_endpoint(endpoint):
+    """Re-expose a never-suspending coroutine handler as a plain ``def``.
+
+    Starlette runs a sync endpoint in the worker threadpool, so the body leaves the event loop. The
+    handler never awaits, so ``asyncio.run`` merely drives it to completion on that thread and the
+    private loop it creates is never touched. ``__signature__`` keeps FastAPI's dependency/parameter
+    resolution identical to the original.
+    """
+    def _run(*args, **kwargs):
+        return asyncio.run(endpoint(*args, **kwargs))
+
+    # Copy the identity FastAPI derives names from, but deliberately NOT ``__wrapped__``:
+    # ``Dependant.is_coroutine_callable`` unwraps it and would see the original coroutine, then
+    # await this wrapper on the loop again (RuntimeError: asyncio.run from a running loop).
+    _run.__name__ = getattr(endpoint, "__name__", "_run")
+    _run.__qualname__ = getattr(endpoint, "__qualname__", _run.__name__)
+    _run.__doc__ = getattr(endpoint, "__doc__", None)
+    _run.__module__ = getattr(endpoint, "__module__", __name__)
+    setattr(_run, "__signature__", inspect.signature(endpoint))
+    return _run
+
+
+# APIRoute constructor arguments copied verbatim when a route is re-registered. ``endpoint`` and
+# ``path`` are the replaced ones; ``methods`` is a set and is normalised by the caller.
+_API_ROUTE_COPY_ATTRS = (
+    "response_model", "status_code", "tags", "dependencies", "summary", "description",
+    "response_description", "responses", "deprecated", "name", "operation_id",
+    "response_model_include", "response_model_exclude", "response_model_by_alias",
+    "response_model_exclude_unset", "response_model_exclude_defaults", "response_model_exclude_none",
+    "include_in_schema", "response_class", "callbacks", "openapi_extra",
+    "generate_unique_id_function", "strict_content_type",
+)
+
+
+def _offload_blocking_plugin_routes(router, plugin_name: str) -> List[str]:
+    """Move a plugin's never-suspending ``async def`` routes off the event loop, in place.
+
+    The host owns the loop; a plugin cannot be trusted to know it does. Measured cause of the
+    2026-11-12 17:09:38 "event loop stalled 12.1s" warning: memory-wiki's ``GET /overview`` is
+    ``async def`` and spent 10.7s inside ``build_memory_overview`` (a full scan of a 348MB
+    ``state.db``), freezing every dashboard request and WebSocket for the duration.
+
+    Routes are rebuilt by constructing a fresh route of the same class rather than swapping
+    ``route.endpoint``: ``APIRoute`` resolves the dependant and the request handler from the endpoint
+    at construction, so a post-hoc attribute assignment would be ignored. Returns the moved routes
+    for the log.
+    """
+    from fastapi.routing import APIRoute
+
+    moved: List[str] = []
+    rebuilt: List[tuple[int, Any]] = []
+    # Copy only what this FastAPI version's APIRoute actually accepts (the constructor grew
+    # ``strict_content_type`` in 0.133), so the rebuild works across versions.
+    ctor_params = inspect.signature(APIRoute.__init__).parameters
+    for index, route in enumerate(list(getattr(router, "routes", []) or [])):
+        endpoint = getattr(route, "endpoint", None)
+        if not isinstance(route, APIRoute) or not _route_is_blocking_sync_work(endpoint):
+            continue
+        kwargs = {
+            attr: getattr(route, attr) for attr in _API_ROUTE_COPY_ATTRS
+            if attr in ctor_params and hasattr(route, attr)
+        }
+        rebuilt.append((index, (route, kwargs)))
+        moved.append(f"{'/'.join(sorted(route.methods or []))} {route.path}")
+    if not rebuilt:
+        return moved
+
+    kept = [route for index, route in enumerate(list(router.routes)) if index not in {i for i, _ in rebuilt}]
+    for index, (route, kwargs) in rebuilt:
+        kwargs["methods"] = sorted(route.methods or [])
+        new_route = type(route)(route.path, _threadpool_endpoint(route.endpoint), **kwargs)
+        kept.insert(min(index, len(kept)), new_route)
+    router.routes[:] = kept
+    _log.info(
+        "Plugin %s: %d API route(s) run in the threadpool (async def with no await): %s",
+        plugin_name, len(moved), ", ".join(moved),
+    )
+    return moved
+
+
 def _mount_plugin_api_routes():
     """Import and mount backend API routes from plugins that declare them.
 
@@ -1377,164 +1483,65 @@ def _mount_plugin_api_routes():
         disabled_set = set()
 
     for plugin in _get_dashboard_plugins():
-        with _plugin_api_mount_lock:
-            _mount_one_plugin_api(app, plugin, enabled_set, disabled_set)
-    _register_plugin_api_fallback(app)
-
-
-def _try_hot_mount_plugin_api(name: str) -> bool:
-    """Mount plugin ``name``'s backend API on the running app; True when new routes went live.
-
-    A plugin installed or enabled after server start had no route until restart: the startup
-    sweep is the only other caller of ``_mount_one_plugin_api``. Discovery is re-run (the plugin
-    dir may not have existed at startup) and the decision is the launch profile's, exactly as at
-    startup (its enable sets and its ``plugins.isolation``), so a plugin the launch profile did not
-    enable is never imported or forwarded (#134889); a secondary profile's request (its grant or a
-    ``?profile=`` selection) may mount only its own bundled copy, by its own lists (PLG-3). New
-    routes are spliced in just ahead of the hot-mount fallback, which sits before the SPA
-    catch-all: appended at the end they would land behind ``/{full_path:path}`` and every GET
-    would keep missing them.
-    """
-    if not name or any(c in name for c in "/\\{}") or name == "..":
-        return False
-    from hermes_cli.plugins_cmd import _get_disabled_set, _get_enabled_set
-    from hermes_cli.web_server import _get_dashboard_plugins, app
-    from hermes_cli.web_server_plugin_profiles import plugin_api_path, secondary_plugin, secondary_profile_home
-    # A secondary profile reaches this router only for its own bundled copy (Hermes code), and its
-    # own lists decide that one (PLG-3).
-    secondary, own, requester_sets = secondary_profile_home() is not None, secondary_plugin(name), _plugin_enable_sets_here()
-    with _launch_profile_scope(), _plugin_api_mount_lock:
-        enabled_set, disabled_set = _get_enabled_set(), _get_disabled_set()
-        if _plugin_api_mounted(app, name):  # a mounted plugin's unknown subpath: no disk rescan
-            return False
-        plugin = next((p for p in _get_dashboard_plugins(force_rescan=True) if p.get("name") == name), None)
-        if secondary:
-            if own is None or own.get("source") != "bundled" or plugin_api_path(plugin) != plugin_api_path(own):
-                return False
-            enabled_set, disabled_set = requester_sets
-        routes = app.router.routes
-        before = len(routes)
-        if plugin is None or not _mount_one_plugin_api(app, plugin, enabled_set, disabled_set):
-            return False
-        fresh, rest = routes[before:], routes[:before]
-        at = next((i for i, r in enumerate(rest) if getattr(r, "endpoint", None) is _plugin_api_hot_mount), len(rest))
-        # One slice assignment: a request iterating the list on the loop thread sees routes
-        # shift right (re-checks one), never skips one.
-        routes[:] = rest[:at] + fresh + rest[at:]
-        return True
-
-
-def _plugin_api_mounted(app, name: str) -> bool:
-    """Whether ``app`` already serves ``/api/plugins/<name>/`` — read from the route table itself,
-    so anything that rebuilds the routes (a test restoring its snapshot) cannot leave a stale
-    "mounted" record that blocks the remount."""
-    prefix = f"/api/plugins/{name}"
-    return any(
-        getattr(r, "endpoint", None) is not _plugin_api_hot_mount
-        and (getattr(r, "path", "") == prefix or getattr(r, "path", "").startswith(prefix + "/"))
-        for r in app.router.routes
-    )
-
-
-class _PluginApiHotMount:
-    """ASGI fallback for ``/api/plugins/{name}/{path}`` requests no mounted router matched.
-
-    Registered after every startup router, so it only sees plugins that are not mounted yet
-    (auth and ``_plugin_api_runtime_gate`` already ran). On a successful hot mount the SAME
-    request is re-routed to the fresh routes in-process — no redirect: Desktop's transport
-    never follows a 3xx and would fail the first poll. A second miss lands back here, finds the
-    plugin mounted and gets the plain 404, so re-routing cannot loop. A class instance, not a
-    function: Starlette wraps plain functions as ``request -> response`` endpoints.
-    """
-
-    async def __call__(self, scope, receive, send) -> None:
-        from hermes_cli.web_server import app
-        from hermes_cli.web_server_plugin_profiles import plugin_request_scope
-        name = str(scope.get("path_params", {}).get("name", ""))
-        with plugin_request_scope(scope):  # a ``?profile=`` selection decides its own cold mount (PLG-3)
-            mounted = await asyncio.to_thread(_try_hot_mount_plugin_api, name)
-        if mounted:
-            _log.info("Hot-mounted plugin API routes on first request: /api/plugins/%s/", name)
-            await app.router(dict(scope, path_params={}), receive, send)
-            return
-        await JSONResponse({"detail": "Not Found"}, status_code=404)(scope, receive, send)
-
-
-_plugin_api_hot_mount = _PluginApiHotMount()
-
-
-def _register_plugin_api_fallback(app) -> None:
-    """Register the hot-mount fallback once, after the startup plugin routers (so a mounted
-    router always matches first) and before the SPA catch-all."""
-    if any(getattr(r, "endpoint", None) is _plugin_api_hot_mount for r in app.router.routes):
-        return
-    app.router.add_route("/api/plugins/{name}/{path:path}", _plugin_api_hot_mount,
-                         methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS", "HEAD"],
-                         include_in_schema=False)
-
-
-def _mount_one_plugin_api(app, plugin: dict[str, Any], enabled_set: set, disabled_set: set) -> bool:
-    """Mount one plugin's backend API routes on ``app`` if its trust gates pass.
-
-    Returns True when routes were added. Callers must hold ``_plugin_api_mount_lock``.
-    Shared by the import-time sweep and the hot-mount fallback so both paths
-    apply the exact same gates (GHSA-mcfc-hp25-cjv7, GHSA-5qr3-c538-wm9j).
-    """
-    api_file_name = plugin.get("_api_file")
-    if not api_file_name:
-        return False
-    if _plugin_api_mounted(app, plugin.get("name", "")):
-        return False
-    skip = _plugin_api_mount_skip_reason(plugin, enabled_set, disabled_set)
-    if skip:
-        _log.debug("Plugin %s: skipping API mount (%s)", plugin.get("name", ""), skip)
-        return False
-    if plugin.get("source") not in ("bundled", "project"):
-        from hermes_cli.plugin_isolation import ISOLATION_HOST, isolation_mode
-        if isolation_mode() == ISOLATION_HOST:
-            _mount_hosted_plugin_api(app, plugin, api_file_name)
-            return True
-    if plugin.get("source") == "project":
-        _log.warning(
-            "Plugin %s: ignoring backend api=%s (project plugins may "
-            "not auto-import Python code; move the plugin to "
-            "~/.hermes/plugins/ if you trust it)",
-            plugin["name"], api_file_name,
-        )
-        return False
-    dashboard_dir = Path(plugin["_dir"])
-    api_path = dashboard_dir / api_file_name
-    try:
-        api_path.resolve().relative_to(dashboard_dir.resolve())
-    except (OSError, RuntimeError, ValueError):
-        # Discovery already filters this; defence in depth in case ``_dir`` was tampered
-        # with after caching or a future caller bypasses the validator.
-        _log.warning(
-            "Plugin %s: refusing to import api file outside its "
-            "dashboard directory (%s)", plugin["name"], api_path,
-        )
-        return False
-    if not api_path.exists():
-        _log.warning("Plugin %s declares api=%s but file not found", plugin["name"], api_file_name)
-        return False
-    try:
-        from hermes_cli.plugin_isolation import import_user_code
-        # Registered in sys.modules while the body runs so pydantic/FastAPI can resolve
-        # string annotations (``from __future__ import annotations``) by module name.
-        mod = import_user_code(api_path, f"hermes_dashboard_plugin_{plugin['name']}")
-        if mod is None:
-            return False
-        router = getattr(mod, "router", None)
-        if router is None:
-            _log.warning("Plugin %s api file has no 'router' attribute", plugin["name"])
-            return False
-        app.include_router(
-            router,
-            prefix=f"/api/plugins/{plugin['name']}",
-            dependencies=[Depends(_plugin_route_secret_scope)],
-        )
-        _log.info("Mounted plugin API routes: /api/plugins/%s/", plugin["name"])
-        return True
-    except Exception as exc:  # health: allow BLE001 -- executes third-party plugin code; any failure must skip that plugin, not crash the server
-        _log.warning("Failed to load plugin %s API routes: %s", plugin["name"], exc, exc_info=True)
-        return False
+        api_file_name = plugin.get("_api_file")
+        if not api_file_name:
+            continue
+        skip = _plugin_api_mount_skip_reason(plugin, enabled_set, disabled_set)
+        if skip:
+            _log.debug("Plugin %s: skipping API mount (%s)", plugin.get("name", ""), skip)
+            continue
+        if plugin.get("source") not in ("bundled", "project"):
+            from hermes_cli.plugin_isolation import ISOLATION_HOST, isolation_mode
+            if isolation_mode() == ISOLATION_HOST:
+                _mount_hosted_plugin_api(app, plugin, api_file_name)
+                continue
+        if plugin.get("source") == "project":
+            _log.warning(
+                "Plugin %s: ignoring backend api=%s (project plugins may "
+                "not auto-import Python code; move the plugin to "
+                "~/.hermes/plugins/ if you trust it)",
+                plugin["name"], api_file_name,
+            )
+            continue
+        dashboard_dir = Path(plugin["_dir"])
+        api_path = dashboard_dir / api_file_name
+        try:
+            api_path.resolve().relative_to(dashboard_dir.resolve())
+        except (OSError, RuntimeError, ValueError):
+            # Discovery already filters this; defence in depth in case ``_dir`` was tampered
+            # with after caching or a future caller bypasses the validator.
+            _log.warning(
+                "Plugin %s: refusing to import api file outside its "
+                "dashboard directory (%s)", plugin["name"], api_path,
+            )
+            continue
+        if not api_path.exists():
+            _log.warning("Plugin %s declares api=%s but file not found", plugin["name"], api_file_name)
+            continue
+        try:
+            module_name = f"hermes_dashboard_plugin_{plugin['name']}"
+            spec = importlib.util.spec_from_file_location(module_name, api_path)
+            if spec is None or spec.loader is None:
+                continue
+            mod = importlib.util.module_from_spec(spec)
+            # Register in sys.modules BEFORE exec_module so pydantic/FastAPI can resolve
+            # string annotations (``from __future__ import annotations``) by module name.
+            sys.modules[module_name] = mod
+            try:
+                spec.loader.exec_module(mod)
+            except Exception:
+                sys.modules.pop(module_name, None)
+                raise
+            router = getattr(mod, "router", None)
+            if router is None:
+                _log.warning("Plugin %s api file has no 'router' attribute", plugin["name"])
+                continue
+            _offload_blocking_plugin_routes(router, plugin["name"])
+            app.include_router(
+                router,
+                prefix=f"/api/plugins/{plugin['name']}",
+                dependencies=[Depends(_plugin_route_secret_scope)],
+            )
+            _log.info("Mounted plugin API routes: /api/plugins/%s/", plugin["name"])
+        except Exception as exc:
+            _log.warning("Failed to load plugin %s API routes: %s", plugin["name"], exc)

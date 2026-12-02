@@ -802,6 +802,344 @@ def _current_session_steer_authority(session_id: str) -> tuple[Transport | None,
 
 
 
+def _wait_agent(session: dict, rid: str, timeout: float = 30.0) -> dict | None:
+    ready = session.get("agent_ready")
+    if ready is not None and not ready.wait(timeout=timeout):
+        return _err(rid, 5032, AGENT_STILL_STARTING)
+    return _err(rid, 5032, err) if (err := session.get("agent_error")) else None
+
+
+# The deferred prompt path waits in short slices so a cancel is honored promptly and a slow
+# build is reported to the client exactly once.
+_AGENT_BUILD_WAIT_SLICE = 5.0
+_AGENT_BUILD_SLOW_NOTICE_AFTER = 30.0
+_AGENT_BUILD_SLOW_NOTICE_KEY = "agent-build-slow"
+
+
+def _agent_build_wait_cap() -> float:
+    """Seconds a submitted prompt waits for the deferred build before failing; ``agent.build_wait_timeout``
+    overrides the 600s default (raise it for many slow MCP servers / high-latency provider metadata)."""
+    with contextlib.suppress(Exception):
+        raw = (_load_cfg().get("agent") or {}).get("build_wait_timeout")
+        if raw is not None and float(raw) > 0:
+            return float(raw)
+    return 600.0
+
+
+def _wait_agent_for_prompt(session: dict, rid: str, sid: str) -> dict | None:
+    """Patient ``_wait_agent`` for deferred prompt.submit: the client already got ``streaming`` and the
+    first message IS the turn, while a cold build routinely outlives the flat 30s ceiling (timing out
+    silently discarded it). Waits in short slices (cancel honored promptly), notifies once (keyed) past
+    ``_AGENT_BUILD_SLOW_NOTICE_AFTER``, fails only on a dead build thread or the bounded cap.
+    Returns None on success OR cancel mid-wait (the caller's cancel branch owns that messaging).
+
+    The flat 30s ``_wait_agent`` ceiling was a message-eating cliff (#63078): ``prompt.submit`` has already
+    returned ``{"status": "streaming"}``, the user's first message IS the turn in flight, and the deferred
+    agent build (MCP discovery with per-server retry backoff, synchronous model-metadata HTTP, skills
+    scanning) routinely outlives 30 seconds on cold starts. On timeout the old path emitted an error EVENT
+    and returned without ever calling ``_run_prompt_submit`` — the first message was permanently discarded
+    while the build finished successfully in the background, leaving the blank first session.
+    """
+    ready = session.get("agent_ready")
+    if ready is None:
+        return None
+    start, cap, notified_slow = time.monotonic(), _agent_build_wait_cap(), False
+    while not ready.wait(timeout=_AGENT_BUILD_WAIT_SLICE):
+        with session["history_lock"]:
+            cancelled = session.get("_turn_cancel_requested") or not session.get("running")
+        if cancelled:
+            return None
+        waited = time.monotonic() - start
+        if waited >= cap:
+            return _err(rid, 5032, f"agent initialization timed out after {int(waited)}s — "
+                        "your message was not sent; retry once the session is ready")
+        build_thread = session.get("_agent_build_thread")
+        if build_thread is not None and not build_thread.is_alive() and not ready.is_set():
+            # _build's finally guarantees ready.set(); dead thread + unset ready = died hard.
+            return _err(rid, 5032, session.get("agent_error") or "agent initialization failed before completing")
+        if not notified_slow and waited >= _AGENT_BUILD_SLOW_NOTICE_AFTER:
+            notified_slow = True  # one keyed, replace-in-place notice (toast / status bar)
+            _emit("notification.show", sid, {
+                "text": "Still starting the agent (tool discovery / model setup) — your message will be sent as soon as it's ready.",
+                "level": "info", "kind": "agent", "ttl_ms": None,
+                "key": _AGENT_BUILD_SLOW_NOTICE_KEY, "id": _AGENT_BUILD_SLOW_NOTICE_KEY})
+    if notified_slow:
+        _emit("notification.clear", sid, {"key": _AGENT_BUILD_SLOW_NOTICE_KEY})
+    return _err(rid, 5032, err) if (err := session.get("agent_error")) else None
+
+
+def _bind_build_profile_scopes(profile_home: "str | None") -> "_TurnScopes | None":
+    """Bind a session profile's HERMES_HOME / secret / terminal scopes for an agent build. ``None`` is the
+    launch profile: its own launch-env secret scope (live env while single-profile, frozen once
+    multiplexing is active — a hosted-room turn for a default member otherwise died at build with
+    ``UnscopedSecretError`` because the launch profile was treated as "no scope"). Fail-open per scope (the build must not die on
+    a scope helper); the terminal installer itself fails closed (malformed policy → refusal scope) so
+    _make_agent's terminal probing / cwd hints resolve the routed profile."""
+    scopes = _TurnScopes()
+    with contextlib.suppress(Exception):
+        return _profile_runtime_scope_tokens(profile_home)
+    if profile_home:  # secret/terminal helper failed: keep at least the home + terminal refusal scope
+        scopes.home = set_hermes_home_override(profile_home)
+        with contextlib.suppress(Exception):
+            from tools.terminal_scope import install_profile_terminal_scope
+            scopes.terminal = install_profile_terminal_scope(Path(profile_home))
+    return scopes
+
+
+def _release_build_profile_scopes(scopes: "_TurnScopes | None") -> None:
+    with contextlib.suppress(Exception):
+        _release_profile_runtime_scope_tokens(scopes)
+
+
+def _deferred_build_agent_kwargs(current: dict, session_db) -> dict:
+    """_make_agent kwargs for a deferred (first-prompt) build. A lazy-resumed (watch) session carries the
+    stored conversation id so the upgrade continues it; a cold deferred resume restores the full persisted
+    runtime identity (like the eager resume's overrides splat) so the build can't drop the provider. No
+    stored runtime, or an unroutable provider → this session's picked model/effort/tier, else the default."""
+    kw = {"session_db": session_db, "context_cwd_is_launch_artifact": _context_cwd_is_launch_artifact(current),
+          "platform_override": _session_source(current), "cwd_override": _session_cwd(current)}
+    if resume_sid := current.get("resume_session_id"):
+        kw["session_id"] = resume_sid
+    resume_overrides = current.get("resume_runtime_overrides")
+    if isinstance(resume_overrides, dict) and resume_overrides and _overrides_have_routable_provider(resume_overrides):
+        kw.update(resume_overrides)
+    else:
+        if override := current.get("model_override"):
+            kw["model_override"] = override
+        kw.update({k: v for k, v in (("reasoning_config_override", current.get("create_reasoning_override")),
+                                     ("service_tier_override", current.get("create_service_tier_override")))
+                   if v is not None})
+    return kw
+
+
+def _wire_session_agent(sid: str, key: str, agent) -> bool:
+    """Post-build wiring; returns whether the approval notify got registered. Approval prompts route to the
+    client; the self-improvement "💾 …" summary is emitted as review.summary (no print surface), honoring
+    display.memory_notifications."""
+    notify_registered = False
+    with contextlib.suppress(Exception):
+        from tools.approval import load_permanent_allowlist, register_gateway_notify
+        register_gateway_notify(key, lambda data: _emit_approval_request(sid, data))
+        notify_registered = True
+        load_permanent_allowlist()
+    _wire_callbacks(sid)
+    with contextlib.suppress(Exception):  # bare agents without the attribute must not break startup
+        agent.background_review_callback = lambda message, _sid=sid: _emit("review.summary", _sid, {"text": str(message)})
+        agent.memory_notifications = _load_memory_notifications()
+    return notify_registered
+
+
+def _start_session_services(sid: str, key: str, current: dict) -> None:
+    """Start the notification poller and fire the session-reset boundary hook."""
+    with _sessions_lock:
+        if (rec := _sessions.get(sid)) is not None:
+            rec["_notif_stop"] = _start_notification_poller(sid, rec)
+    _notify_session_boundary("on_session_reset", key, _session_source(current))
+
+
+def _await_resume_history(sid: str, current: dict) -> bool:
+    """Block on a cold resume's transcript hydration; False when this record was replaced meanwhile."""
+    history_ready = current.get("resume_history_ready")
+    if history_ready is None:
+        return True
+    if not history_ready.wait(timeout=300.0):
+        raise TimeoutError("session history hydration timed out")
+    if history_error := current.get("resume_history_error"):
+        raise RuntimeError(str(history_error))
+    with _sessions_lock:
+        return _sessions.get(sid) is current
+
+
+def _attach_built_agent(sid: str, current: dict, agent) -> bool:
+    """Attach a freshly built agent to its live record (session DB row deferred to first run_conversation()).
+    False when ``session.close`` popped this record mid-build: teardown saw ``agent=None`` and closed
+    nothing, so the caller owns closing the orphan (#49852)."""
+    # Bot Mode gate hint: the DB title lands post-first-turn but the system prompt builds at turn START.
+    if _title_hint := str(current.get("pending_title") or "").strip():
+        agent._session_title_hint = _title_hint
+    # Under the same lock session.close takes to pop the record: no window between "still live" and "attached".
+    with _sessions_lock:
+        if _sessions.get(sid) is not current:
+            return False
+        current["agent"] = agent
+    # A workspace move can land while construction is still in flight.
+    _register_session_cwd(current)
+    _session_todo_state(current)
+    # Baseline for the per-turn config sync (profile home override still active).
+    current["config_model_seen"] = _config_model_target()
+    return True
+
+
+def _announce_built_agent(sid: str, key: str, current: dict, agent) -> None:
+    """Post-wiring tail of a build: credits seed, session services, session.info, late MCP catch-up."""
+    # Credits notices at session OPEN (notice_callback already wired) so depletion warnings show at "ready".
+    with contextlib.suppress(Exception):
+        from agent.credits_tracker import seed_credits_at_session_start
+        seed_credits_at_session_start(agent)
+    _start_session_services(sid, key, current)
+    info = _session_info(agent, current)
+    if cfg_warn := _probe_config_health(_load_cfg()):
+        info["config_warning"] = cfg_warn
+        logger.warning(cfg_warn)
+    _emit("session.info", sid, info)
+    _schedule_mcp_late_refresh(sid, agent)  # servers slower than the bounded discovery wait land here
+
+
+def _finish_agent_build(sid: str, key: str, current: dict, *, notify_registered: bool, scopes, session_db) -> None:
+    """Release build scopes and settle ownership of the late notify registration + dedicated db handle."""
+    if scopes is not None:
+        _release_build_profile_scopes(scopes)
+    # Reaped after the agent was attached: _attach_worker closed the worker; only a late notify
+    # registration can still leak (session.close unregistered before _build registered).
+    with _sessions_lock:
+        replaced = _sessions.get(sid) is not current
+    if replaced and notify_registered:
+        with contextlib.suppress(Exception):
+            from tools.approval import unregister_gateway_notify
+            unregister_gateway_notify(key)
+    # Dedicated profile handle: hand it to the agent that will be torn down, else close it (build
+    # failed, or `replaced`: this agent is discarded and _teardown_session never reaches it).
+    if session_db is not None and not _transfer_db_to_agent(None if replaced else current.get("agent"), session_db):
+        with contextlib.suppress(Exception):
+            session_db.close()
+
+
+def _start_agent_build(sid: str, session: dict) -> None:
+    """Start building the real AIAgent for a TUI session, once. Deferred until the first prompt (or any
+    command needing the agent) so the composer isn't blocked on tool discovery / model metadata;
+    the ready/error event contract is unchanged."""
+    ready = session.get("agent_ready")
+    if ready is None:
+        return
+    # A lazy watch session spectating an in-flight child must stay lazy so the subagent live-mirror keeps
+    # flowing (it bails once agent is set); incidental RPCs via _sess() would upgrade it mid-stream.
+    if session.get("lazy") and _child_run_active(
+            str(session.get("session_key") or ""), session.get("profile_home") or None):
+        return
+    with session.setdefault("agent_build_lock", threading.Lock()):
+        if ready.is_set() or session.get("agent_build_started"):
+            return
+        session["agent_build_started"] = True
+        session.pop("lazy", None)  # now genuinely mid-construction: restore the "still starting" eviction exemption
+    key = session["session_key"]
+
+    def _build() -> None:
+        with _sessions_lock:
+            current = _sessions.get(sid)
+        if current is None:
+            # Closed/reaped before the build started: nothing will ever attach an agent to this
+            # record, yet ``agent_ready`` must be set so a prompt waiting on it fails instead of hanging.
+            session["agent_error"] = AGENT_BUILD_ABANDONED
+            ready.set()
+            return
+        notify_registered, scopes, session_db = False, None, None
+        profile_home = current.get("profile_home")
+        try:
+            if not _await_resume_history(sid, current):
+                # Replaced mid-build: the finally still sets ``agent_ready`` with ``agent`` None, so record
+                # why — a turn admitted against this record refuses with the real reason (#111531).
+                current["agent_error"] = AGENT_BUILD_ABANDONED
+                return
+            tokens = _set_session_context(key, cwd=_session_cwd(current))
+            # Global-remote: bind the session profile's HERMES_HOME and hand the agent that profile's db —
+            # DEDICATED and ours until _transfer_db_to_agent in the finally; FAIL CLOSED rather than
+            # binding the launch DB and bleeding rows into the wrong state.db.
+            scopes = _bind_build_profile_scopes(profile_home)
+            if profile_home:
+                session_db = _open_profile_session_db(profile_home)
+            try:
+                from tui_gateway.entry import ensure_mcp_discovery_started
+                ensure_mcp_discovery_started()
+            except Exception:
+                logger.warning("MCP discovery startup failed", exc_info=True)
+            try:
+                agent = _make_agent(sid, key, **_deferred_build_agent_kwargs(current, session_db))
+            finally:
+                _clear_session_context(tokens)
+            # Attach atomically against session teardown: ``session.close`` may have popped this
+            # session while the expensive build was in flight, in which case teardown could not close
+            # an agent that did not exist yet. Release the orphan immediately and do not keep wiring
+            # workers/callbacks for a dead session (#49852).
+            if not _attach_built_agent(sid, current, agent):
+                # Same contract as the replaced-before-attach exit above: a turn admitted against
+                # this record must refuse with the real reason rather than a generic missing agent.
+                current["agent_error"] = AGENT_BUILD_ABANDONED
+                with contextlib.suppress(Exception):
+                    if hasattr(agent, "close"):
+                        agent.close()
+                return
+            # No eager slash-worker pre-warm (slash.exec spawns on demand): each worker forks the full stdio
+            # MCP fleet, and live-transport sessions are never reaped, so fleets would accumulate.
+            notify_registered = _wire_session_agent(sid, key, agent)
+            _announce_built_agent(sid, key, current, agent)
+        except Exception as e:
+            from agent.auxiliary_unavailable import ProviderNotConfiguredError
+            current["agent_error"] = str(e)
+            # A client can route "no provider is set up" to its setup flow instead of a dead-end
+            # error toast — but only if it can tell. The sentence is for the reader, the code is
+            # for the client; older clients keep matching the text.
+            _emit("error", sid, {
+                "message": agent_init_failed_message(e),
+                **({"code": "provider_not_configured"} if isinstance(e, ProviderNotConfiguredError) else {})})
+        finally:
+            _finish_agent_build(
+                sid, key, current, notify_registered=notify_registered, scopes=scopes, session_db=session_db)
+            ready.set()
+
+    build_thread = threading.Thread(target=_build, daemon=True)
+    # _wait_agent_for_prompt handle: dead thread + unset agent_ready = died hard; waiters must not sit out the cap.
+    session["_agent_build_thread"] = build_thread
+    build_thread.start()
+
+
+def _sess_nowait(params, rid):
+    sid = params.get("session_id") or ""
+    s = _sessions.get(sid)
+    if s:
+        return (s, None)
+    # Stale runtime id (reaped/evicted/TTL): the client should session.resume the STORED id. Logged so
+    # "message vanished" reads as "arrived and was rejected".
+    method = _current_rpc_method.get() or "?"
+    # A runtime this gateway itself reaped moments ago is a teardown RACE, not a stuck client: a 5s
+    # background poll (process.list / approval.pending) was already in flight when the teardown the
+    # same client asked for landed, so it arrives just after. The client recovers through the 4001
+    # latch, and warning "client should resume the stored session" for it is a false alarm that trains
+    # the operator to ignore the log. Only an id we do NOT remember reaping — never held, or evicted
+    # long ago — still warns: that one really is a client parked on a dead runtime.
+    reaped_age = None
+    with contextlib.suppress(Exception):
+        from tui_gateway.session_lifecycle import recently_reaped_session
+        reaped_age = recently_reaped_session(sid)
+    if reaped_age is not None:
+        logger.info("session-scoped RPC raced its own teardown: method=%s session_id=%r reaped %.2fs ago "
+                    "(poll lost to session.new/close; 4001 lets the client latch), rid=%r",
+                    method, sid, reaped_age, rid)
+        return (None, _err(rid, 4001, "session not found"))
+    logger.warning("session-scoped RPC rejected: method=%s session_id=%r not in memory "
+                   # A session-scoped RPC hit a runtime id the gateway no longer holds (detached on WS
+                   # disconnect and orphan-reaped, LRU-evicted, or torn down after an idle TTL). The client
+                   # is expected to recover via session.resume on the STORED session id, but a plain
+                   # stale-id send leaves no trace anywhere when the resume never fires — every RPC in this
+                   # class returned a silent 4001. Log it so a "message vanished" report is diagnosable as
+                   # "request arrived and was rejected" instead of "request never arrived" (see #90428).
+                   "(detached/reaped runtime; client should resume the stored session), rid=%r",
+                   method, sid, rid)
+    return (None, _err(rid, 4001, "session not found"))
+
+
+def _sess(params, rid):
+    s, err = _sess_building(params, rid)
+    return (None, err) if err else (s, _wait_agent(s, rid))
+
+
+def _sess_building(params, rid):
+    """Resolve a session and warm its agent build WITHOUT waiting — for the attach RPCs (image/file/pdf,
+    clipboard.paste, image.detach), which only touch creation-time fields and run inline on the socket
+    reader thread, where waiting on a cold build stalled every RPC behind it ("text is instant, images hang")."""
+    s, err = _sess_nowait(params, rid)
+    if not err:
+        _start_agent_build(params.get("session_id") or "", s)
+    return (None, err) if err else (s, None)
 
 
 # ── Config I/O ────────────────────────────────────────────────────────
