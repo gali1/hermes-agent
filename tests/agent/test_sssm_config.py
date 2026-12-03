@@ -228,6 +228,62 @@ def test_runtime_overrides_beat_section_and_clear():
 
 
 # --------------------------------------------------------------------------- #
+# contract v2 keys
+# --------------------------------------------------------------------------- #
+def test_contract_v2_keys_default_and_parse():
+    config = _mod("agent.sssm.config")
+    default = config.load_config(section=_enabled_section())
+    assert default.commit_granularity == "per_action"
+    assert default.project_key_strategy == "git_root"
+    assert default.background_mode == "passive"
+    assert default.export_redaction is True
+
+    parsed = config.load_config(
+        section=_enabled_section(
+            commit_granularity="per_turn",
+            project_key_strategy="cwd",
+            background_mode="active",
+            export_redaction=False,
+        )
+    )
+    assert parsed.commit_granularity == "per_turn"
+    assert parsed.project_key_strategy == "cwd"
+    assert parsed.background_mode == "active"
+    assert parsed.export_redaction is False
+    # The new keys travel with to_dict(), so the host can render the effective config.
+    rendered = parsed.to_dict()
+    assert rendered["commit_granularity"] == "per_turn"
+    assert rendered["commit_granularity"] in ("per_action", "per_turn")
+
+
+def test_invalid_contract_v2_values_fall_back_and_warn():
+    config = _mod("agent.sssm.config")
+    warnings = config.validate_section(
+        {
+            "enabled": True,
+            "commit_granularity": "per_commit",
+            "project_key_strategy": "workspace",
+            "background_mode": "always",
+            "export_redaction": "definitely-maybe",
+        }
+    )
+    joined = " | ".join(warnings)
+    for key in ("commit_granularity", "project_key_strategy", "background_mode", "export_redaction"):
+        assert key in joined, (key, warnings)
+
+    cfg = config.load_config(
+        section=_enabled_section(
+            commit_granularity="per_commit",
+            project_key_strategy="workspace",
+            background_mode="always",
+        )
+    )
+    assert cfg.commit_granularity == "per_action"
+    assert cfg.project_key_strategy == "git_root"
+    assert cfg.background_mode == "passive"
+
+
+# --------------------------------------------------------------------------- #
 # standalone runner
 # --------------------------------------------------------------------------- #
 def _run_standalone() -> int:
