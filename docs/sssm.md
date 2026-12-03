@@ -190,6 +190,11 @@ reference, disagrees with the state version, or exceeds its character budget. A
 rejected compaction returns the input messages unchanged and records
 `compaction_rejected`; a token-fitting but lossy result is never accepted.
 
+`compact(state)` therefore cannot produce a recap the validator would refuse: a state
+with no next action, no `intended`/`unknown` action, no open question and no blocking
+dependency raises `CompactionError` (`code == "empty_remaining_plan"`) instead of
+rendering a placeholder plan. Record the next action first, then compact.
+
 ## Retrieval and evidence
 
 `agent/sssm/retrieval.py` ranks indexed source files and persisted messages by
