@@ -180,6 +180,24 @@ def _dedupe(values: Iterable[str]) -> list[str]:
     return out
 
 
+# Identifiers that must survive compaction verbatim: a recap that paraphrases
+# ``run_agent.py`` away is lossy even when the surrounding sentence survives.
+_IDENTIFIER_RE = re.compile(
+    r"\b(?:"
+    r"[A-Za-z0-9_./\\-]+\.(?:py|pyi|js|jsx|ts|tsx|md|json|ya?ml|toml|db|sqlite|sql|sh|ps1|cfg|ini|txt|lock)"
+    r"|[0-9a-fA-F]{8,}"
+    r"|[A-Z][A-Z0-9_]{3,}"
+    r"|task[-_][A-Za-z0-9_-]{3,}"
+    r"|[A-Za-z_][A-Za-z0-9_]*\.[A-Za-z_][A-Za-z0-9_.]{2,}"
+    r")\b"
+)
+
+
+def _identifiers(text: str) -> list[str]:
+    """Exact identifiers in ``text`` in first-seen order (deduplicated)."""
+    return _dedupe(match.group(0) for match in _IDENTIFIER_RE.finditer(str(text or "")))
+
+
 def _referenced_evidence_ids(state: TaskState) -> set[str]:
     """Evidence ids the state actually cites; kept first when the index shrinks."""
     ids: set[str] = set()
@@ -862,13 +880,17 @@ class ContextCompactionEngine:
             violations.append("empty_remaining_plan")
 
         flat_recap = _norm_ws(recap)
+        flat_lower = flat_recap.lower()
+
+        original = _norm_ws(_attr(state, "objective_original", ""))
+        current = _norm_ws(_attr(state, "objective_current", ""))
+        if original and original not in flat_recap:
+            violations.append("missing_objective:original")
+        if current and current != original and current not in flat_recap:
+            violations.append("missing_objective:current")
 
         for req in _attr(state, "requirements", []) or []:
-            if (
-                bool(_attr(req, "pinned", False))
-                and bool(_attr(req, "exact", True))
-                and _attr(req, "status", "active") == "active"
-            ):
+            if bool(_attr(req, "pinned", False)) and _attr(req, "status", "active") == "active":
                 text = _norm_ws(_attr(req, "text", ""))
                 if text and text not in flat_recap:
                     violations.append(f"missing_pinned_requirement:{_attr(req, 'id', '?')}")
@@ -887,9 +909,72 @@ class ContextCompactionEngine:
         if next_action and next_action not in flat_recap:
             violations.append("missing_next_action")
 
+        questions = _dedupe(
+            [str(q) for q in _attr(state, "open_questions", []) or [] if str(q).strip()]
+            + [
+                str(_attr(claim, "text", ""))
+                for claim in _attr(state, "claims", []) or []
+                if _attr(claim, "claim_type", "") == "question"
+                and _attr(claim, "status", "open")
+                not in ("resolved", "confirmed", "refuted", "superseded")
+            ]
+        )
+        for index, question in enumerate(questions):
+            text = _norm_ws(question)
+            if text and text not in flat_recap:
+                violations.append(f"missing_open_question:{index}")
+                break
+
+        for conflict in _attr(state, "conflicts", []) or []:
+            if _attr(conflict, "status", "open") != "open":
+                continue
+            description = _norm_ws(_attr(conflict, "description", ""))
+            if description and description not in flat_recap:
+                violations.append(f"missing_open_conflict:{_attr(conflict, 'id', '?')}")
+
+        for action in _attr(state, "actions", []) or []:
+            if _attr(action, "status", "") != "observed_failure":
+                continue
+            intent = _norm_ws(_attr(action, "intent", ""))
+            if intent and intent not in flat_recap:
+                violations.append(f"missing_failed_action:{_attr(action, 'id', '?')}")
+
+        # Exact identifiers in the task wording (paths, hashes, enum-ish names)
+        # must survive; a paraphrase that drops ``run_agent.py`` is a loss.
+        identifier_sources = [original, current]
+        identifier_sources.extend(
+            _norm_ws(_attr(req, "text", ""))
+            for req in _attr(state, "requirements", []) or []
+            if bool(_attr(req, "pinned", False))
+        )
+        identifier_sources.append(next_action)
+        identifier_sources.extend(
+            _norm_ws(_attr(decision, "text", ""))
+            for decision in _attr(state, "decisions", []) or []
+        )
+        identifier_sources.extend(
+            _norm_ws(_attr(action, "error", ""))
+            for action in _attr(state, "actions", []) or []
+            if _attr(action, "status", "") == "observed_failure"
+        )
+        for source in identifier_sources:
+            for identifier in _identifiers(source):
+                if identifier.lower() not in flat_lower:
+                    code = f"missing_exact_identifier:{identifier}"
+                    if code not in violations:
+                        violations.append(code)
+
+        metadata = _attr(state, "metadata", {})
+        # A projection adapted from the engine's live state carries no evidence
+        # ids (its facts are plain strings); the evidence rule applies to the
+        # canonical TaskState path where ids exist to cite.
+        adapted_projection = isinstance(metadata, Mapping) and bool(
+            metadata.get("adapted_from")
+        )
         for claim in _attr(state, "claims", []) or []:
             if (
-                _attr(claim, "claim_type", "") == "fact"
+                not adapted_projection
+                and _attr(claim, "claim_type", "") == "fact"
                 and _attr(claim, "status", "open") not in ("refuted", "superseded")
                 and not [i for i in _attr(claim, "evidence_ids", []) or [] if str(i).strip()]
             ):

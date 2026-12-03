@@ -44,6 +44,10 @@ DEFAULTS: dict[str, Any] = {
     "data_dir": "sssm",
     "db_filename": "sssm.db",
     # budget / compaction
+    # Read by modes.compute_budget (threshold_fraction, preflight_fraction,
+    # min_headroom_tokens, output_reserve_*) and context_builder
+    # (keep_last_messages, protect_first_n); the runtime in runtime.py feeds
+    # this config to both. Each is proven live in tests/agent/test_sssm_modes.py.
     "threshold_fraction": 0.60,
     "preflight_fraction": 0.90,
     "output_reserve_fraction": 0.15,
@@ -75,6 +79,11 @@ DEFAULTS: dict[str, Any] = {
     "mirror_to_memory_store": True,
     "mirror_scope": "task",
     "handoff_max_bytes": 32768,
+    # transition / task-resolution behaviour (contract v2 §2, §1)
+    "commit_granularity": "per_action",
+    "project_key_strategy": "git_root",
+    "background_mode": "passive",
+    "export_redaction": True,
     "debug": False,
     "log_level": "warning",
 }
@@ -84,9 +93,17 @@ BOOL_KEYS: tuple[str, ...] = (
     "verify_on_read",
     "verify_on_write",
     "mirror_to_memory_store",
+    "export_redaction",
     "debug",
 )
 STR_KEYS: tuple[str, ...] = ("mode", "data_dir", "db_filename", "mirror_scope", "log_level")
+
+#: Closed value sets for the enumerated string keys.
+ENUM_KEYS: dict[str, tuple[str, ...]] = {
+    "commit_granularity": ("per_action", "per_turn"),
+    "project_key_strategy": ("git_root", "cwd", "none"),
+    "background_mode": ("passive", "active"),
+}
 
 #: (low, high) inclusive integer clamps.  Values outside the range are clamped;
 #: non-numeric values fall back to ``DEFAULTS``.
@@ -176,6 +193,11 @@ class SSSMConfig:
     mirror_to_memory_store: bool
     mirror_scope: str
     handoff_max_bytes: int
+    # transition / task-resolution behaviour
+    commit_granularity: str
+    project_key_strategy: str
+    background_mode: str
+    export_redaction: bool
     debug: bool
     log_level: str
     #: every key that was supplied (known and unknown), for diagnostics
@@ -337,6 +359,19 @@ def _coerce_section(raw: Mapping[str, Any]) -> tuple[dict[str, Any], list[str]]:
             out["log_level"] = level.strip().lower()
         else:
             warnings.append(f"log_level={level!r} is not one of {LOG_LEVELS}; using 'warning'")
+
+    for key, allowed in ENUM_KEYS.items():
+        if raw.get(key) is None:
+            continue
+        value = raw[key]
+        token = value.strip().lower() if isinstance(value, str) else ""
+        if token in allowed:
+            out[key] = token
+        else:
+            warnings.append(
+                f"{key}={value!r} is not one of {allowed}; using {DEFAULTS[key]!r}"
+            )
+            out[key] = DEFAULTS[key]
 
     for key, (low, high) in FLOAT_CLAMPS.items():
         if raw.get(key) is not None:

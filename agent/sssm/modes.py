@@ -54,6 +54,16 @@ ESCALATION_SIGNALS: tuple[str, ...] = (
 
 ESCALATORY_MODES: tuple[str, ...] = ("full_history", "single_action")
 
+#: Modes that keep the working set small.  ``adaptive`` de-escalates back into
+#: one of these once the escalation signals clear (Directive 7.2, §1029).
+COMPACT_MODES: tuple[str, ...] = (
+    "hybrid",
+    "threshold",
+    "selective_reading",
+    "single_action",
+)
+
+
 # How much context a mode insists on keeping. Escalation to a higher rank is
 # applied immediately; anything else has to clear the hysteresis gates below.
 MODE_RANK: dict[str, int] = {
@@ -89,6 +99,7 @@ DEFAULTS: dict[str, Any] = {
 __all__ = [
     "Budget",
     "CLEAN_TURNS_TO_DEESCALATE",
+    "COMPACT_MODES",
     "DEFAULTS",
     "ESCALATION_SIGNALS",
     "ESCALATORY_MODES",
@@ -96,10 +107,14 @@ __all__ = [
     "MODES",
     "MODE_RANK",
     "ModeController",
+    "ModeShape",
     "ModeState",
     "SIGNALS",
     "compute_budget",
     "config_value",
+    "merge_signals",
+    "mode_shape",
+    "model_metadata_field",
     "select_mode",
 ]
 
@@ -365,6 +380,105 @@ def compute_budget(
 
 
 # ---------------------------------------------------------------------------
+# per-mode context shape
+# ---------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class ModeShape:
+    """How one mode lays out a request.
+
+    The six modes are not labels: each resolves to a different shape (retained
+    head, retained tail, state block, evidence note). ``runtime.assemble_context``
+    passes this to ``context_builder.build_active_context`` so the difference is
+    visible in the assembled request, not just in ``state.mode``.
+    """
+
+    mode: str
+    keep_last: int
+    protect_first_n: int
+    inject_block: bool
+    elide: bool
+    include_evidence: bool
+    strategy: str
+
+    @property
+    def max_messages(self) -> int:
+        """Hard cap on retained transcript messages (0 == no cap)."""
+        return self.keep_last + self.protect_first_n if self.elide else 0
+
+    def as_dict(self) -> dict[str, Any]:
+        return {
+            "mode": self.mode,
+            "keep_last": self.keep_last,
+            "protect_first_n": self.protect_first_n,
+            "max_messages": self.max_messages,
+            "inject_block": self.inject_block,
+            "elide": self.elide,
+            "include_evidence": self.include_evidence,
+            "strategy": self.strategy,
+        }
+
+
+def mode_shape(mode: str | None, config: Any = None) -> ModeShape:
+    """Resolve the concrete request shape for ``mode``.
+
+    Derived from the configured ``keep_last_messages`` / ``protect_first_n`` so
+    an operator can tune the base; each mode then applies its own policy:
+
+    ==================  ========  =========  =================================
+    mode                tail      head       purpose
+    ==================  ========  =========  =================================
+    adaptive            base      base       default bounded working set
+    hybrid              2×base    base       state + retained raw history
+    threshold           base      0          over-threshold: newest turns only
+    single_action       1         0          one turn, nothing else
+    selective_reading   base/3    base       long sources stay out; head kept
+    full_history        —         —          untouched (original behaviour)
+    ==================  ========  =========  =================================
+
+    ``full_history`` has ``elide=False``: assembly must return the input list
+    byte for byte.
+    """
+    name = str(mode or "adaptive")
+    if name not in MODES:
+        name = "adaptive"
+    base_keep = _clamp_int(
+        config_value(config, "keep_last_messages", DEFAULTS["keep_last_messages"]),
+        1,
+        40,
+        DEFAULTS["keep_last_messages"],
+    )
+    base_protect = _clamp_int(
+        config_value(config, "protect_first_n", DEFAULTS["protect_first_n"]),
+        0,
+        20,
+        DEFAULTS["protect_first_n"],
+    )
+
+    if name == "full_history":
+        return ModeShape(name, 0, 0, False, False, False, "verbatim")
+    if name == "single_action":
+        return ModeShape(name, 1, 0, True, True, False, "single_turn")
+    if name == "threshold":
+        return ModeShape(name, base_keep, 0, True, True, False, "tail_only")
+    if name == "hybrid":
+        return ModeShape(
+            name, min(base_keep * 2, 40), base_protect, True, True, True, "state_plus_history"
+        )
+    if name == "selective_reading":
+        return ModeShape(
+            name, max(2, base_keep // 3), base_protect, True, True, False, "head_plus_tail"
+        )
+    return ModeShape(name, base_keep, base_protect, True, True, False, "bounded")
+
+
+def model_metadata_field(metadata: Any, *keys: str) -> Any:
+    """First non-``None`` value among ``keys`` on a mapping or object."""
+    return _metadata_field(metadata, *keys)
+
+
+# ---------------------------------------------------------------------------
 # mode selection
 # ---------------------------------------------------------------------------
 
@@ -543,6 +657,19 @@ class ModeState:
             "pressure": round(self.pressure, 6),
         }
 
+    def restore(self, row: Mapping[str, Any] | None) -> None:
+        """Adopt persisted counters (``sssm_mode_state`` row) without bumping turns."""
+        if not isinstance(row, Mapping):
+            return
+        mode = str(row.get("selected_mode") or row.get("mode") or "adaptive")
+        if mode in MODES:
+            self.mode = mode
+        self.requested = str(row.get("requested") or self.requested)
+        self.escalations = max(_as_int(row.get("escalations"), 0), 0)
+        self.clean_turns = max(_as_int(row.get("clean_turns"), 0), 0)
+        self.retrieval_misses = max(_as_int(row.get("retrieval_misses"), 0), 0)
+        self.pressure = max(_as_float(row.get("pressure"), 0.0), 0.0)
+
 
 class ModeController:
     """Stateful wrapper that carries the hysteresis counters across turns.
@@ -573,6 +700,18 @@ class ModeController:
     def reset(self) -> None:
         self._state = ModeState(mode="adaptive", requested=self._requested)
         self._started = False
+
+    def restore(self, row: Mapping[str, Any] | None) -> None:
+        """Prime the controller from a persisted row (survives process restarts).
+
+        A restored mode is settled, not a switch on the current turn: the
+        adjacent-turn guard starts satisfied so a stored escalation can still be
+        released by clean turns (or low pressure) instead of blocking forever.
+        """
+        self._state = ModeState(mode="adaptive", requested=self._requested)
+        self._state.restore(row)
+        self._state.turns_since_switch = 1
+        self._started = self._state.mode != "adaptive"
 
     def observe_turn(
         self,
