@@ -22,8 +22,10 @@ Design rules that must not drift (spec 5.3 / 6.1):
 
 from __future__ import annotations
 
+import gzip
 import hashlib
 import json
+import logging
 import os
 import queue
 import re
@@ -34,8 +36,38 @@ import uuid
 import warnings
 from concurrent.futures import Future
 from dataclasses import asdict, dataclass, is_dataclass
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
 from typing import Any, Callable, Iterable, Mapping, Sequence
+
+logger = logging.getLogger(__name__)
+
+# The repository's shared SQLite plumbing owns the journal-mode policy: WAL with
+# its DELETE fallbacks, the WAL-reset-bug gate and the never-live-downgrade
+# invariant.  ssmm.db must open through it rather than issuing a raw
+# ``PRAGMA journal_mode`` (D-10).  Local fallbacks keep the module importable in
+# scaffold installs where the root-level helpers are not on ``sys.path``.
+try:  # pragma: no cover - whichever import wins is environment-specific
+    from sqlite_support import (
+        add_column_if_missing as _shared_add_column_if_missing,
+        open_db as _shared_open_db,
+        secure_db_files as _shared_secure_db_files,
+    )
+
+    SQLITE_SUPPORT_BACKEND = "sqlite_support"
+except Exception:  # ImportError, or the helper module not yet installed
+    _shared_open_db = None  # type: ignore[assignment]
+    _shared_secure_db_files = None  # type: ignore[assignment]
+    _shared_add_column_if_missing = None  # type: ignore[assignment]
+    SQLITE_SUPPORT_BACKEND = "agent.sssm.store.fallback"
+
+try:  # pragma: no cover - whichever import wins is environment-specific
+    from storage_errors import is_sqlite_lock_error as _shared_is_sqlite_lock_error
+
+    LOCK_ERROR_BACKEND = "storage_errors"
+except Exception:  # ImportError
+    _shared_is_sqlite_lock_error = None  # type: ignore[assignment]
+    LOCK_ERROR_BACKEND = "agent.sssm.store.fallback"
 
 __all__ = [
     "SCHEMA_VERSION",
@@ -46,12 +78,25 @@ __all__ = [
     "CorruptionError",
     "ReadOnlyStoreError",
     "HASH_BACKEND",
+    "SQLITE_SUPPORT_BACKEND",
+    "LOCK_ERROR_BACKEND",
     "canonical_json",
     "payload_hash",
+    "normalize_newlines",
+    "is_lock_error",
 ]
 
-SCHEMA_VERSION = 1
+#: ``PRAGMA user_version`` this build writes.  v1 built the normative schema;
+#: v2 adds ``project_key`` / ``user_key`` to ``sssm_tasks`` (forward-only).
+SCHEMA_VERSION = 2
 MAX_STATE_BYTES = 262144
+
+#: ``PRAGMA synchronous`` levels accepted for ssmm.db.  FULL is the default:
+#: the hash chain is the point of this store, so a committed version must be on
+#: the platter before the next one is computed.  NORMAL stays available for
+#: callers that prefer WAL throughput.
+SYNCHRONOUS_LEVELS: dict[str, int] = {"OFF": 0, "NORMAL": 1, "FULL": 2, "EXTRA": 3}
+DEFAULT_SYNCHRONOUS = "FULL"
 
 
 # ---------------------------------------------------------------------------
@@ -72,9 +117,25 @@ def _json_default(value: Any) -> Any:
     raise TypeError(f"not JSON serialisable: {type(value).__name__}")
 
 
+def _normalize_newlines(value: Any) -> Any:
+    """CRLF/lone-CR -> LF for every string, recursively (D-12)."""
+    if isinstance(value, str):
+        return value.replace("\r\n", "\n").replace("\r", "\n") if "\r" in value else value
+    if isinstance(value, Mapping):
+        return {key: _normalize_newlines(item) for key, item in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_normalize_newlines(item) for item in value]
+    if is_dataclass(value) and not isinstance(value, type):
+        return _normalize_newlines(asdict(value))
+    return value
+
+
+normalize_newlines = _normalize_newlines
+
+
 def _fallback_canonical_json(obj: Any) -> str:
     return json.dumps(
-        obj,
+        _normalize_newlines(obj),
         sort_keys=True,
         separators=(",", ":"),
         ensure_ascii=False,
@@ -105,6 +166,35 @@ except Exception:  # ImportError, or schema.py present but not yet complete
 # ---------------------------------------------------------------------------
 # errors / helpers
 # ---------------------------------------------------------------------------
+
+
+def is_lock_error(exc: BaseException | str) -> bool:
+    """SQLITE_BUSY / SQLITE_LOCKED, decided by result code where possible.
+
+    Delegates to ``storage_errors.is_sqlite_lock_error`` so every store in the
+    repository classifies contention the same way; the text fallback exists only
+    for installs where that module is not importable (D-10).
+    """
+    if _shared_is_sqlite_lock_error is not None:
+        return bool(_shared_is_sqlite_lock_error(exc))
+    code = getattr(exc, "sqlite_errorcode", None)
+    if isinstance(code, int):
+        return (code & 0xFF) in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED)
+    text = str(exc).lower()
+    return "locked" in text or "busy" in text
+
+
+def _add_column(conn: sqlite3.Connection, table: str, column: str, ddl: str) -> bool:
+    """Idempotent ``ALTER TABLE ... ADD COLUMN`` (shared helper when available)."""
+    if _shared_add_column_if_missing is not None:
+        return bool(_shared_add_column_if_missing(conn, table, column, ddl))
+    try:
+        conn.execute(f"ALTER TABLE {table} ADD COLUMN {ddl}")
+        return True
+    except sqlite3.OperationalError as exc:
+        if "duplicate column name" in str(exc).lower():
+            return False
+        raise
 
 
 class CorruptionError(RuntimeError):
@@ -583,8 +673,47 @@ DDL_FTS: tuple[str, ...] = (
     """,
 )
 
-# index 0 -> migration to user_version 1
-_MIGRATIONS: list[tuple[str, ...]] = [DDL_V1]
+# ---- v2: task identity keys ------------------------------------------------
+# Forward-only: ``project_key`` / ``user_key`` let several instances of the
+# semantic memory talk about the same task namespace without rewriting the
+# version history.  Both default to the empty string so an existing row keeps
+# its meaning; ``project_key`` is backfilled from ``project`` exactly once, on
+# the v1 -> 2 transition.
+
+
+def _apply_v1(conn: sqlite3.Connection) -> None:
+    for stmt in DDL_V1:
+        conn.execute(stmt)
+
+
+def _apply_v2(conn: sqlite3.Connection) -> None:
+    """Add the identity keys.  DDL only: idempotent, so re-running is free.
+
+    The ``project_key`` backfill is a write and therefore belongs to the actual
+    v1 -> 2 transition (:meth:`SSSMStore._apply_migrations`), never to the
+    self-heal pass every ``open()`` performs.
+    """
+    _add_column(conn, "sssm_tasks", "project_key", "project_key TEXT NOT NULL DEFAULT ''")
+    _add_column(conn, "sssm_tasks", "user_key", "user_key TEXT NOT NULL DEFAULT ''")
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_sssm_tasks_project_key "
+        "ON sssm_tasks(project_key, updated_at DESC)"
+    )
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_sssm_tasks_user_key "
+        "ON sssm_tasks(user_key, updated_at DESC)"
+    )
+
+
+#: One-time data move for v2; runs inside the migration transaction only.
+_BACKFILL_V2 = (
+    "UPDATE sssm_tasks SET project_key = project WHERE project_key = '' AND project <> ''",
+)
+
+
+#: index ``version - 1`` -> executor for the migration that writes that
+#: ``user_version``.  Append-only: an existing version's DDL is never redefined.
+_MIGRATIONS: list[Callable[[sqlite3.Connection], None]] = [_apply_v1, _apply_v2]
 
 TABLES = (
     "sssm_tasks",
@@ -705,6 +834,12 @@ class SSSMStore:
                     os.makedirs(parent, exist_ok=True)
             conn = self._connect(path, uri=is_uri)
             self._conn = conn
+            if not is_uri and path != ":memory:" and _shared_secure_db_files is not None:
+                # tighten sssm.db + sidecars to 0600 (no-op on Windows)
+                try:
+                    _shared_secure_db_files(Path(path))
+                except OSError as exc:  # pragma: no cover - permission edge
+                    logger.debug("sssm.db: could not tighten file mode: %s", exc)
             self._apply_pragmas(conn)
             uv = int(conn.execute("PRAGMA user_version").fetchone()[0])
             if uv > SCHEMA_VERSION:
@@ -730,26 +865,72 @@ class SSSMStore:
                 self._writer.start()
             return self
 
+    def _synchronous_level(self) -> int:
+        """Configured ``synchronous`` level for ssmm.db (FULL unless overridden)."""
+        raw = self._cfg("synchronous", DEFAULT_SYNCHRONOUS)
+        name = str(raw).strip().upper() if raw is not None else DEFAULT_SYNCHRONOUS
+        if name in SYNCHRONOUS_LEVELS:
+            level = SYNCHRONOUS_LEVELS[name]
+        else:
+            try:
+                level = int(str(raw).strip())
+            except (TypeError, ValueError):
+                level = SYNCHRONOUS_LEVELS[DEFAULT_SYNCHRONOUS]
+            if level not in (0, 1, 2, 3):
+                level = SYNCHRONOUS_LEVELS[DEFAULT_SYNCHRONOUS]
+        if level < SYNCHRONOUS_LEVELS["NORMAL"]:
+            # OFF is not a durability level any state store may pick: a power
+            # loss would silently truncate the hash chain.
+            logger.warning(
+                "sssm.db: refusing database.synchronous=%r (durability OFF); using FULL", raw
+            )
+            level = SYNCHRONOUS_LEVELS[DEFAULT_SYNCHRONOUS]
+        return level
+
     def _connect(self, target: str, *, uri: bool) -> sqlite3.Connection:
-        conn = sqlite3.connect(
-            target,
-            timeout=self._busy_timeout_ms() / 1000.0,
-            isolation_level=None,
+        """Open through the shared plumbing so WAL policy is applied once.
+
+        ``sqlite_support.open_db`` owns the WAL/DELETE policy, the WAL-reset-bug
+        gate and the never-live-downgrade invariant.  ``isolation_level=None``
+        keeps this store's explicit ``BEGIN IMMEDIATE`` transactions exactly as
+        before; the readonly degraded open needs a ``mode=ro`` URI, which
+        ``open_db`` does not accept, so it stays a direct connect.
+        """
+        if uri or target == ":memory:" or _shared_open_db is None:
+            conn = sqlite3.connect(
+                target,
+                timeout=self._busy_timeout_ms() / 1000.0,
+                isolation_level=None,
+                check_same_thread=False,
+                uri=uri,
+            )
+            conn.row_factory = sqlite3.Row
+            return conn
+
+        conn = _shared_open_db(
+            Path(target),
+            db_label="sssm.db",
+            busy_timeout_ms=self._busy_timeout_ms(),
+            wal=True,
+            foreign_keys=True,
+            row_factory=sqlite3.Row,
             check_same_thread=False,
-            uri=uri,
         )
-        conn.row_factory = sqlite3.Row
+        # open_db leaves Python's legacy transaction control on; this store
+        # issues its own BEGIN/COMMIT, so keep autocommit semantics.
+        conn.isolation_level = None
         return conn
 
     def _apply_pragmas(self, conn: sqlite3.Connection, *, read_only: bool = False) -> None:
         conn.execute(f"PRAGMA busy_timeout = {self._busy_timeout_ms()}")
         conn.execute("PRAGMA foreign_keys = ON")
         if not read_only:
+            # journal_mode is owned by sqlite_support.open_db (already applied);
+            # only durability is left, and it defaults to FULL here.
             try:
-                conn.execute("PRAGMA journal_mode = WAL")
-            except sqlite3.Error:
-                pass
-            conn.execute("PRAGMA synchronous = NORMAL")
+                conn.execute(f"PRAGMA synchronous = {self._synchronous_level()}")
+            except sqlite3.Error as exc:  # pragma: no cover - read-only filesystem
+                logger.warning("sssm.db: could not set synchronous: %s", exc)
 
     @staticmethod
     def _probe_fts5(conn: sqlite3.Connection) -> bool:
@@ -799,15 +980,23 @@ class SSSMStore:
         uv = int(conn.execute("PRAGMA user_version").fetchone()[0])
         self._user_version = uv
         if uv >= SCHEMA_VERSION:
-            # re-run the additive v1 DDL so a half-created file self-heals
-            self._exec_migration(conn, 1)
+            # Re-run every additive migration so a half-created file self-heals.
+            # These statements are DDL-only (no data writes); if a concurrent
+            # opener holds the write lock the schema is already in place, so a
+            # lock here is not an error.
+            try:
+                for version in range(1, SCHEMA_VERSION + 1):
+                    self._exec_migration(conn, version)
+            except sqlite3.OperationalError as exc:
+                if not is_lock_error(exc):
+                    raise
+                logger.debug("sssm.db: schema self-heal skipped (locked by peer): %s", exc)
             return
-        self._apply_migrations(conn, 1, SCHEMA_VERSION)
+        self._apply_migrations(conn, max(1, uv + 1), SCHEMA_VERSION)
 
     def _exec_migration(self, conn: sqlite3.Connection, version: int) -> None:
-        statements = _MIGRATIONS[version - 1]
-        for stmt in statements:
-            conn.execute(stmt)
+        executor = _MIGRATIONS[version - 1]
+        executor(conn)
         if self._fts_available:
             for stmt in DDL_FTS:
                 conn.execute(stmt)
@@ -816,10 +1005,14 @@ class SSSMStore:
         target = min(int(target), SCHEMA_VERSION)
         if start > target:
             return int(conn.execute("PRAGMA user_version").fetchone()[0])
+        first = max(1, int(start))
         conn.execute("BEGIN IMMEDIATE")
         try:
-            for version in range(max(1, start), target + 1):
+            for version in range(first, target + 1):
                 self._exec_migration(conn, version)
+                if version == 2 and first <= 2:
+                    for statement in _BACKFILL_V2:
+                        conn.execute(statement)
                 conn.execute(f"PRAGMA user_version = {int(version)}")
             conn.execute("COMMIT")
         except BaseException:
@@ -870,8 +1063,7 @@ class SSSMStore:
             try:
                 return self._dispatch(fn)
             except sqlite3.OperationalError as exc:
-                msg = str(exc).lower()
-                if "locked" not in msg and "busy" not in msg:
+                if not is_lock_error(exc):
                     raise
                 last = exc
                 if attempt < attempts - 1:
@@ -930,6 +1122,16 @@ class SSSMStore:
 
     def get_task(self, task_id: str) -> dict | None:
         return self._row("sssm_tasks", "task_id", task_id)
+
+    def _current_version(self, task_id: str) -> int:
+        """Best-effort ``current_version`` read that never raises (CAS reporting)."""
+        try:
+            rows = self.read_sql(
+                "SELECT current_version FROM sssm_tasks WHERE task_id = ?", (str(task_id),)
+            )
+        except sqlite3.Error:
+            return 0
+        return int(rows[0]["current_version"]) if rows else 0
 
     def list_tasks(
         self, *, project: str | None = None, status: str | None = None, limit: int = 50
@@ -1006,9 +1208,14 @@ class SSSMStore:
         metadata = values.get("metadata", "{}")
         if not isinstance(metadata, str):
             metadata = canonical_json(metadata)
+        project = str(values.get("project") or "")
+        project_key = str(values.get("project_key") or project or "")
+        user_key = str(values.get("user_key") or "")
         params = (
             task_id,
-            str(values.get("project") or ""),
+            project,
+            project_key,
+            user_key,
             str(values.get("origin_session_id") or ""),
             str(values.get("title") or ""),
             str(values.get("objective_original") or ""),
@@ -1022,11 +1229,16 @@ class SSSMStore:
         )
         sql = """
             INSERT INTO sssm_tasks (
-                task_id, project, origin_session_id, title, objective_original, status,
-                mode, created_at, updated_at, current_version, checkpoint_version, metadata
-            ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)
+                task_id, project, project_key, user_key, origin_session_id, title,
+                objective_original, status, mode, created_at, updated_at,
+                current_version, checkpoint_version, metadata
+            ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)
             ON CONFLICT(task_id) DO UPDATE SET
                 project = excluded.project,
+                project_key = CASE WHEN excluded.project_key <> '' THEN excluded.project_key
+                                   ELSE sssm_tasks.project_key END,
+                user_key = CASE WHEN excluded.user_key <> '' THEN excluded.user_key
+                                ELSE sssm_tasks.user_key END,
                 origin_session_id = excluded.origin_session_id,
                 title = excluded.title,
                 status = excluded.status,
@@ -1143,7 +1355,26 @@ class SSSMStore:
             except _Abort as abort:
                 return abort.result
 
-        result = self._run_write(_op)
+        try:
+            result = self._run_write(_op)
+        except sqlite3.OperationalError as exc:
+            if not is_lock_error(exc):
+                raise
+            # The write lock was not available inside busy_timeout + retries.
+            # This is contention on the CAS contract, not corruption, so report
+            # it as a conflict instead of leaking "database is locked" to a
+            # caller that only understands committed/conflict (D-11).
+            logger.warning(
+                "sssm.db: commit for %s could not take the write lock; reporting conflict", task_id
+            )
+            return CommitResult(
+                task_id,
+                self._current_version(task_id),
+                p_hash,
+                False,
+                "lock_contention",
+                conflict=True,
+            )
         if result.committed and self._verify_on_write():
             self._post_commit_verify(task_id, result.version, payload_json, p_hash)
         return result
@@ -1778,47 +2009,240 @@ class SSSMStore:
 
         return int(self._run_write(_op))
 
-    def archive_old(self, *, days: int) -> int:
-        keep = max(50, _as_int(self._cfg("keep_versions", 200), 200))
-        cutoff = (
-            datetime.now(timezone.utc).timestamp() - max(0, int(days)) * 86400
+    # -- archival (D-21) --------------------------------------------------
+    # Archiving is reversible by construction: it flips a status flag and
+    # optionally writes a compressed export.  Nothing is ever DELETEd here; the
+    # only destructive operation is the explicit, logged :meth:`delete_task`,
+    # and it refuses to run until an export is on disk.
+
+    _ARCHIVE_TABLES = (
+        "sssm_requirements",
+        "sssm_claims",
+        "sssm_decisions",
+        "sssm_actions",
+        "sssm_artifacts",
+        "sssm_evidence",
+        "sssm_evidence_text",
+        "sssm_links",
+        "sssm_conflicts",
+        "sssm_mode_state",
+    )
+
+    def _archive_dir(self) -> Path:
+        configured = self._cfg("archive_dir", None)
+        if configured:
+            return Path(str(configured))
+        db = Path(self.db_path)
+        if str(db) == ":memory:" or str(db).startswith("file:"):
+            return Path(os.getcwd()) / "sssm-archive"
+        return db.parent / (db.name + ".archive")
+
+    def export_task(
+        self,
+        task_id: str,
+        *,
+        directory: str | os.PathLike[str] | None = None,
+        compress: bool = True,
+    ) -> str:
+        """Write one task (row + every version + entities) to an archive file.
+
+        Atomic: the export lands on a temp name and is ``os.replace``d, so a
+        crash never leaves a truncated file that ``delete_task`` would trust.
+        """
+        task = self.get_task(task_id)
+        if task is None:
+            raise KeyError(f"task {task_id!r} does not exist")
+        target_dir = Path(directory) if directory is not None else self._archive_dir()
+        target_dir.mkdir(parents=True, exist_ok=True)
+        safe = re.sub(r"[^A-Za-z0-9_.-]+", "_", str(task_id)).strip("._") or "task"
+        path = target_dir / (safe + (".json.gz" if compress else ".json"))
+
+        entities: dict[str, list[dict]] = {}
+        for table in self._ARCHIVE_TABLES:
+            try:
+                entities[table] = self.read_sql(
+                    f"SELECT * FROM {table} WHERE task_id = ? ORDER BY rowid", (task_id,)
+                )
+            except sqlite3.Error:
+                entities[table] = []
+        document = {
+            "format": "sssm-archive-v1",
+            "exported_at": utcnow(),
+            "task": task,
+            "versions": self.list_versions(task_id, limit=2_000_000_000, desc=False),
+            "entities": entities,
+        }
+        blob = canonical_json(document).encode("utf-8")
+        tmp = path.with_name(path.name + ".tmp")
+        try:
+            if compress:
+                with gzip.open(tmp, "wb") as handle:
+                    handle.write(blob)
+            else:
+                tmp.write_bytes(blob)
+            os.replace(tmp, path)
+        finally:
+            if tmp.exists():
+                try:
+                    tmp.unlink()
+                except OSError:
+                    pass
+        return str(path)
+
+    def archive_task(
+        self,
+        task_id: str,
+        *,
+        export_dir: str | os.PathLike[str] | None = None,
+        compress: bool = True,
+        export: bool = True,
+    ) -> dict:
+        """Mark a task archived (status flag) and optionally write its export."""
+        task = self.get_task(task_id)
+        if task is None:
+            return {"archived": False, "task_id": task_id, "reason": "task_not_found"}
+        export_path: str | None = None
+        export_error: str | None = None
+        if export:
+            try:
+                export_path = self.export_task(task_id, directory=export_dir, compress=compress)
+            except (OSError, sqlite3.Error, TypeError, ValueError) as exc:
+                export_error = f"{type(exc).__name__}: {exc}"
+                logger.warning(
+                    "sssm.db: archive export for %s failed (%s); task is still flagged archived",
+                    task_id,
+                    export_error,
+                )
+
+        already = str(task.get("status") or "") == "archived"
+        now = utcnow()
+        if not already:
+            self.execute_write(
+                "UPDATE sssm_tasks SET status = 'archived', updated_at = ? WHERE task_id = ?",
+                (now, task_id),
+            )
+        record = {
+            "task_id": task_id,
+            "archived_at": now,
+            "already_archived": already,
+            "export_path": export_path,
+            "export_error": export_error,
+            "current_version": int(task.get("current_version") or 0),
+        }
+        self.set_meta(f"archive:{task_id}", canonical_json(record))
+        self.append_event("task_archived", record)
+        logger.info(
+            "sssm.db: archived task %s (already=%s, export=%s)", task_id, already, export_path
         )
-        cutoff_iso = (
-            datetime.fromtimestamp(cutoff, timezone.utc)
-            .isoformat(timespec="seconds")
-            .replace("+00:00", "Z")
-        )
+        return {"archived": True, **record}
+
+    def delete_task(
+        self,
+        task_id: str,
+        *,
+        export_dir: str | os.PathLike[str] | None = None,
+        compress: bool = True,
+    ) -> dict:
+        """Delete an ARCHIVED task after proving its export is on disk.
+
+        Refuses (raises) for an active task or an archived one with no export;
+        this is the only method in the store that removes version rows.
+        """
+        task = self.get_task(task_id)
+        if task is None:
+            return {"deleted": False, "task_id": task_id, "reason": "task_not_found", "rows": 0}
+        status = str(task.get("status") or "")
+        if status != "archived":
+            raise ValueError(
+                f"delete_task refuses {task_id!r}: status is {status!r}, not 'archived'"
+            )
+
+        if export_dir is not None:
+            export_path: str | None = self.export_task(
+                task_id, directory=export_dir, compress=compress
+            )
+        else:
+            export_path = None
+            record = self.get_meta(f"archive:{task_id}")
+            if record:
+                try:
+                    export_path = json.loads(record).get("export_path")
+                except (TypeError, ValueError):
+                    export_path = None
+        if not export_path or not Path(str(export_path)).is_file():
+            raise RuntimeError(
+                f"delete_task refuses {task_id!r}: no archive export on disk "
+                f"(re-run archive_task with export=True, or pass export_dir)"
+            )
 
         def _op(conn: sqlite3.Connection) -> int:
             def _inner(c: sqlite3.Connection) -> int:
-                total = 0
-                for task in c.execute("SELECT task_id, current_version, checkpoint_version FROM sssm_tasks").fetchall():
-                    task_id = task["task_id"]
-                    current = int(task["current_version"])
-                    checkpoint = int(task["checkpoint_version"] or 0)
-                    candidates = c.execute(
-                        """
-                        SELECT version FROM sssm_versions
-                         WHERE task_id = ? AND created_at < ?
-                           AND version <> ? AND version <> ? AND quarantined = 0
-                         ORDER BY version ASC
-                        """,
-                        (task_id, cutoff_iso, current, checkpoint),
-                    ).fetchall()
-                    excess = len(candidates) - keep
-                    if excess <= 0:
+                deleted = 0
+                for table in self._ARCHIVE_TABLES:
+                    try:
+                        deleted += c.execute(
+                            f"DELETE FROM {table} WHERE task_id = ?", (task_id,)
+                        ).rowcount
+                    except sqlite3.Error:
                         continue
-                    doomed = [int(r["version"]) for r in candidates[:excess]]
-                    marks = ",".join("?" for _ in doomed)
-                    total += c.execute(
-                        f"DELETE FROM sssm_versions WHERE task_id = ? AND version IN ({marks})",
-                        [task_id, *doomed],
+                deleted += c.execute(
+                    "DELETE FROM sssm_versions WHERE task_id = ?", (task_id,)
+                ).rowcount
+                for key in (
+                    f"archive:{task_id}",
+                    f"quarantine:{task_id}",
+                    f"checkpoint:{task_id}:%",
+                    f"verify_failed:{task_id}:%",
+                ):
+                    deleted += c.execute(
+                        "DELETE FROM sssm_meta WHERE key LIKE ?", (key,)
                     ).rowcount
-                return total
+                deleted += c.execute(
+                    "DELETE FROM sssm_tasks WHERE task_id = ? AND status = 'archived'",
+                    (task_id,),
+                ).rowcount
+                return int(deleted)
 
             return self._txn(conn, _inner)
 
-        return int(self._run_write(_op))
+        rows = int(self._run_write(_op))
+        logger.warning(
+            "sssm.db: DELETED archived task %s (%d rows); export retained at %s",
+            task_id,
+            rows,
+            export_path,
+        )
+        return {
+            "deleted": True,
+            "task_id": task_id,
+            "rows": rows,
+            "export_path": str(export_path),
+        }
+
+    def archive_old(self, *, days: int, export_dir: str | os.PathLike[str] | None = None,
+                    compress: bool = True) -> int:
+        """Archive (never delete) tasks untouched for ``days``.
+
+        Returns the number of tasks newly flagged archived.  Version history is
+        preserved in full; retention of *versions* is :meth:`prune_versions`,
+        which is explicit and floored, and outright removal is
+        :meth:`delete_task`, which requires an export first.
+        """
+        cutoff = datetime.now(timezone.utc) - timedelta(days=max(0, int(days)))
+        cutoff_iso = cutoff.isoformat(timespec="seconds").replace("+00:00", "Z")
+        tasks = self.read_sql(
+            "SELECT task_id FROM sssm_tasks "
+            "WHERE status <> 'archived' AND updated_at < ? ORDER BY updated_at ASC",
+            (cutoff_iso,),
+        )
+        archived = 0
+        for row in tasks:
+            result = self.archive_task(
+                row["task_id"], export_dir=export_dir, compress=compress, export=True
+            )
+            if result.get("archived") and not result.get("already_archived"):
+                archived += 1
+        return archived
 
     def quarantine_versions(self, task_id: str, versions: Sequence[int], *, note: str = "") -> int:
         cleaned = [int(v) for v in versions]
@@ -1882,6 +2306,9 @@ class SSSMStore:
             "state": state,
             "read_only": self._read_only,
             "hash_backend": HASH_BACKEND,
+            "sqlite_support_backend": SQLITE_SUPPORT_BACKEND,
+            "lock_error_backend": LOCK_ERROR_BACKEND,
+            "synchronous": self._synchronous_level(),
             "fts_available": self._fts_available,
             "writer": self._writer is not None,
             "writer_alive": bool(self._writer and self._writer.alive),
