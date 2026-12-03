@@ -4,6 +4,76 @@ All notable changes to this project are documented here. Entries follow
 GitHub release-note style: feature, change, test, documentation and
 installation categories with a compare link per release.
 
+## 2026-12-02 — SSSM remediation: export safety, archived-only deletion, inventory and docs
+
+Follow-up to the SSSM release below, from the remediation audit. Additive; the subsystem
+stays **default-off** (`memory.sssm.enabled: false`) and the enablement change is staged
+behind one constant (`agent.sssm.config.SSSM_ENABLED_STAGED_DEFAULT`) for the later
+verification pass.
+
+### 🔒 Fixed
+
+- **Export redacted nothing** (`hermes_cli/subcommands/sssm.py`, D-20). `export` built the
+  bundle and wrote/printed it verbatim unless `--json` was used. Every bundle is now
+  redacted before it is printed or written: secret-shaped keys become `<redacted>`, free
+  text goes through `agent.redact.redact_sensitive_text(force=True)` plus a local
+  assignment pattern, and a bundle that actually changed is marked `"redacted": true`
+  with its payload hashes dropped (they describe the unredacted bytes).
+- **Export could write inside the source tree** (D-20). `--out` now refuses any path at or
+  under this checkout (exit 2) before creating a directory or file.
+- **Import accepted any JSON** (D-20). `import` validates `bundle_version` (newer than the
+  build is refused), the state `schema_version` against `STATE_FORMAT_VERSION`, task
+  identity and a strictly increasing `versions` list, and refuses a redacted bundle unless
+  `--accept-redacted` is given. An invalid file never reaches the store, so it cannot
+  replace the last-known-good state.
+- **No way to remove a task** (D-21). `hermes sssm archive TASK` marks a task archived and
+  `hermes sssm delete TASK --yes` deletes only archived tasks, appending a JSON record to
+  `$HERMES_HOME/sssm/deletions.jsonl` (task id, versions, per-table row counts, actor).
+  A live task is refused with exit 3.
+- **`gc` ignored the retention config** (D-21). It used the module constants
+  (`keep=200`, `days=90`) and never archived. `gc` now reads `memory.sssm.keep_versions`
+  and `memory.sssm.archive_after_days` (flags are explicit overrides), archives stale
+  tasks as part of the same policy, and is exposed as `run_gc()` so a scheduler can call
+  it without a command line. An explicit config value still applies while SSSM is
+  disabled, so turning the subsystem off does not quietly reset retention.
+
+### 🧪 Tests
+
+- `tests/agent/test_sssm_cli_surface.py` — 15 tests: redaction in JSON/text/`--out`,
+  repository-tree refusal (root and nested path), import refusal for a newer bundle
+  version, a newer state schema, a non-increasing version list and a redacted bundle
+  (with the stored version and row count proven unchanged), archived-only deletion plus
+  its audit log, `gc` reading retention from `config.yaml`, stale-task archiving, and the
+  new subcommands on the parser.
+
+### 🧰 Tooling
+
+- `scripts/capability_inventory.py` — new `sssm` section (config keys from
+  `agent.sssm.config.DEFAULTS`, `hermes sssm` subcommands from the real parser, and the
+  `sssm` tool from `TOOL_SCHEMA`); `config_keys` also flattens `memory.sssm`; new
+  `--merge` mode unions into the existing baseline instead of dropping sections this host
+  cannot measure (missing `ruamel`). `scripts/capability_inventory_baseline.json`
+  regenerated with `--merge`: the new `sssm` section lists 113 items (34 `memory.sssm`
+  config keys, 14 `hermes sssm …` command paths, 58 option strings, and the `sssm` tool
+  with its 6 parameters); `config_keys` grew by the same 34 keys; no item was lost, and
+  the item sets are byte-identical across two runs.
+
+### 📚 Documentation
+
+- `docs/sssm.md` corrected to match the code: `on_session_start` loads state but runs no
+  recovery (recovery is `hermes sssm verify --repair`), `on_session_end` commits but never
+  drains or closes the store, interrupted `intended` actions are not downgraded to
+  `unknown` at session start, and evidence does not pass through `agent/redact.py` (only
+  the CLI redacts). The architecture diagram is now labelled as the package inventory
+  rather than the live request path, and keys that are parsed but not consumed are listed
+  as such.
+- `docs/sssm.md` — new "`hermes update` on a non-default branch" section: the three-way
+  parked-branch guard (dirty → skip + exit 1; clean merged → switch; clean unmerged →
+  parked switch by default, `update_in_place` merges and never moves) and the safe
+  upgrade procedure for a host parked on `2026-10-05-fastembed`.
+- `docs/sssm-integration-note.md` — subcommand list, exit codes and export/import safety
+  updated.
+
 ## 2026-12-02 — Semantic State Space Memory (SSSM): versioned task state as a context-engine decorator
 
 `agent/sssm/` adds an operational state document for the current task — objective,

@@ -58,6 +58,16 @@ request ──► SssmContextEngine (agent/sssm/engine.py) ──► delegate Co
                      └── tools.py            agent-facing `sssm` tool (optional)
 ```
 
+That diagram is the package's full inventory, not the live request path. The engine
+imports `config`, `bridge`, `manager` and `store`; `modes.py`, `context_builder.py`,
+`transition.py`, `observe.py`, `retrieval.py`, `evidence.py`, `handoff.py`,
+`compaction.py` and `tools.py` are reachable from the CLI (`hermes sssm compact`,
+`hermes sssm export`) and the tests, not from `select_context` / `compress`. The live
+engine keeps its own `SssmState` (engine.py) and `bridge.py` projects it lossily to and
+from the versioned `schema.TaskState`, so in-process it applies the mode branch it
+implements (`full_history` / `single_action` / `hybrid`) rather than the six-mode
+selector.
+
 The engine is a **decorator**, not a new loop: every method it does not need to change
 is forwarded to the engine that `context.engine` selected. If anything inside SSSM
 raises, each seam falls back to the delegate (or to the input messages) instead of
@@ -67,13 +77,13 @@ Lifecycle seams used (all already called by the host):
 
 | Seam | Frequency | SSSM use |
 | --- | --- | --- |
-| `on_session_start` | per session | open the store, recover, load or create the task |
+| `on_session_start` | per session | record session/model, then the bridge loads the newest committed state (no recovery pass — see below) |
 | `select_context` | every request | assemble system + state block + retained tail |
 | `should_compress` / `should_compress_info` | per tool batch, pre-API | threshold / single-action triggers |
 | `should_compress_preflight` | once per turn | single-action and hybrid maintenance |
 | `compress` | when a trigger fires | observe → validate → commit → return the bounded list |
 | `on_turn_complete` | once per finished turn | derive `action_observe` transitions |
-| `on_session_end` | real session boundary | final commit, drain, close (never delete) |
+| `on_session_end` | `/new` boundary and one-off compression engines | final observe + commit (no `drain()`/`close()`; each commit already blocks on the writer) |
 
 ## The six modes
 
@@ -136,6 +146,16 @@ model metadata rather than a hard-coded context size.
 | `handoff_max_bytes` | `32768` | export bundle ceiling |
 | `debug` | `false` | verbose diagnostics |
 | `log_level` | `warning` | subsystem log level |
+| `export_redaction` | `true` | redact secrets in `hermes sssm export` (`false` = key-name redaction only) |
+
+Keys parsed and validated but not yet consumed by the live engine path in this
+revision: `min_turns_between_compactions`, `max_compactions_per_turn`,
+`evidence_max_results`, `selective_read_max_inline_bytes`,
+`selective_read_window_chars`, `retrieval_expand_rounds`,
+`mirror_to_memory_store` (no `MemoryStore` is wired into either construction path, so
+nothing is mirrored), `log_level` and `debug`. They are documented as tuning knobs for
+the modules listed above, not as guarantees; setting them changes no prompt bytes
+today.
 
 Unknown keys are preserved on the loaded config's `raw` mapping and ignored;
 out-of-range values are clamped with a warning; unparsable values fall back to the
@@ -204,17 +224,41 @@ gap is reported, never filled with a guess.
 tool output, file, test run, document, URL, approval, repo change). A file whose hash
 no longer matches resolves with `verified=False`; a missing file resolves with
 `missing=True` and raises `BrokenReference` where a caller needs bytes. Content is
-treated as **data, never instructions**, and passes through `agent/redact.py` before it
-can reach the model.
+treated as **data, never instructions**.
+
+Evidence is *not* passed through `agent/redact.py` on the engine path — only the CLI
+renders redacted (`--json`, `status`, `show`, and `export`); a resolved evidence body
+is returned as stored. Treat anything written into state as potentially secret-bearing
+and keep credentials out of objectives and evidence locators. The egress boundary that
+does redact is `hermes sssm export`.
 
 ## Recovery
 
 `agent/sssm/integrity.py` verifies the hash chain, walks back to the newest verifying
 version when the current one is corrupt, restores the checkpoint when it verifies,
 quarantines (never deletes) the rest, and appends a `recovery` version so the history
-explains itself. Interrupted actions (`intended` with no observation) are marked
-`unknown` on session start; the state never claims they succeeded. Every failed write
-leaves the previous version authoritative.
+explains itself.
+
+Recovery is **explicit**, not automatic. Nothing calls `verify()` or `recover()` at
+session start: `on_session_start` records the session and `bridge.provider()` loads the
+newest committed state, verifying it on read when `verify_on_read` is true. A corrupt
+chain therefore surfaces as a load failure (the bridge logs it and starts from an empty
+in-memory state) rather than as a repair. Run
+
+```bash
+hermes sssm verify            # report only, exit 3 on a broken chain
+hermes sssm verify --repair   # quarantine bad versions, restore the newest verifying one
+```
+
+to recover, and remember that a live process holds the in-memory state: repair, then
+restart, so the next load reads the recovered chain.
+
+Interrupted actions (`intended` with no observation) are **not** downgraded to `unknown`
+at session start — that downgrade exists in the observation logic (`observe.py`) and in
+the state model, but no start-up pass performs it. An action left `intended` stays
+`intended` until a later observation closes it, and the renderer shows it as intended,
+so the state never claims it succeeded. Every failed write leaves the previous version
+authoritative.
 
 ## CLI
 
@@ -222,6 +266,23 @@ leaves the previous version authoritative.
 They are registered in `hermes_cli/main.py` (`build_sssm_parser(subparsers)`), so
 `hermes sssm` is a valid command on this branch. The config file remains the supported
 control surface for hosts that deliberately skip the registration.
+
+Three safety rules apply to the data commands:
+
+* **Export redacts.** The bundle is redacted before it is printed or written — key names
+  that look secret become `<redacted>`, and free text goes through `agent/redact.py`
+  plus a local assignment pattern. A bundle that actually changed is marked
+  `"redacted": true` and its payload hashes are dropped (they describe the unredacted
+  bytes), so `import` treats it as degraded and refuses it unless you pass
+  `--accept-redacted`. `memory.sssm.export_redaction: false` keeps key-name redaction
+  and skips the free-text pass.
+* **Export refuses the repository tree.** `--out` inside this checkout is rejected
+  (exit 2) before anything is created, because a bundle is operator data and not a
+  source artefact.
+* **Import validates before writing.** `bundle_version` newer than this build, a state
+  `schema_version` newer than `STATE_FORMAT_VERSION`, a missing `task_id`, or a
+  `versions` list that is not strictly increasing is refused with exit 3 and nothing is
+  written, so a bad file can never replace the last-known-good state.
 
 State written by the running agent lands in `$HERMES_HOME/sssm/sssm.db` through
 `agent/sssm/bridge.py`: one version per completed turn, and a restarted agent resumes
@@ -233,14 +294,18 @@ the newest task instead of starting empty.
 | `tasks` | list tasks (`--project`, `--limit`) |
 | `show [TASK]` | render a task's state (`--version N`, `--section NAME`) |
 | `history TASK` | version list with kind, actor, hash |
-| `export TASK` / `import PATH` | JSON bundle out / validated merge in |
+| `export TASK [--out PATH]` | redacted JSON bundle to stdout or `PATH` (outside the checkout) |
+| `import PATH [--replace] [--dry-run] [--accept-redacted]` | validate, then merge/replace (refuses a newer or redacted bundle) |
 | `verify [TASK]` | hash chain + integrity check (`--repair` quarantines) |
 | `compact` | run compaction now (`--dry-run` plans only) |
 | `enable` / `disable` | flip `memory.sssm.enabled` |
-| `gc` | prune versions / archive stale tasks (`--dry-run`) |
+| `gc` | apply the retention policy: prune versions and archive stale tasks (`--dry-run`) |
+| `archive TASK` | mark a task archived (required before `delete`) |
+| `delete TASK --yes` | delete an **archived** task and append to `$HERMES_HOME/sssm/deletions.jsonl` |
 
-`--json` prints a single sorted object; exit code 1 is bad usage, 3 is an integrity or
-degraded result.
+`--json` prints a single sorted object. Exit codes are stable: `0` ok, `1` task/version/
+file not found, `2` usage error (including an export path inside the checkout), `3`
+integrity failure or a write the installed backend cannot perform.
 
 ## Tests
 
@@ -255,6 +320,14 @@ commit is rejected, a recap missing a section (or a pinned constraint, decision,
 rationale, next action) is rejected, context assembly respects the token budget while
 keeping the task verbatim, selective reads never exceed 8000 characters, and every
 engine seam falls back to the wrapped engine when SSSM raises.
+
+`tests/agent/test_sssm_cli_surface.py` covers the data surface against a synthetic
+`sssm.db`: export redacts in JSON, text and `--out`, refuses a path inside the checkout,
+import refuses a newer `bundle_version`, a newer state schema, a non-increasing version
+list and a redacted bundle without writing anything, deletion is archived-only and
+appends to `deletions.jsonl`, and `gc` takes `keep`/`days` from `memory.sssm`. It builds
+the parser with plain `argparse` (`build_sssm_parser`) so it does not need the host's
+YAML stack.
 
 ## Troubleshooting
 
@@ -295,8 +368,10 @@ engine seam falls back to the wrapped engine when SSSM raises.
 
 ## Upgrade and rollback
 
-1. Stop the process (or let it reach a real session boundary) so the writer thread is
-   drained and the WAL is checkpointed.
+1. Stop the process (or let it reach a real session boundary). A finished turn is
+   already on disk — every commit blocks on the writer thread and the store checkpoints
+   its WAL — so stopping is a convenience, not a durability step: there is no
+   `drain()`/`close()` at process exit.
 2. Keep `$HERMES_HOME/sssm/sssm.db`. A rollback never deletes state; a build with the
    same schema version reads it as-is, and an older build that finds a newer
    `user_version` opens it read-only and reports `schema_too_new`.
@@ -305,3 +380,79 @@ engine seam falls back to the wrapped engine when SSSM raises.
    not touch the database at all.
 4. If the database must be moved between builds, export first (`hermes sssm export`)
    and keep the exported JSON with the database file.
+
+## `hermes update` on a non-default branch
+
+`hermes update` never forces a branch switch over uncommitted work, and never merges a
+channel branch into a checkout you did not ask it to move. The decision lives in
+`hermes_cli/update_cmd.py::_apply_parked_branch_guard`, after
+`update_cmd_git.py::_assess_parked_branch_switch` has classified the checkout:
+
+```python
+if not switch_safe:                  # dirty / unverifiable / auto-switch disabled
+    _m()._print_parked_branch_skip_warning(...)
+    print("⚠ Update finished — code update SKIPPED")
+    sys.exit(1)                      # loud skip; the working tree is not touched
+if not switch_block_reason.startswith("unmerged:"):
+    print("  ⚠ Checkout was parked on ... (fully merged) — switching back ...")
+    return True, False, switch_block_reason      # clean + merged -> move checkout
+_in_place_configured = (_updates_config().get("parked_branch_strategy", "switch") == "update_in_place")
+if not _in_place_configured or switch_branch:
+    _m()._print_parked_branch_kept_notice(...)   # clean + unmerged -> notice, then switch
+    return True, False, switch_block_reason
+print("  ℹ On branch ... updating it in place from origin/<channel> (no branch switch)")
+return False, True, switch_block_reason          # update_in_place -> merge, never move
+```
+
+In words, the three-way guard is:
+
+| Checkout state | What `hermes update` does |
+| --- | --- |
+| **dirty**, unverifiable, or `updates.auto_switch_parked_branch: false` | prints `⚠ CODE UPDATE SKIPPED — checkout is parked on '<branch>'` with the reason (and how far behind `origin/<channel>` it is), restores the parked gateways, records `parked_branch_blocked`, and **exits 1** without touching the working tree |
+| **clean and fully merged** into the channel branch | prints `⚠ Checkout was parked on '<branch>' (fully merged) — switching back to <channel>...` and **switches** the checkout to the channel branch |
+| **clean with unmerged commits** | default: prints the loud "kept" notice and **switches anyway** — your commits stay on the old branch. With `updates.parked_branch_strategy: update_in_place`: **merges** `origin/<channel>` into the current branch and **never moves** the checkout |
+
+### Safe upgrade on this host (parked on `2026-10-05-fastembed`)
+
+This host runs a checkout parked on `2026-10-05-fastembed`. A default `hermes update`
+classifies it as parked and, because the checkout is clean, moves the running code onto
+the channel branch — off `fastembed`. That silently changes the retrieval arm
+(`memory.enhanced.embedding: fastembed`). Follow one of these two paths instead.
+
+**A. Stay on `2026-10-05-fastembed` (the default choice while the dense arm is in use)**
+
+1. `git status --porcelain` must be empty; `git rev-parse HEAD` is your rollback point.
+   Tag it: `git tag sssm-preupdate-$(date +%Y%m%d)`.
+2. Back up state: copy `$HERMES_HOME/sssm/` and `$HERMES_HOME/config.yaml`, and run
+   `hermes sssm export --out <path outside the checkout>` for the live task.
+3. Set the strategy in `$HERMES_HOME/config.yaml`:
+
+   ```yaml
+   updates:
+     parked_branch_strategy: update_in_place
+   ```
+
+4. `hermes update` now merges `origin/<channel>` into `fastembed` and never moves the
+   checkout. Resolve any conflict by hand — it is an ordinary git merge.
+5. Verify: `git branch --show-current` still says `2026-10-05-fastembed`, then
+   `hermes sssm status` and `hermes sssm verify`.
+
+**B. Move to the channel branch on purpose**
+
+1. Do steps 1–2 above, then remove the `update_in_place` setting (the default is
+   `switch`).
+2. `hermes update` switches the checkout to the channel branch; commits you made on
+   `2026-10-05-fastembed` stay on that branch.
+3. Verify the branch moved, confirm `memory.enhanced.embedding` still names a backend
+   this build supports (the dense arm may not exist on the channel branch), then
+   `hermes sssm status` / `hermes sssm verify`.
+
+**Rollback (either path):** stop the agent, `git reset --hard sssm-preupdate-<date>`,
+restore `$HERMES_HOME/sssm/` and `config.yaml` from the backup, restart. SSSM state is
+additive (`STATE_FORMAT_VERSION = 1`); an older build that meets a newer
+`user_version` opens the database read-only and reports `schema_too_new` rather than
+downgrading it.
+
+**Checkout hygiene:** never update from a checkout with uncommitted changes — the guard
+turns that into a skip and `exit 1`, and retrying after a partial merge is the one case
+where the updater can leave the tree in a confusing state.
