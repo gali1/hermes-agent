@@ -459,6 +459,7 @@ def test_session_end_drains_and_closes_the_store():
     engine = _engine(home)
     engine.on_turn_complete([{"role": "user", "content": "Objective: close cleanly."}])
     assert engine.get_status()["sssm"]["store"].get("closed") is not True
+    versions_before = len(_versions(_store(home), _task_id(_store(home))))
 
     engine.on_session_end("sess-lifecycle", [{"role": "user", "content": "Objective: close cleanly."}])
 
@@ -471,6 +472,15 @@ def test_session_end_drains_and_closes_the_store():
     after = engine.get_status()["sssm"]
     assert after["refusals"] > refusals_before, after
     assert "closed" in after["last_refusal"], after["last_refusal"]
+
+    # /new in the same process: session start must hand back a usable handle
+    engine.on_session_start("sess-lifecycle")
+    reopened = engine.get_status()["sssm"]["store"]
+    assert reopened.get("ok") is not False, reopened
+    assert reopened.get("closed") is not True, reopened
+    engine.on_turn_complete([{"role": "user", "content": "You must record the boundary in the ledger."}])
+    versions_after = len(_versions(_store(home), _task_id(_store(home))))
+    assert versions_after > versions_before, (versions_after, versions_before)
 
 
 # --------------------------------------------------------------------------- #

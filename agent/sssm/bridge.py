@@ -366,8 +366,12 @@ class EngineStateBridge:
             "notes": [],
             "error": "",
         }
-        if self.closed:
-            self.open()
+        if self.closed and not self._reopen():
+            status["action"] = "error"
+            status["ok"] = False
+            status["error"] = "store_could_not_be_reopened"
+            self.store_status = status
+            return status
         try:
             task_id = self._task_id or self._candidate_task_id()
             if not task_id:
@@ -384,8 +388,16 @@ class EngineStateBridge:
             status["broken_at"] = getattr(report, "broken_at", None)
             payload = getattr(report, "state", None)
             if payload is not None:
-                self._task = payload
-                self._version = int(getattr(payload, "version", 0) or 0)
+                # Recovery returns the *payload* it committed; re-read it as a
+                # TaskState so later commits can diff against a real object.
+                recovered = None
+                try:
+                    recovered = self._manager.load(status["task_id"] or task_id)
+                except Exception:  # noqa: BLE001 - reported by the status above
+                    recovered = None
+                if recovered is not None:
+                    self._task = recovered
+                    self._version = int(getattr(recovered, "version", 0) or 0)
             if not status["ok"]:
                 logger.warning(
                     "sssm: store verification reported %r for task %r (%s)",
@@ -427,6 +439,36 @@ class EngineStateBridge:
         self.store_status.clear()
         self.store_status.update({"checked": False, "ok": None, "action": "not_checked"})
 
+    def _reopen(self) -> bool:
+        """Replace the closed store with a fresh handle on the same database.
+
+        A session boundary closes the store (D-19); the next session in the same
+        process (/new, gateway session switch) must get a usable handle back or
+        every later commit would be refused.
+        """
+        try:
+            from agent.sssm.manager import SemanticStateManager
+            from agent.sssm.store import SSSMStore
+
+            store = getattr(self._manager, "store", None)
+            db_path = str(getattr(store, "db_path", "") or "")
+            if not db_path:
+                return False
+            fresh = SSSMStore(db_path)
+            fresh.apply_schema()
+            self._manager = SemanticStateManager(
+                fresh,
+                getattr(self._manager, "config", None),
+                memory_store=getattr(self._manager, "memory_store", None),
+                project=getattr(self._manager, "project", ""),
+            )
+            self.open()
+            return True
+        except Exception:  # noqa: BLE001 - a failed reopen is reported, not raised
+            self.errors += 1
+            logger.warning("sssm: could not reopen the store", exc_info=True)
+            return False
+
     # -- committing --------------------------------------------------------
     def sink(self, payload: Mapping[str, Any]) -> dict[str, Any]:
         """Commit one boundary or one turn; returns the store's identity."""
@@ -441,6 +483,12 @@ class EngineStateBridge:
             return {"error": self.last_error}
 
     def _ensure_task(self, payload: Mapping[str, Any]) -> Any:
+        if self._task is not None and not hasattr(self._task, "version"):
+            # never diff against a raw payload dict
+            try:
+                self._task = self._manager.load(str(self._task.get("task_id") or ""))
+            except Exception:
+                self._task = None
         if self._task is None:
             self._task = self._manager.load_or_create(
                 session_id=self._session_id,
