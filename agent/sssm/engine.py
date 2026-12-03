@@ -545,18 +545,27 @@ class SssmState:
             body.append(chunk)
             used += len(chunk) + 1
 
-        def _assemble(chunks: list[str]) -> str:
+        def _assemble(chunks: list[str], truncated: bool = False) -> str:
             inner = "\n".join([_STATE_HEADER] + [_no_fence(c) for c in chunks])
+            if truncated:
+                inner += "\n…truncated"
             return f"{opening}\n{_FENCE}text\n{inner}\n{_FENCE}\n{_STATE_SUFFIX}"
 
         text = _assemble(body)
+        ordered = [n for n in ("constraints", "objective", "next") if n in sections]
+        keep = [_no_fence("\n".join(sections[n])) for n in ordered]
         if len(text) > budget_chars:
-            # Never drop a constraint to satisfy the budget: keep the required
-            # sections, mark the block truncated, and keep the fence balanced.
-            keep = [_no_fence("\n".join(sections[n])) for n in _SECTION_ORDER if n in required and n in sections]
-            text = _assemble(keep).replace(
-                f"\n{_FENCE}\n{_STATE_SUFFIX}", f"\n…truncated\n{_FENCE}\n{_STATE_SUFFIX}", 1
-            )
+            # Never drop a constraint to satisfy the budget: constraints come
+            # first in the shrunk block, and the fence stays balanced.
+            text = _assemble(keep, truncated=True)
+        if len(text) > budget_chars:
+            # Still over: clip the body, never the fence or the sentinel.
+            marker = "\n…truncated"
+            overhead_chars = len(_assemble([], truncated=True))
+            room = budget_chars - overhead_chars - len(marker)
+            if room >= 80:
+                body_text = "\n".join(keep)
+                text = _assemble([body_text[:room]], truncated=True)
         return text
 
 
@@ -1011,11 +1020,13 @@ class SssmContextEngine(_ContextEngineBase):  # type: ignore[misc,valid-type]
         self._state.mode = self._config.mode
         return self._state.render(budget_chars=limit)
 
-    def _inject(self, messages: Any) -> list[dict[str, Any]] | None:
+    def _inject(self, messages: Any, *, after_user: bool = True) -> list[dict[str, Any]] | None:
         """Return a copy of ``messages`` with exactly one fresh state block.
 
         D-9: the block is its own non-user message placed *after* the current
         user message, so it can never be read as a request the model must obey.
+        ``after_user=False`` appends it to a compressed transcript instead of
+        splitting the turn in half.
         """
         if not isinstance(messages, list):
             return None
@@ -1023,7 +1034,8 @@ class SssmContextEngine(_ContextEngineBase):  # type: ignore[misc,valid-type]
         if not block:
             return None
         body = [m for m in messages if not _is_state_message(m)]
-        body.insert(_placement_index(body), {"role": "system", "content": block})
+        index = _placement_index(body) if after_user else len(body)
+        body.insert(index, {"role": "system", "content": block})
         return body
 
     def _assemble_via_runtime(self, messages: list[dict[str, Any]]) -> list[dict[str, Any]] | None:
@@ -1241,7 +1253,7 @@ class SssmContextEngine(_ContextEngineBase):  # type: ignore[misc,valid-type]
             return result
         try:
             self.observe_messages(result)
-            injected = self._inject(result)
+            injected = self._inject(result, after_user=False)
             if injected is not None:
                 self._compactions += 1
                 self._commit(reason="compaction")

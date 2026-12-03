@@ -355,6 +355,20 @@ def test_state_block_is_fenced_labelled_and_proposed():
     assert "NEXT ACTION:" not in block.replace("PROPOSED NEXT ACTION", "")
 
 
+def test_tight_budget_keeps_the_pinned_constraint_and_a_balanced_fence():
+    home = _home()
+    engine = _engine(home)
+    engine.state.objective = "x" * 800
+    engine.state.constraints = ["never touch run_agent.py"]
+    engine.state.next_action = "run the suite"
+    for budget in (600, 900, 2600):
+        block = engine.render_state_block(budget_chars=budget)
+        assert len(block) <= budget, (budget, len(block))
+        assert "never touch run_agent.py" in block, budget
+        assert block.count("```") == 2, block
+        assert block.rstrip().endswith("</sssm_state>"), block
+
+
 def test_block_is_injected_after_the_current_user_message_and_never_as_user():
     home = _home()
     engine = _engine(home)
