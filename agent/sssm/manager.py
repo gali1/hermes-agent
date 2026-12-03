@@ -10,6 +10,8 @@ from __future__ import annotations
 import inspect
 import json
 import os
+import secrets
+import subprocess
 from dataclasses import asdict, dataclass, field, is_dataclass
 from typing import Any, Mapping, Sequence
 
@@ -24,7 +26,7 @@ from .store import (
     utcnow,
 )
 
-__all__ = ["CommitOutcome", "SemanticStateManager"]
+__all__ = ["CommitOutcome", "SemanticStateManager", "normalise_project_key", "project_key"]
 
 _STATE_COLLECTIONS = (
     "requirements",
@@ -126,6 +128,201 @@ def _now() -> str:
     return utcnow()
 
 
+# ---------------------------------------------------------------------------
+# project identity (contract §1)
+# ---------------------------------------------------------------------------
+
+
+def _normalise_path(text: Any) -> str:
+    """Lowercased, forward-slashed, no trailing slash -- the project_key shape."""
+    raw = str(text or "").strip().replace("\\", "/")
+    if not raw:
+        return ""
+    normalised = os.path.normpath(raw).replace("\\", "/")
+    if len(normalised) > 1:
+        stripped = normalised.rstrip("/")
+        # keep a drive root spelled "c:/" rather than degrading it to "c:"
+        normalised = f"{stripped}/" if len(stripped) == 2 and stripped.endswith(":") else stripped
+    return normalised.lower()
+
+
+def normalise_project_key(value: Any) -> str:
+    """Coerce any caller-supplied project key into its comparable form."""
+    return _normalise_path(value)
+
+
+def _msys_to_native(path: str) -> str:
+    """Translate git-for-windows "/c/Users/x" output into "C:/Users/x"."""
+    if os.name != "nt" or not path.startswith("/") or path.startswith("//"):
+        return path
+    drive, _, rest = path[1:].partition("/")
+    if len(drive) == 1 and drive.isalpha():
+        return f"{drive.upper()}:/{rest}" if rest else f"{drive.upper()}:/"
+    return path
+
+
+def _git_toplevel(path: str) -> str:
+    """``git rev-parse --show-toplevel`` for ``path``; "" when not a work tree."""
+    try:
+        completed = subprocess.run(
+            ["git", "-C", path, "rev-parse", "--show-toplevel"],
+            capture_output=True,
+            text=True,
+            timeout=5,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return ""
+    if completed.returncode != 0:
+        return ""
+    return _msys_to_native(str(completed.stdout or "").strip())
+
+
+def _derive_project_key(path: str = "", *, strategy: str = "git_root") -> str:
+    chosen = str(strategy or "git_root").strip().lower()
+    if chosen == "none":
+        return ""
+    base = str(path or "") or os.getcwd()
+    try:
+        base = os.path.realpath(os.path.expanduser(base))
+    except OSError:  # pragma: no cover - defensive only
+        base = os.path.abspath(base)
+    if not os.path.isdir(base):
+        parent = os.path.dirname(base)
+        if parent:
+            base = parent
+    if chosen != "cwd":
+        root = _git_toplevel(base)
+        if root:
+            base = root
+    return _normalise_path(base)
+
+
+def project_key(path: str = "", *, strategy: str = "git_root") -> str:
+    """Normalised project identity for ``path`` (contract §1).
+
+    The key is the git work-tree root when ``path`` sits inside one, otherwise
+    the directory itself; it is lowercased, forward-slashed and carries no
+    trailing slash, so the same checkout always yields the same key regardless
+    of how the caller spelled the path.  ``strategy="cwd"`` skips the git probe
+    and ``strategy="none"`` returns "" (project identity disabled).  This is a
+    *breadcrumb*, never task identity: two sessions in one checkout share it.
+    """
+    return _derive_project_key(path, strategy=strategy)
+
+
+def _row_metadata(row: Mapping[str, Any]) -> dict[str, Any]:
+    """Task-row metadata as a dict, tolerating TEXT, mapping or garbage."""
+    raw = row.get("metadata")
+    if isinstance(raw, Mapping):
+        return {str(k): v for k, v in raw.items()}
+    if isinstance(raw, (str, bytes)) and raw:
+        try:
+            decoded = json.loads(raw)
+        except (TypeError, ValueError):
+            return {}
+        return {str(k): v for k, v in decoded.items()} if isinstance(decoded, Mapping) else {}
+    return {}
+
+
+def _row_project(row: Mapping[str, Any]) -> str:
+    """project_key from the dedicated column when W3 added it, else the legacy one."""
+    dedicated = row.get("project_key")
+    if dedicated:
+        return normalise_project_key(dedicated)
+    return normalise_project_key(row.get("project") or "")
+
+
+def _row_user(row: Mapping[str, Any], *, fold: bool = True) -> str:
+    dedicated = row.get("user_key")
+    if dedicated:
+        text = str(dedicated)
+    else:
+        text = str(_row_metadata(row).get("user_key") or "")
+    text = text.strip()
+    return text.casefold() if fold else text
+
+
+def _mint_task_id() -> str:
+    """12 lowercase hex chars, minted once per task and never derived from a session."""
+    return secrets.token_hex(6)
+
+
+def _task_row(
+    *,
+    task_id: str,
+    project: str,
+    session_id: str,
+    objective: str,
+    user_key: str,
+    now: str,
+) -> dict[str, Any]:
+    title = (objective or "").strip().splitlines()[0][:160] if objective else ""
+    return {
+        "task_id": task_id,
+        # legacy column plus the W3 columns; an older store ignores the extras.
+        "project": project,
+        "project_key": project,
+        "user_key": user_key,
+        "origin_session_id": session_id,
+        "title": title,
+        "objective_original": objective or "",
+        "status": "active",
+        "created_at": now,
+        "updated_at": now,
+        "current_version": 0,
+        "checkpoint_version": 0,
+        "metadata": {
+            "created_by": "sssm.manager",
+            "session_id": session_id,
+            "project_key": project,
+            "user_key": user_key,
+        },
+    }
+
+
+def _initial_payload(
+    *,
+    task_id: str,
+    project: str,
+    session_id: str,
+    objective: str,
+    user_key: str,
+    now: str,
+) -> dict[str, Any]:
+    return {
+        "task_id": task_id,
+        "version": 1,
+        "schema_version": 1,
+        "project": project,
+        "created_at": now,
+        "updated_at": now,
+        "objective_original": objective or "",
+        "objective_current": objective or "",
+        "objective_change_reason": "",
+        "requirements": [],
+        "claims": [],
+        "evidence": [],
+        "artifacts": [],
+        "decisions": [],
+        "actions": [],
+        "progress": "",
+        "phase": "start",
+        "next_action": "",
+        "dependencies": [],
+        "risks": [],
+        "checkpoint": None,
+        "confidence": 0.5,
+        "open_questions": [],
+        "conflicts": [],
+        "metadata": {
+            "origin_session_id": session_id,
+            "project_key": project,
+            "user_key": user_key,
+        },
+    }
+
+
 class SemanticStateManager:
     """Create/load/commit/rollback/export/import a task's semantic state."""
 
@@ -175,10 +372,242 @@ class SemanticStateManager:
     # -- identity ---------------------------------------------------------
 
     def task_key(self, *, session_id: str, project: str = "", explicit_task_id: str = "") -> str:
-        """Stable task identity: never random per turn."""
+        """Legacy session-derived key. Kept for ``load_or_create`` compatibility.
+
+        New code should use :meth:`resolve_task`: identity belongs to the task,
+        not to the conversation that happened to create it.
+        """
         anchor = explicit_task_id or session_id or "anonymous"
         scope = project or self.project or ""
         return _sha12(f"{scope}|{anchor}")
+
+    @staticmethod
+    def project_key(path: str = "", *, strategy: str = "git_root") -> str:
+        """Normalised git root (or cwd) for ``path`` -- see :func:`project_key`."""
+        return _derive_project_key(path, strategy=strategy)
+
+    def _active_rows(self, limit: int = 500) -> list[dict]:
+        """Every ACTIVE task row, newest activity first, project/user resolved."""
+        try:
+            rows = self.store.list_tasks(status="active", limit=max(1, int(limit))) or []
+        except TypeError:  # an older store without ``status=``
+            rows = self.store.read_sql(
+                "SELECT * FROM sssm_tasks WHERE status = 'active' "
+                "ORDER BY updated_at DESC LIMIT ?",
+                (max(1, int(limit)),),
+            )
+        out = [dict(row) for row in rows]
+        out.sort(
+            key=lambda row: (str(row.get("updated_at") or ""), str(row.get("created_at") or "")),
+            reverse=True,
+        )
+        return out
+
+    def _record_resume(self, row: Mapping[str, Any], session_id: str) -> None:
+        """Note *which* conversation resumed a task; never used to find one again.
+
+        Bookkeeping only: ``updated_at`` is preserved so resuming cannot reorder
+        the "newest active" ranking for anyone else, and a failure here must
+        never fail resolution.
+        """
+        session = str(session_id or "").strip()
+        if not session:
+            return
+        meta = _row_metadata(row)
+        if str(meta.get("last_session_id") or "") == session:
+            return
+        previous = [str(s) for s in (meta.get("resume_sessions") or []) if str(s)]
+        previous = [s for s in previous if s != session][-9:]
+        meta["last_session_id"] = session
+        meta["resume_sessions"] = previous + [session]
+        try:
+            self.store.upsert_task(
+                {
+                    "task_id": row.get("task_id"),
+                    "project": row.get("project") or "",
+                    "project_key": row.get("project_key") or row.get("project") or "",
+                    "user_key": _row_user(row, fold=False),
+                    "origin_session_id": row.get("origin_session_id") or "",
+                    "title": row.get("title") or "",
+                    "objective_original": row.get("objective_original") or "",
+                    "status": row.get("status") or "active",
+                    "created_at": row.get("created_at") or "",
+                    "updated_at": row.get("updated_at") or "",
+                    "current_version": row.get("current_version") or 0,
+                    "checkpoint_version": row.get("checkpoint_version") or 0,
+                    "metadata": meta,
+                }
+            )
+        except Exception:  # noqa: BLE001 - breadcrumb, never a failure path
+            return
+
+    def resolve_task(
+        self,
+        project_key: str = "",
+        user_key: str = "",
+        explicit_task_id: str = "",
+        *,
+        session_id: str = "",
+        objective: str = "",
+    ) -> Any:
+        """Pick the task a conversation belongs to (contract §1), creating one if needed.
+
+        Resolution order, first hit wins:
+
+        1. ``explicit_task_id`` -- always wins, even across users/projects.
+        2. newest ACTIVE task with this ``project_key`` *and* this ``user_key``.
+        3. newest ACTIVE task with this ``project_key`` that carries no user
+           (legacy rows) -- a project never silently hands a task to another
+           user, so a conflicting user is skipped.
+        4. newest ACTIVE task with this ``user_key`` that carries no project --
+           only when the caller has no project, or the task has none, so a task
+           cannot follow a user into an unrelated checkout.
+        5. mint a new task (12 lowercase hex chars) owned by this project/user.
+
+        ``session_id`` is *recorded* (``origin_session_id`` for the creator,
+        ``resume_sessions`` for later resumers) and is never part of the search.
+        ``objective`` is only used when a task is created; an existing objective
+        is never overwritten.
+        """
+        want_project = normalise_project_key(project_key)
+        want_user = str(user_key or "").strip().casefold()
+
+        explicit = str(explicit_task_id or "").strip()
+        if explicit:
+            row = self.store.get_task(explicit)
+            if row is not None:
+                state = self.load(explicit)
+                if state is not None:
+                    self._record_resume(row, session_id)
+                    return state
+
+        rows = self._active_rows()
+        pick: Mapping[str, Any] | None = None
+        if want_project and want_user:
+            pick = next(
+                (
+                    row
+                    for row in rows
+                    if _row_project(row) == want_project and _row_user(row) == want_user
+                ),
+                None,
+            )
+        if pick is None and want_project:
+            pick = next(
+                (
+                    row
+                    for row in rows
+                    if _row_project(row) == want_project and (not want_user or not _row_user(row))
+                ),
+                None,
+            )
+        if pick is None and want_user:
+            pick = next(
+                (
+                    row
+                    for row in rows
+                    if _row_user(row) == want_user and (not want_project or not _row_project(row))
+                ),
+                None,
+            )
+        if pick is not None:
+            state = self.load(str(pick.get("task_id") or ""))
+            if state is not None:
+                self._record_resume(pick, session_id)
+                return state
+
+        return self._create_task(
+            session_id=session_id,
+            objective=objective,
+            project=want_project,
+            user_key=str(user_key or "").strip(),
+        )
+
+    def _create_task(
+        self,
+        *,
+        session_id: str,
+        objective: str,
+        project: str,
+        user_key: str,
+    ) -> Any:
+        """Mint a brand-new task and commit its first version."""
+        task_id = _mint_task_id()
+        now = _now()
+        self.store.upsert_task(
+            _task_row(
+                task_id=task_id,
+                project=project,
+                session_id=session_id,
+                objective=objective,
+                user_key=user_key,
+                now=now,
+            )
+        )
+        payload = _initial_payload(
+            task_id=task_id,
+            project=project,
+            session_id=session_id,
+            objective=objective,
+            user_key=user_key,
+            now=now,
+        )
+        result = self.store.commit_state(
+            task_id=task_id,
+            expected_version=0,
+            payload=payload,
+            kind="create",
+            reason="task created",
+            actor="system",
+        )
+        if not result.committed:
+            refreshed = self.load(task_id)
+            if refreshed is not None:
+                return refreshed
+            raise RuntimeError(f"task_create_failed:{result.reason}")
+        return self.load(task_id)
+
+    def list_active(
+        self,
+        project_key: str | None = None,
+        user_key: str | None = None,
+        limit: int = 10,
+    ) -> list[dict]:
+        """ACTIVE tasks, newest first, optionally narrowed by project and user.
+
+        Returns lightweight rows (``task_id``/``project_key``/``user_key``/...)
+        rather than states; read a state with :meth:`load`.  A task counts as
+        active only while ``status == "active"``.
+        """
+        want_project = normalise_project_key(project_key) if project_key else ""
+        want_user = str(user_key or "").strip().casefold()
+        try:
+            count = max(1, int(limit))
+        except (TypeError, ValueError):
+            count = 10
+        out: list[dict] = []
+        for row in self._active_rows():
+            if str(row.get("status") or "") != "active":
+                continue
+            if want_project and _row_project(row) != want_project:
+                continue
+            if want_user and _row_user(row) != want_user:
+                continue
+            out.append(
+                {
+                    "task_id": str(row.get("task_id") or ""),
+                    "project_key": _row_project(row),
+                    "user_key": _row_user(row, fold=False),
+                    "status": str(row.get("status") or ""),
+                    "title": str(row.get("title") or ""),
+                    "origin_session_id": str(row.get("origin_session_id") or ""),
+                    "updated_at": str(row.get("updated_at") or ""),
+                    "current_version": int(row.get("current_version") or 0),
+                }
+            )
+            if len(out) >= count:
+                break
+        return out
 
     # -- lifecycle --------------------------------------------------------
 
@@ -203,47 +632,23 @@ class SemanticStateManager:
         now = _now()
         scope = project or self.project or ""
         self.store.upsert_task(
-            {
-                "task_id": key,
-                "project": scope,
-                "origin_session_id": session_id,
-                "title": (objective or "").strip().splitlines()[0][:160] if objective else "",
-                "objective_original": objective or "",
-                "status": "active",
-                "created_at": now,
-                "updated_at": now,
-                "current_version": 0,
-                "checkpoint_version": 0,
-                "metadata": {"created_by": "sssm.manager", "session_id": session_id},
-            }
+            _task_row(
+                task_id=key,
+                project=scope,
+                session_id=session_id,
+                objective=objective,
+                user_key="",
+                now=now,
+            )
         )
-        payload = {
-            "task_id": key,
-            "version": 1,
-            "schema_version": 1,
-            "project": scope,
-            "created_at": now,
-            "updated_at": now,
-            "objective_original": objective or "",
-            "objective_current": objective or "",
-            "objective_change_reason": "",
-            "requirements": [],
-            "claims": [],
-            "evidence": [],
-            "artifacts": [],
-            "decisions": [],
-            "actions": [],
-            "progress": "",
-            "phase": "start",
-            "next_action": "",
-            "dependencies": [],
-            "risks": [],
-            "checkpoint": None,
-            "confidence": 0.5,
-            "open_questions": [],
-            "conflicts": [],
-            "metadata": {"origin_session_id": session_id},
-        }
+        payload = _initial_payload(
+            task_id=key,
+            project=scope,
+            session_id=session_id,
+            objective=objective,
+            user_key="",
+            now=now,
+        )
         result = self.store.commit_state(
             task_id=key,
             expected_version=0,
