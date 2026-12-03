@@ -122,7 +122,9 @@ file outside `agent/sssm/`, the new CLI subcommand, the tests, the docs and the
   facts, applied changes, verification, dead ends, remaining plan); and
   `validate()`, which **rejects** a recap missing a section, a pinned requirement, a
   decision or its rationale, the next action, a fact's evidence reference, or the
-  character budget.
+  character budget. `compact()` never returns such a recap: a state with no pending
+  plan raises `CompactionError` (`empty_remaining_plan`) instead of rendering a
+  placeholder the validator would refuse.
 - **Bounded assembly** (`agent/sssm/context_builder.py`): `build_active_context()`
   returns `ContextAssembly` (system + state block + protected head + elision marker +
   verbatim tail), measures the result against the budget, keeps the task text
@@ -202,7 +204,13 @@ file outside `agent/sssm/`, the new CLI subcommand, the tests, the docs and the
   manager degrades to an error dict instead of raising.
 
 Each file is also a plain `assert` script (`python3 tests/agent/test_sssm_store.py`)
-for environments without pytest.
+for environments without pytest. Two end-to-end proofs sit outside pytest collection:
+
+- `tests/e2e/sssm_e2e.py` — disabled→enabled build, a real SQLite database, three
+  real turns, hash-chain verification, state block + validated recap, export/import
+  round trip, and both failure seams (delegate raise, SSSM injection raise).
+- `tests/e2e/sssm_cli_smoke.py` — every `sssm` subcommand against a synthetic
+  `sssm.db`, including tamper detection and `enable`/`disable` YAML edits.
 
 ### 📚 Documentation
 

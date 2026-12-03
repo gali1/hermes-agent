@@ -159,18 +159,24 @@ delegate already has.
 
 ---
 
-## 5. Verification performed for this note
+## 5. Verification performed
 
 ```text
-$ python3 -c "from agent.sssm.engine import build_engine; print(build_engine(object(), type('C',(),{'enabled':False})()))"
-None
+$ python -m pytest tests/agent/test_sssm_*.py -q
+81 passed in 4.58s
 
-$ python3 -m hermes_cli.subcommands.sssm --help
-usage: hermes sssm [-h] [--json] <subcommand> ...
-  status, tasks, show, history, export, import, verify, compact, enable, disable, gc
+$ python -m compileall -q agent/sssm hermes_cli/subcommands/sssm.py agent/agent_init.py
+compiled-ok
 
-$ patch -p1 --dry-run < sssm-patch.diff
-checking file agent/agent_init.py           # applies clean
+$ python scratch/sssm_e2e.py            # real SQLite, real turns, disabled→enabled
+16 passed, 0 failed
+E2E OK
+
+$ python scratch/sssm-cli-smoke.py      # every subcommand against a synthetic sssm.db
+FAILURES: 0
+
+$ python -c "…build_sssm_parser over bare argparse…"
+sssm registered, 11 subcommands, 'sssm status --json' parses
 ```
 
 Behavioural smoke checks (throwaway scripts outside the worktree) covered: disabled
@@ -186,3 +192,11 @@ engine sharing task state; CLI read-only path over a synthetic `sssm.db`
 `SemanticStateManager` (state block rendered, new version committed, `verify` still
 exit 0 afterwards). The read-only CLI path was exercised both with and without
 `agent/sssm/store.py` present, so the fallback is not theoretical.
+
+One contract fixed while proving it end to end: `ContextCompactionEngine.compact()`
+used to render `(none recorded — unresolved)` into REMAINING PLAN for a state with
+no pending work, and `validate()` then rejected that same recap
+(`empty_remaining_plan`). `compact()` now raises `CompactionError` with that code
+instead of returning an artefact the validator refuses; two tests pin the contract
+(`test_compact_refuses_a_state_with_no_remaining_plan`,
+`test_compact_then_validate_is_consistent_when_a_plan_exists`).
