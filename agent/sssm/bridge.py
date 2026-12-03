@@ -512,7 +512,6 @@ class EngineStateBridge:
             kind=kind,
             reason=reason,
             transition=None,
-            payload=payload,
         )
 
     def _commit_action(self, boundary: str, payload: Mapping[str, Any]) -> dict[str, Any]:
@@ -568,7 +567,6 @@ class EngineStateBridge:
             kind=boundary,
             reason=f"tool boundary: {action.get('tool_name') or action_id}",
             transition=transition,
-            payload=payload,
         )
 
     def _save_candidate(
@@ -578,7 +576,6 @@ class EngineStateBridge:
         kind: str,
         reason: str,
         transition: Any,
-        payload: Mapping[str, Any],
     ) -> dict[str, Any]:
         """Validate, then commit. An invalid candidate is never persisted."""
         violations: list[str] = []
