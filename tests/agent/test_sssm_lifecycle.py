@@ -424,11 +424,18 @@ def test_select_context_uses_the_runtime_seam_when_it_exists():
     assert engine.get_status()["sssm"]["inject_seam"] == "runtime"
 
 
-def test_select_context_falls_back_when_runtime_is_absent():
+def test_select_context_falls_back_when_runtime_raises(monkeypatch):
+    """The fallback path still matters: it is what runs when the seam fails."""
     home = _home()
     engine = _engine(home)
     engine.state.objective = "Ship the lifecycle fix"
-    assert "agent.sssm.runtime" not in sys.modules
+
+    import agent.sssm.runtime as runtime_module
+
+    def _boom(*_a, **_k):
+        raise RuntimeError("runtime exploded")
+
+    monkeypatch.setattr(runtime_module, "assemble_context", _boom)
     out = engine.select_context([{"role": "user", "content": "go"}])
     assert out is not None and any("<sssm_state" in str(m.get("content")) for m in out)
     assert engine.get_status()["sssm"]["inject_seam"] == "state_block"

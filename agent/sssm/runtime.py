@@ -428,6 +428,26 @@ def _label_and_fence(block: str, *, mode: str = "adaptive") -> str:
     return f"{_FENCE}text\n{text}\n{_FENCE}"
 
 
+def _dedupe_identity(messages: list[dict[str, Any]], *, keep: dict[str, Any] | None = None) -> list[dict[str, Any]]:
+    """Drop repeated message objects while preserving order.
+
+    ``build_active_context`` may re-append the anchor turn when the tail fallback
+    fires; without this the current request would reach the model twice.
+    """
+    seen: set[int] = set()
+    out: list[dict[str, Any]] = []
+    for message in messages:
+        if message is keep:
+            out.append(message)
+            continue
+        key = id(message)
+        if key in seen:
+            continue
+        seen.add(key)
+        out.append(message)
+    return out
+
+
 def _relocate_block(
     messages: list[dict[str, Any]],
     block: dict[str, Any],
@@ -628,6 +648,9 @@ def assemble_context(
                 None,
             )
         assembled = _relocate_block(assembled, block_message, anchor=anchor)
+        # The tail fallback can re-append the anchor (the current user message), which
+        # would put the same request in front of the model twice. Keep one copy.
+        assembled = _dedupe_identity(assembled, keep=block_message)
 
         if recap_text is not None:
             index = assembled.index(block_message) + 1

@@ -477,3 +477,33 @@ def _run_standalone() -> int:
 
 if __name__ == "__main__":
     raise SystemExit(_run_standalone())
+
+
+def test_current_request_is_never_duplicated_by_the_tail_fallback():
+    """Regression: the tail fallback re-appended the anchor, sending the user's
+    current request to the model twice (same dict object at two positions)."""
+    from agent.sssm.runtime import assemble_context
+    from agent.sssm.config import load_config
+
+    class Delegate:
+        context_length = 128_000
+        threshold_tokens = 96_000
+
+    cfg = load_config(section={"enabled": True})
+    messages = [
+        {"role": "system", "content": "SYSTEM PROMPT"},
+        {"role": "user", "content": "older question"},
+        {"role": "assistant", "content": "older answer"},
+        {"role": "user", "content": "the current request"},
+    ]
+    anchor = messages[-1]
+    out = assemble_context(
+        {"objective": "Ship the lifecycle fix"},
+        messages,
+        delegate=Delegate(),
+        config=cfg,
+        current_user_message=anchor,
+    )
+    assert sum(1 for m in out if m is anchor) == 1, [m.get("content") for m in out]
+    assert [m.get("role") for m in out].count("user") == 2
+    assert out[-1].get("role") == "system" or out[-2] is anchor

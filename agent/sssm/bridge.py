@@ -249,7 +249,14 @@ def task_state_to_engine_dict(state: Any) -> dict[str, Any]:
     ]
     questions = [str(q) for q in (get("open_questions") or [])]
     decisions = [
-        {"decision": str(getattr(d, "text", "") or ""), "rationale": str(getattr(d, "rationale", "") or "")}
+        {
+            # "text" is what SssmState.render prints; "decision" is what older
+            # callers and the persisted payload use. Emit both so a restart does
+            # not blank the decision text.
+            "text": str(getattr(d, "text", "") or ""),
+            "decision": str(getattr(d, "text", "") or ""),
+            "rationale": str(getattr(d, "rationale", "") or ""),
+        }
         for d in (get("decisions") or [])
     ]
     actions = [
