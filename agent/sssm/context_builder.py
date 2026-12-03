@@ -579,6 +579,7 @@ def build_active_context(
     evidence_ids: Sequence[str] | None = None,
     keep_last: int | None = None,
     protect_first_n: int | None = None,
+    max_messages: int | None = None,
 ) -> ContextAssembly:
     """Assemble the bounded request: system + state block + head + marker + tail.
 
@@ -592,6 +593,10 @@ def build_active_context(
     appended only from ``evidence_slices`` (or ``evidence_ids``) so assembly can
     never block on retrieval, and it is appended as a new trailing message so no
     retained message is rewritten.
+
+    ``max_messages`` caps the retained transcript (head + tail) regardless of
+    spare budget; ``runtime`` passes the selected mode's working-set size here so
+    the six modes really do produce different requests.
     """
     for value in args:
         if value is None:
@@ -652,6 +657,12 @@ def build_active_context(
         50,
         DEFAULT_PROTECT_FIRST_N,
     )
+    # A mode's working-set size is a hard cap, not a target: spare budget is not
+    # a reason to retain more history than the mode asked for.
+    retained_cap: int | None = None
+    if max_messages is not None:
+        cap_value = _clamp_int(max_messages, 1, 400, 0)
+        retained_cap = cap_value if cap_value > 0 else None
 
     prefix, rest = _split_prefix(transcript)
     block_text = _resolve_state_block(
@@ -707,6 +718,8 @@ def build_active_context(
                 break
             if turn_count + extra_turns > turn_limit:
                 break
+            if retained_cap is not None and (len(rest) - tail_start) >= retained_cap:
+                break
             tail_tokens += cost
             turn_count += extra_turns
             tail_start = index
@@ -724,7 +737,14 @@ def build_active_context(
 
     # Whatever the reserved head slice did not need goes back to older tail turns.
     index = tail_start - 1
-    while index >= head_kept and remaining > 0:
+    while (
+        index >= head_kept
+        and remaining > 0
+        and (
+            retained_cap is None
+            or head_kept + (len(rest) - tail_start) < retained_cap
+        )
+    ):
         candidate = rest[index]
         cost = estimate_message_tokens(candidate)
         if cost > remaining:
@@ -738,10 +758,31 @@ def build_active_context(
         tail_start = index
         index -= 1
 
+    # The mode's working-set cap wins over spare budget: drop the oldest tail
+    # messages (never the newest, never the protected head).
+    if retained_cap is not None:
+        while head_kept + (len(rest) - tail_start) > retained_cap and tail_start < len(rest):
+            tail_start += 1
+            while tail_start < len(rest) and rest[tail_start].get("role") != "user":
+                tail_start += 1
+
     # A retained tail must open on a user turn; orphaned tool/assistant replies
     # are dropped (their count lands in the elision marker).
     while tail_start < len(rest) and rest[tail_start].get("role") != "user":
         tail_start += 1
+    # ... but never at the cost of the current user message: if the last turn is
+    # an assistant/tool reply, the tail restarts at the newest user turn anyway.
+    if tail_start >= len(rest):
+        last_user = next(
+            (
+                index
+                for index in range(len(rest) - 1, -1, -1)
+                if rest[index].get("role") == "user"
+            ),
+            None,
+        )
+        if last_user is not None:
+            tail_start = last_user
 
     evidence_message = _evidence_message(evidence_slices, evidence_ids)
     evidence_injected = (
