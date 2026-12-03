@@ -9,14 +9,14 @@ from hermes_cli.config_defaults_voice import VOICE_DEFAULTS
 
 #: Image every container terminal backend (docker/modal/daytona, the singularity plugin) uses unless the
 #: user pins one. LEGACY_SANDBOX_IMAGES are the plain defaults that preceded the desktop stack
-#: (the 3.14 pin shipped between the two without a migration); a saved config still holding one
-#: is the template copied, and the config migration unsets it, never a user's own pin.
+#: (the 3.14 pin shipped between the two without a migration); a saved config still holding one is
+#: the template copied, and the config migration unsets it, never a user's own pin.
 DEFAULT_SANDBOX_IMAGE = "nousresearch/hermes-sandbox:desktop"
 LEGACY_SANDBOX_IMAGES = ("nikolaik/python-nodejs:python3.11-nodejs20", "nikolaik/python-nodejs:python3.14-nodejs22")
 LEGACY_SANDBOX_IMAGE = LEGACY_SANDBOX_IMAGES[0]
-# Vercel Sandbox managed image (Vercel deprecated its `runtime` presets in Aug 2026).
-DEFAULT_VERCEL_IMAGE = "vercel/sandbox/universal:latest"
+DEFAULT_VERCEL_IMAGE = "vercel/sandbox/universal:latest"  # managed image; `runtime` presets retired Aug 2026
 LEGACY_VERCEL_RUNTIME = "node24"  # the seeded pre-49 default, never a user choice
+from hermes_cli.config_defaults_skills import SESSION_CLEANUP_DEFAULTS  # noqa: E402  (data leaf: import-after-constants)
 
 
 DEFAULT_CONFIG = {
@@ -1530,10 +1530,10 @@ DEFAULT_CONFIG = {
         # code via terminal() ungated, so it mostly blocks prose with risky keywords. On: a
         # dangerous verdict is a tool error the agent can retry. Hub installs are always scanned.
         "guard_agent_created": False,
-        # Advisory NVIDIA SkillEvaluator Tier 1 scan on `hermes skills install` (alongside the
-        # enforcing built-in guard), only if `skillevaluator` is on PATH (uv tool install
-        # "skillevaluator @ git+https://github.com/NVIDIA/SkillEvaluator.git"). Informational, never
-        # blocking; secrets-class findings shown red. No-op without it.
+        # Advisory NVIDIA SkillEvaluator Tier 1 scan on `hermes skills install` (alongside the enforcing
+        # built-in guard), only if `skillevaluator` is on PATH (uv tool install "skillevaluator @
+        # git+https://github.com/NVIDIA/SkillEvaluator.git"); informational, never blocking, and a
+        # no-op without it. Secrets-class findings show red.
         "tier1_advisory": True,
         # Approval gate for skill_manage mutations on BOTH foreground turns and the background
         # review fork. true = ALWAYS stage (SKILL.md too large for an inline prompt): /skills
@@ -1541,12 +1541,11 @@ DEFAULT_CONFIG = {
         "write_approval": False,
         # Audit ledger: every skill mutation appends to ~/.hermes/skills/.curator_ledger.jsonl with
         # before/after hashes (blobs under ~/.hermes/.curator_backups/blobs/); powers `hermes
-        # curator ledger` / `rollback <entry-id>`. Never a gate — failures can't block.
-        # See #79686.
+        # curator ledger` / `rollback <entry-id>`. Never a gate — failures can't block. See #79686.
         "ledger": True,
         # Size cap for that ledger: once the file grows past this, the next append rewrites it
-        # through the unchanged-file dedup and, if still over, drops the oldest entries (0 = keep
-        # the ledger append-only forever, the previous behaviour).
+        # through the unchanged-file dedup and, if still over, drops the oldest entries
+        # (0 = keep the ledger append-only forever, the previous behaviour).
         "ledger_max_bytes": 5 * 1024 * 1024,
         # Adaptive Skill Intelligence Layer (Release 2, Phase 16). off = no controller, no
         # scoring, no skills/.adaptive.db — behaviour byte-identical to before the feature.
@@ -1575,6 +1574,7 @@ DEFAULT_CONFIG = {
             # Background forks stay Passive: no context inflation, no skewed learning.
             "contexts": {"cron": "passive", "subagent": "passive", "curator": "passive"},
         },
+        "session_cleanup": dict(SESSION_CLEANUP_DEFAULTS),  # skills.session_cleanup, see config_defaults_skills
     },
 
     # Curator — background maintenance of AGENT-CREATED skills (never hub-installed): marks

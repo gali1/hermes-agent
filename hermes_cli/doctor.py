@@ -138,6 +138,8 @@ DOCTOR_CHECKS = (
     ('Memory Provider', _check_memory_provider), (None, _check_plugins_disabled_by_update),
     (None, _check_plugins_in_both_lists),
     ('NeMo Relay Plugins', _check_relay_plugins),
+    ('Skill Artifacts', _check_skill_cleanup),
+    ('Memory Provider', _check_memory_provider), ('NeMo Relay Plugins', _check_relay_plugins),
     (None, _check_profiles),
 )
 
