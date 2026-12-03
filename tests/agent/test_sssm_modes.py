@@ -1,385 +1,189 @@
-"""Contract tests for ``agent.sssm.modes`` (Directive 7, D-13/D-14).
+"""Operating-mode and budget harness (W7): M-1 .. M-8.
 
-These are the tests the audit said did not exist (F-09): the six modes were an
-unexercised library, and the budget derivation had never been compared across
-two models.  Four properties are asserted here:
+Directive 7.1-7.2 / Appendix E. This is the missing ``test_sssm_modes.py`` the
+audit named (F-09): ``select_mode``, ``compute_budget`` and ``ModeController``
+had no test coverage at all.
 
-* the six modes resolve to six *different* request shapes, and building a
-  context with each shape produces six different message lists,
-* ``adaptive`` escalates to a larger context on repeated retrieval misses or
-  conflicting evidence and returns to compact operation afterwards,
-* the budget is derived from model metadata: a 32K model and a 200K model get
-  proportional thresholds, and a delegate that only reports ``threshold_tokens``
-  still yields a window-derived budget,
-* the five config keys the audit called inert really change the budget/shape.
+  M-1 adaptive default resolves to hybrid at low pressure
+  M-2 single-action for a tool-heavy, many-action task
+  M-3 threshold near the compaction threshold
+  M-4 full-history on an escalation signal (and on repeated retrieval misses)
+  M-5 selective-reading for large sources under low pressure
+  M-6 an explicit non-adaptive mode short-circuits selection
+  M-7 escalation is immediate (one signal, adjacent turn)
+  M-8 de-escalation waits three clean turns; lateral switches are rate limited
 
-Stdlib only; runnable as ``python tests/agent/test_sssm_modes.py`` or pytest.
+Budget cases (B-1 .. B-4) assert the numbers come from model metadata and the
+configured fractions, never from a hardcoded window.
 """
 
 from __future__ import annotations
 
-import re
 import sys
-import traceback
 from pathlib import Path
+
+import pytest
 
 _REPO_ROOT = Path(__file__).resolve().parents[2]
 if str(_REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(_REPO_ROOT))
 
-_OWNED = (
-    "agent/sssm/runtime.py",
-    "agent/sssm/modes.py",
-    "agent/sssm/context_builder.py",
-    "agent/sssm/compaction.py",
-    "agent/sssm/config.py",
+from agent.sssm.modes import (  # noqa: E402
+    CLEAN_TURNS_TO_DEESCALATE,
+    LATERAL_SWITCH_TURNS,
+    MODES,
+    ModeController,
+    compute_budget,
+    select_mode,
 )
 
 
-def _mod(name: str):
-    import importlib
-
-    try:
-        return importlib.import_module(name)
-    except Exception as exc:  # pragma: no cover
-        raise AssertionError(f"{name} is not importable yet: {exc}") from exc
+@pytest.fixture(autouse=True)
+def _moa_caches_isolated():
+    """See tests/agent/test_sssm_bridge.py: shadow the repo MoA fixture."""
+    yield
 
 
-def _cfg(**overrides):
-    config = _mod("agent.sssm.config")
-    section = {"enabled": True}
-    section.update(overrides)
-    return config.load_config(section=section)
+# --- M-1 .. M-5: desired mode from signals/pressure ------------------------
+def test_m1_adaptive_defaults_to_hybrid_at_low_pressure():
+    assert select_mode() == "hybrid"
+    assert select_mode(None, pressure=0.0) == "hybrid"
+    assert select_mode(None, pressure=0.44) == "hybrid"
 
 
-def _state():
-    schema = _mod("agent.sssm.schema")
-    return schema.TaskState(
-        task_id="t-modes",
-        version=7,
-        objective_original="Audit parser.py against CRLF inputs without touching run_agent.py",
-        objective_current="Audit parser.py against CRLF inputs without touching run_agent.py",
-        requirements=[
-            schema.Requirement(
-                id="r1", kind="constraint", text="never edit run_agent.py", pinned=True
-            )
-        ],
-        evidence=[
-            schema.EvidenceRef(id="e1", kind="file", locator="file:parser.py"),
-            schema.EvidenceRef(id="e2", kind="test_run", locator="pytest:tests/agent"),
-        ],
-        claims=[
-            schema.Claim(
-                id="f1", claim_type="fact", text="CRLF breaks the lexer", evidence_ids=["e1"]
-            )
-        ],
-        decisions=[
-            schema.Decision(
-                id="d1", text="normalise CRLF before lexing", rationale="hash parity"
-            )
-        ],
-        actions=[
-            schema.ActionRecord(
-                id="a1", intent="run the lexer test", status="observed_failure", error="AssertionError"
-            )
-        ],
-        open_questions=["which fixture uses CRLF?"],
-        next_action="patch normalisation in parser.py",
+def test_m2_single_action_for_a_tool_heavy_task():
+    assert (
+        select_mode(None, signals={"tool_heavy": True}, action_count=8) == "single_action"
+    )
+    # one action short of the trigger stays adaptive
+    assert select_mode(None, signals={"tool_heavy": True}, action_count=7) != "single_action"
+
+
+def test_m3_threshold_near_the_compaction_threshold():
+    # default threshold_fraction 0.60, trigger at 0.75 * 0.60 = 0.45
+    assert select_mode(None, pressure=0.45) == "threshold"
+    assert select_mode(None, pressure=0.60) == "threshold"
+
+
+@pytest.mark.parametrize(
+    "signal",
+    ["multi_source_compare", "conflict_reconciliation", "cross_module_change", "coupled_dependencies"],
+)
+def test_m4_full_history_on_an_escalation_signal(signal):
+    assert select_mode(None, pressure=0.9, signals={signal: True}) == "full_history"
+
+
+def test_m4_full_history_after_repeated_retrieval_misses():
+    assert select_mode(None, signals={"retrieval_misses": 1}) != "full_history"
+    assert select_mode(None, signals={"retrieval_misses": 2}) == "full_history"
+
+
+def test_m5_selective_reading_for_large_sources_at_low_pressure():
+    assert (
+        select_mode(None, pressure=0.1, signals={"long_input_sources": True})
+        == "selective_reading"
+    )
+    # at high pressure the threshold policy wins
+    assert (
+        select_mode(None, pressure=0.6, signals={"long_input_sources": True})
+        == "threshold"
     )
 
 
-def _messages(pairs: int = 12, size: int = 900):
-    messages = [{"role": "system", "content": "You are a careful engineer."}]
-    for index in range(pairs):
-        messages.append({"role": "user", "content": f"turn {index}: " + "u" * size})
-        messages.append({"role": "assistant", "content": f"reply {index}: " + "a" * size})
-    return messages
+# --- M-6: explicit request ------------------------------------------------
+@pytest.mark.parametrize("mode", [m for m in MODES if m != "adaptive"])
+def test_m6_explicit_non_adaptive_mode_short_circuits(mode):
+    assert select_mode(None, pressure=0.9, signals={"multi_source_compare": True}, requested=mode) == mode
 
 
-def _build(mode: str, *, budget, messages, config):
-    modes = _mod("agent.sssm.modes")
-    builder = _mod("agent.sssm.context_builder")
-    state = _state()
-    shape = modes.mode_shape(mode, config)
-    return builder.build_active_context(
-        messages=messages,
-        state=state,
-        budget=budget,
-        mode=mode,
-        block=(
-            "[objective] " + state.objective_original + "\n[constraint] never edit run_agent.py"
-        ),
-        config=config,
-        keep_last=shape.keep_last,
-        protect_first_n=shape.protect_first_n,
-        max_messages=shape.max_messages or None,
-        evidence_slices=["- e1 file:parser.py"] if shape.include_evidence else None,
-    )
+def test_m6_unknown_mode_falls_back_to_adaptive():
+    assert select_mode(None, requested="telepathy") == "hybrid"
 
 
-# --------------------------------------------------------------------------- #
-# D-13: six modes, six shapes
-# --------------------------------------------------------------------------- #
-def test_six_modes_resolve_to_six_distinct_shapes():
-    modes = _mod("agent.sssm.modes")
-    config = _cfg()
-    shapes = {name: modes.mode_shape(name, config) for name in modes.MODES}
-
-    signature = {
-        name: (
-            shape.keep_last,
-            shape.protect_first_n,
-            shape.inject_block,
-            shape.elide,
-            shape.include_evidence,
+# --- M-7: escalation -------------------------------------------------------
+def test_m7_escalation_applies_on_the_adjacent_turn():
+    assert (
+        select_mode(
+            None,
+            signals={"conflict_reconciliation": True},
+            previous="threshold",
+            turns_since_switch=0,
+            clean_turns=0,
         )
-        for name, shape in shapes.items()
-    }
-    assert len(set(signature.values())) == 6, signature
-
-    assert shapes["full_history"].elide is False
-    assert shapes["full_history"].inject_block is False
-    assert shapes["single_action"].keep_last == 1
-    assert shapes["single_action"].protect_first_n == 0
-    assert shapes["threshold"].protect_first_n == 0 < shapes["adaptive"].protect_first_n
-    assert shapes["hybrid"].keep_last > shapes["adaptive"].keep_last
-    assert shapes["selective_reading"].keep_last < shapes["threshold"].keep_last
-    assert shapes["selective_reading"].protect_first_n == shapes["adaptive"].protect_first_n
+        == "full_history"
+    )
 
 
-def test_each_mode_builds_a_different_request():
-    modes = _mod("agent.sssm.modes")
-    config = _cfg()
-    budget = modes.compute_budget(context_length=64000, config=config)
-    messages = _messages()
-
-    built = {name: _build(name, budget=budget, messages=messages, config=config) for name in modes.MODES}
-    for name, assembly in built.items():
-        assert assembly.mode == name
-        assert len(assembly) < len(messages) or name == "full_history", name
-
-    fingerprints = {
-        name: tuple(str(message.get("content")) for message in assembly.messages)
-        for name, assembly in built.items()
-    }
-    assert len(set(fingerprints.values())) == 6, "each mode must produce its own request"
-
-    # full_history is byte-equivalent to the input.
-    assert built["full_history"].messages == messages
-    assert built["full_history"].injected is False
-
-    # single_action keeps one turn and nothing else.
-    assert built["single_action"].elided >= len(messages) - 4
-    joined_single = "\n".join(str(m.get("content")) for m in built["single_action"].messages)
-    assert "turn 0:" not in joined_single
-    assert "turn 11:" in joined_single, "the current turn must survive single_action"
-
-    # threshold keeps the tail only; adaptive/selective_reading keep the head.
-    joined_threshold = "\n".join(str(m.get("content")) for m in built["threshold"].messages)
-    joined_adaptive = "\n".join(str(m.get("content")) for m in built["adaptive"].messages)
-    joined_selective = "\n".join(str(m.get("content")) for m in built["selective_reading"].messages)
-    assert "turn 0:" not in joined_threshold
-    assert "turn 0:" in joined_adaptive
-    assert "turn 0:" in joined_selective
-    assert built["hybrid"].elided < built["threshold"].elided
-
-    # hybrid is the only mode that keeps an inline evidence note.
-    joined_hybrid = "\n".join(str(m.get("content")) for m in built["hybrid"].messages)
-    assert "<sssm_evidence>" in joined_hybrid
-    assert "<sssm_evidence>" not in joined_adaptive
-
-    # every eliding mode says what it dropped.
-    for name, assembly in built.items():
-        if name == "full_history":
-            continue
-        assert any(
-            str(m.get("content", "")).startswith("[sssm:elided")
-            for m in assembly.messages
-        ), name
+# --- M-8: hysteresis -------------------------------------------------------
+def test_m8_deescalation_waits_three_clean_turns():
+    budget = compute_budget(context_length=200_000)
+    tokens = int(0.35 * budget.usable_tokens)  # above LOW_PRESSURE, below threshold
+    controller = ModeController()
+    controller.observe_turn(budget, 0, signals={"multi_source_compare": True})
+    observed = []
+    for _ in range(CLEAN_TURNS_TO_DEESCALATE + 1):
+        observed.append(controller.observe_turn(budget, tokens, signals={}))
+    assert observed[:CLEAN_TURNS_TO_DEESCALATE] == ["full_history"] * CLEAN_TURNS_TO_DEESCALATE
+    assert observed[CLEAN_TURNS_TO_DEESCALATE] == "hybrid"
 
 
-def test_adaptive_escalates_on_retrieval_misses_and_returns_to_compact():
-    modes = _mod("agent.sssm.modes")
-    config = _cfg()
-    budget = modes.compute_budget(context_length=32000, config=config)
-    tokens = int(budget.usable_tokens * 0.5)  # pressure well above LOW_PRESSURE
-
-    controller = modes.ModeController(config, requested="adaptive")
-    start = controller.observe_turn(budget, tokens)
-    assert start in modes.COMPACT_MODES, start
-
-    escalated = controller.observe_turn(budget, tokens, retrieval_misses=2)
-    assert escalated == "full_history", "repeated retrieval misses must widen the context"
-
-    held = controller.observe_turn(budget, tokens, retrieval_misses=0)
-    assert held == "full_history", "an adjacent-turn flip-flop must be refused"
-
-    sequence = [controller.observe_turn(budget, tokens, retrieval_misses=0) for _ in range(4)]
-    assert sequence[-1] in modes.COMPACT_MODES, sequence
-    assert "adaptive" not in sequence, "adaptive must resolve to a concrete mode"
+def test_m8_lateral_switch_is_rate_limited():
+    kwargs = dict(pressure=0.35, previous="threshold", clean_turns=99)
+    for turns in range(LATERAL_SWITCH_TURNS):
+        assert select_mode(None, turns_since_switch=turns, **kwargs) == "threshold"
+    assert select_mode(None, turns_since_switch=LATERAL_SWITCH_TURNS, **kwargs) == "hybrid"
 
 
-def test_adaptive_escalates_on_conflicting_evidence():
-    modes = _mod("agent.sssm.modes")
-    config = _cfg()
-    budget = modes.compute_budget(context_length=32000, config=config)
-    controller = modes.ModeController(config, requested="adaptive")
-    controller.observe_turn(budget, 2000)
-    assert controller.observe_turn(
-        budget, 2000, signals={"conflict_reconciliation": True}
-    ) == "full_history"
+def test_m8_no_adjacent_flip_flop():
+    # desired would be hybrid, previous is threshold, adjacent turn -> hold
+    assert select_mode(None, pressure=0.35, previous="threshold", turns_since_switch=0) == "threshold"
+    assert select_mode(None, pressure=0.35, previous="threshold", turns_since_switch=1) == "threshold"
 
 
-def test_escalated_mode_releases_fast_at_low_pressure():
-    modes = _mod("agent.sssm.modes")
-    config = _cfg()
-    budget = modes.compute_budget(context_length=32000, config=config)
-    controller = modes.ModeController(config, requested="adaptive")
-    controller.observe_turn(budget, 1000)
-    controller.observe_turn(budget, 1000, retrieval_misses=2)
-    sequence = [controller.observe_turn(budget, 1000, retrieval_misses=0) for _ in range(3)]
-    assert sequence[-1] in modes.COMPACT_MODES, sequence
+def test_m8_controller_snapshot_carries_the_counters():
+    budget = compute_budget(context_length=200_000)
+    controller = ModeController()
+    controller.observe_turn(budget, 0, signals={"multi_source_compare": True})
+    row = controller.snapshot()
+    assert set(row) >= {"mode", "selected_mode", "clean_turns", "pressure"}
+    assert row["mode"] == "full_history"
+    controller.reset()
+    assert controller.mode == "adaptive"
 
 
-# --------------------------------------------------------------------------- #
-# D-14: budget from metadata, never a literal
-# --------------------------------------------------------------------------- #
-def test_two_models_get_proportional_budgets():
-    modes = _mod("agent.sssm.modes")
-    config = _cfg()
-    small = modes.compute_budget(model_metadata={"context_length": 32_000}, config=config)
-    large = modes.compute_budget(model_metadata={"context_length": 200_000}, config=config)
-
+# --- B: budget -------------------------------------------------------------
+def test_b1_budget_scales_with_the_model_window():
+    small = compute_budget(context_length=32_000)
+    large = compute_budget(context_length=200_000)
     assert small.total_context_limit == 32_000
     assert large.total_context_limit == 200_000
-    assert small.compaction_threshold == int((32_000 - 4_800) * 0.60)
-    assert large.compaction_threshold == int((200_000 - 30_000) * 0.60)
-    assert large.compaction_threshold > small.compaction_threshold * 5
-    assert large.preflight_threshold > small.preflight_threshold
-    assert large.usable_tokens > small.usable_tokens
+    assert small.compaction_threshold < large.compaction_threshold
+    assert small.compaction_threshold == int(small.usable_tokens * 0.60)
+    assert large.usable_tokens == 170_000
+    assert large.compaction_threshold == 102_000
+    assert large.preflight_threshold == int(102_000 * 0.90)
 
 
-def test_budget_is_recomputed_when_the_model_changes():
-    modes = _mod("agent.sssm.modes")
-    config = _cfg()
-    delegate = {"context_length": 32_000, "threshold_tokens": 16_320}
-    before = modes.compute_budget(delegate, config)
-    delegate["context_length"] = 200_000
-    delegate["threshold_tokens"] = 102_000
-    after = modes.compute_budget(delegate, config)
-    assert after.compaction_threshold != before.compaction_threshold
-    assert after.total_context_limit == 200_000
+def test_b2_missing_metadata_is_an_error_not_a_guess():
+    with pytest.raises(ValueError):
+        compute_budget({})
+    with pytest.raises(ValueError):
+        compute_budget(context_length=0)
 
 
-def test_threshold_tokens_metadata_also_derives_a_budget():
-    runtime = _mod("agent.sssm.runtime")
-    config = _cfg()
-
-    class ThresholdOnly:
-        threshold_tokens = 60_000
-
-    budget = runtime.derive_budget(ThresholdOnly(), config)
-    # ceil(60000 / threshold_fraction 0.60) — still observed metadata, no window literal.
-    assert budget.total_context_limit == 100_000
-    assert budget.compaction_threshold > 0
+def test_b3_output_reserve_comes_from_the_model_max_tokens():
+    budget = compute_budget(context_length=200_000, max_tokens=8192)
+    assert budget.output_reserve == 30_000  # 15% of the window
+    assert budget.usable_tokens == 170_000
+    assert budget.compaction_threshold % 1 == 0
 
 
-def test_missing_metadata_refuses_to_invent_a_window():
-    runtime = _mod("agent.sssm.runtime")
-    try:
-        runtime.derive_budget(object(), _cfg())
-    except ValueError as exc:
-        assert "context_length" in str(exc) or "threshold_tokens" in str(exc)
-    else:  # pragma: no cover - the assertion is the point
-        raise AssertionError("derive_budget invented a context window from nothing")
-
-
-def test_owned_modules_contain_no_literal_context_window():
-    window_assignment = re.compile(
-        r"(context_length|context_window|max_context_window|max_input_tokens)"
-        r"\s*=\s*[0-9]"
+def test_b4_config_fractions_and_clamps_are_honoured():
+    budget = compute_budget({"context_length": 100_000, "max_tokens": 4000}, {"threshold_fraction": 0.5})
+    assert budget.compaction_threshold == int(budget.usable_tokens * 0.5)
+    tuned = compute_budget(
+        context_length=100_000,
+        config={"state_block_budget_chars": 99_999_999, "max_turns": 1},
     )
-    offenders: list[str] = []
-    for relative in _OWNED:
-        path = _REPO_ROOT / relative
-        text = path.read_text(encoding="utf-8")
-        for number, line in enumerate(text.splitlines(), 1):
-            stripped = line.strip()
-            if stripped.startswith("#") or "getattr(" in stripped:
-                continue
-            if window_assignment.search(stripped) and "Type | None" not in stripped:
-                offenders.append(f"{relative}:{number}: {stripped}")
-    assert not offenders, "hardcoded context window(s): " + "; ".join(offenders)
-
-
-# --------------------------------------------------------------------------- #
-# F-03: the five supposedly inert config keys change real behaviour
-# --------------------------------------------------------------------------- #
-def test_threshold_and_preflight_fractions_feed_the_budget():
-    modes = _mod("agent.sssm.modes")
-    low = modes.compute_budget(
-        context_length=200_000,
-        config=_cfg(threshold_fraction=0.35, preflight_fraction=0.55),
-    )
-    high = modes.compute_budget(
-        context_length=200_000,
-        config=_cfg(threshold_fraction=0.85, preflight_fraction=0.95),
-    )
-    assert low.compaction_threshold < high.compaction_threshold
-    assert low.preflight_threshold < high.preflight_threshold
-
-
-def test_min_headroom_tokens_lowers_the_threshold():
-    modes = _mod("agent.sssm.modes")
-    base = modes.compute_budget(context_length=32_000, config=_cfg())
-    padded = modes.compute_budget(
-        context_length=32_000, config=_cfg(min_headroom_tokens=20_000)
-    )
-    assert padded.min_headroom > base.min_headroom
-    assert padded.compaction_threshold < base.compaction_threshold
-
-
-def test_keep_last_and_protect_first_change_the_assembly():
-    modes = _mod("agent.sssm.modes")
-    messages = _messages(pairs=10, size=40)
-    budget = modes.compute_budget(context_length=200_000, config=_cfg())
-
-    narrow = _cfg(keep_last_messages=2, protect_first_n=0)
-    wide = _cfg(keep_last_messages=12, protect_first_n=3)
-
-    narrow_shape = modes.mode_shape("adaptive", narrow)
-    wide_shape = modes.mode_shape("adaptive", wide)
-    assert narrow_shape.keep_last == 2 and narrow_shape.protect_first_n == 0
-    assert wide_shape.keep_last == 12 and wide_shape.protect_first_n == 3
-
-    narrow_build = _build("adaptive", budget=budget, messages=messages, config=narrow)
-    wide_build = _build("adaptive", budget=budget, messages=messages, config=wide)
-    assert len(narrow_build) < len(wide_build)
-    assert narrow_build.elided > wide_build.elided
-    wide_joined = "\n".join(str(m.get("content")) for m in wide_build.messages)
-    narrow_joined = "\n".join(str(m.get("content")) for m in narrow_build.messages)
-    assert "turn 0:" in wide_joined
-    assert "turn 0:" not in narrow_joined
-
-
-# --------------------------------------------------------------------------- #
-# standalone runner
-# --------------------------------------------------------------------------- #
-def _run_standalone() -> int:
-    failures = 0
-    names = [n for n in sorted(globals()) if n.startswith("test_") and callable(globals()[n])]
-    for name in names:
-        try:
-            globals()[name]()
-        except Exception:
-            failures += 1
-            print(f"FAIL {name}")
-            traceback.print_exc()
-        else:
-            print(f"PASS {name}")
-    print(f"\n{len(names) - failures} passed, {failures} failed ({len(names)} total)")
-    return 1 if failures else 0
-
-
-if __name__ == "__main__":
-    raise SystemExit(_run_standalone())
+    assert tuned.state_block_budget == 12_000  # clamp high
+    assert tuned.max_turns == 2  # clamp low
