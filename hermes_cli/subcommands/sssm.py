@@ -22,7 +22,13 @@ Exit codes (stable, documented in ``--help``):
 * ``3`` integrity failure, degraded store, or a write the backend cannot perform
 
 ``--json`` emits one sorted JSON object; secret-looking keys are redacted in both
-renderings.  This module is standard-library only.
+renderings, and ``export`` redacts the whole bundle (keys and free text) before it
+writes or prints anything.  Import validates the bundle format and refuses a
+degraded (redacted) bundle unless the operator says so explicitly.  Export also
+refuses to write inside this repository tree.
+
+Importing the module is standard-library only; ``agent.redact`` is imported lazily
+on the export path and a local pattern set stands in when it is unavailable.
 """
 
 from __future__ import annotations
@@ -46,6 +52,14 @@ DEFAULT_DATA_DIR = "sssm"
 DEFAULT_DB_FILENAME = "sssm.db"
 DEFAULT_KEEP_VERSIONS = 200
 DEFAULT_ARCHIVE_DAYS = 90
+
+#: Export bundle format this build writes and the newest one it accepts.
+BUNDLE_VERSION = 1
+#: Largest bundle the CLI will read into memory (a hostile file must not OOM us).
+MAX_BUNDLE_BYTES = 64 * 1024 * 1024
+#: Append-only audit trail for explicit task deletion (one JSON object per line).
+DELETION_LOG = "deletions.jsonl"
+_REDACTED = "<redacted>"
 
 _SECRET_KEY_RE = re.compile(
     r"(token|secret|password|passwd|api[_-]?key|apikey|authorization|cookie|credential|private[_-]?key)",
@@ -85,10 +99,15 @@ def _engine_config(home: Path) -> Dict[str, Any]:
         "mode": "adaptive",
         "data_dir": DEFAULT_DATA_DIR,
         "db_filename": DEFAULT_DB_FILENAME,
+        "keep_versions": DEFAULT_KEEP_VERSIONS,
+        "archive_after_days": DEFAULT_ARCHIVE_DAYS,
+        "export_redaction": True,
     }
     try:
+        from agent.sssm.config import DEFAULTS as _DEFAULTS  # type: ignore[import-not-found]
         from agent.sssm.config import load_config  # type: ignore[import-not-found]
 
+        merged.update(dict(_DEFAULTS))
         cfg = load_config(str(home))
         for key in list(merged):
             if hasattr(cfg, key):
@@ -101,6 +120,42 @@ def _engine_config(home: Path) -> Dict[str, Any]:
     return merged
 
 
+def _retention(home: Path) -> Tuple[int, int]:
+    """``(keep_versions, archive_after_days)`` from the existing retention config.
+
+    ``gc`` and the archive step both read the same two keys the engine/store use, so
+    a scheduled run needs no numbers on the command line.  An explicit
+    ``memory.sssm`` value wins even while SSSM is disabled — otherwise turning the
+    subsystem off would silently reset the retention policy.
+    """
+    section = _load_section(home) or {}
+    cfg = _engine_config(home)
+
+    def _pick(key: str, fallback: int) -> int:
+        if isinstance(section, Mapping) and key in section and section[key] is not None:
+            try:
+                return int(section[key])
+            except (TypeError, ValueError):
+                pass
+        try:
+            return int(cfg.get(key) or fallback)
+        except (TypeError, ValueError):
+            return fallback
+
+    return max(50, _pick("keep_versions", DEFAULT_KEEP_VERSIONS)), max(
+        0, _pick("archive_after_days", DEFAULT_ARCHIVE_DAYS)
+    )
+
+
+def _export_redaction_policy(home: Path) -> str:
+    """``"keys+text"`` (default) or ``"keys"`` when ``export_redaction: false``."""
+    raw = _engine_config(home).get("export_redaction", True)
+    if isinstance(raw, str):
+        return "keys" if raw.strip().lower() in {"0", "false", "no", "off", ""} else "keys+text"
+    return "keys+text" if raw else "keys"
+
+
+
 def _db_path(home: Path) -> Path:
     cfg = _engine_config(home)
     data_dir = str(cfg.get("data_dir") or DEFAULT_DATA_DIR)
@@ -108,23 +163,107 @@ def _db_path(home: Path) -> Path:
     return home / data_dir / filename
 
 
+def _repository_root() -> Optional[Path]:
+    """The Hermes source checkout this module belongs to, when it runs from one."""
+    try:
+        root = Path(__file__).resolve().parents[2]
+    except (IndexError, OSError):  # pragma: no cover - frozen/odd layouts
+        return None
+    if (root / "hermes_cli").is_dir() and (root / "agent").is_dir():
+        return root
+    return None
+
+
+def _export_target_refusal(target: Path) -> Optional[str]:
+    """Why writing ``target`` is refused, or ``None`` when the path is acceptable.
+
+    An exported bundle is operator data, never a repository artefact: writing it into
+    the checkout makes it look like a source change and can commit task state (or the
+    redacted copy of it) to git.
+    """
+    root = _repository_root()
+    if root is None:
+        return None
+    try:
+        resolved = target.expanduser().resolve()
+    except OSError:  # pragma: no cover - unresolvable path, let the write fail normally
+        return None
+    try:
+        resolved.relative_to(root)
+    except ValueError:
+        return None
+    return (
+        f"refusing to write the export inside the source tree ({root}); "
+        "choose a path outside the checkout"
+    )
+
+
+
 # ---------------------------------------------------------------------------
 # Redaction / output
 # ---------------------------------------------------------------------------
 
 
-def _redact(value: Any) -> Any:
+def _redact_text(text: str) -> str:
+    """Redact secrets inside one string: repository utility first, local patterns after.
+
+    ``agent/redact.py`` is the repository's redaction utility.  It is imported lazily
+    (this module must stay importable on a host where the agent package is absent) and
+    ``force=True`` is used because an export is a hard egress boundary — the
+    ``security.redact_secrets`` preference must not turn it off.
+    """
+    if not text:
+        return text
+    out = text
+    try:
+        from agent.redact import redact_sensitive_text  # type: ignore[import-not-found]
+
+        redacted = redact_sensitive_text(text, force=True)
+        if isinstance(redacted, str):
+            out = redacted
+    except Exception:  # noqa: BLE001 - the local pattern set below still runs
+        pass
+    # Defence in depth: the repository pass is prose-aware and deliberately conservative,
+    # so an explicit ``password=<value>`` inside a sentence still gets the local pass.
+    out = _SECRET_TEXT_RE.sub(lambda m: f"{m.group(1)}{m.group(2)}{_REDACTED}", out)
+    return _BEARER_RE.sub(lambda m: f"{m.group(1)} {_REDACTED}", out)
+
+
+def _redact(value: Any, *, text: bool = True) -> Any:
     if isinstance(value, Mapping):
         return {
-            str(key): ("<redacted>" if _SECRET_KEY_RE.search(str(key)) else _redact(item))
+            str(key): (_REDACTED if _SECRET_KEY_RE.search(str(key)) else _redact(item, text=text))
             for key, item in value.items()
         }
     if isinstance(value, (list, tuple)):
-        return [_redact(item) for item in value]
+        return [_redact(item, text=text) for item in value]
     if isinstance(value, str):
-        out = _SECRET_TEXT_RE.sub(lambda m: f"{m.group(1)}{m.group(2)}<redacted>", value)
-        return _BEARER_RE.sub(lambda m: f"{m.group(1)} <redacted>", out)
+        return _redact_text(value) if text else value
     return value
+
+
+def _redact_bundle(bundle: Mapping[str, Any], *, policy: str = "keys+text") -> Dict[str, Any]:
+    """Redact an export bundle without changing its shape.
+
+    Payload hashes are computed over the *unredacted* payload, so a redacted bundle
+    drops them and is marked ``redacted: true``: import then treats it as a degraded
+    handoff instead of pretending the chain still verifies.
+    """
+    cleaned = _redact(dict(bundle), text=(policy != "keys"))
+    if not isinstance(cleaned, dict):
+        return dict(bundle)
+    if json.dumps(cleaned, sort_keys=True, default=str) == json.dumps(dict(bundle), sort_keys=True, default=str):
+        # Nothing was secret: keep the hashes so the bundle still verifies on import.
+        return dict(bundle)
+    cleaned["redacted"] = True
+    cleaned["redaction"] = policy
+    for entry in cleaned.get("versions") or []:
+        if isinstance(entry, dict):
+            entry.pop("payload_hash", None)
+            entry.pop("parent_hash", None)
+            entry["redacted"] = True
+    return cleaned
+
 
 
 def _emit_json(payload: Any) -> None:
@@ -623,10 +762,15 @@ def _cmd_export(args: argparse.Namespace) -> int:
             for e in (bundle_evidence(current) if current else [])
         ],
     }
-    text = json.dumps(bundle, indent=2, sort_keys=True, default=str)
+    text_bundle = _redact_bundle(bundle, policy=_export_redaction_policy(home))
+    text = json.dumps(text_bundle, indent=2, sort_keys=True, default=str)
     out = str(getattr(args, "out", "") or "").strip()
     if out:
         target = Path(out).expanduser()
+        refusal = _export_target_refusal(target)
+        if refusal:
+            print(refusal, file=sys.stderr)
+            return EXIT_USAGE
         try:
             target.parent.mkdir(parents=True, exist_ok=True)
             target.write_text(text + "\n", encoding="utf-8")
@@ -634,12 +778,13 @@ def _cmd_export(args: argparse.Namespace) -> int:
             print(f"cannot write {target}: {exc}", file=sys.stderr)
             return EXIT_USAGE
         if getattr(args, "json", False):
-            _emit_json({"ok": True, "path": str(target), "bytes": len(text), "versions": len(versions)})
+            _emit_json({"ok": True, "path": str(target), "bytes": len(text), "versions": len(versions),
+                        "redacted": bool(text_bundle.get("redacted"))})
         else:
             print(f"exported {task_id} ({len(versions)} versions) -> {target}")
         return EXIT_OK
     if getattr(args, "json", False):
-        _emit_json(bundle)
+        _emit_json(text_bundle)
     else:
         print(text)
     return EXIT_OK
@@ -656,26 +801,124 @@ def _utc_now() -> str:
     return datetime.now(timezone.utc).replace(microsecond=0).isoformat().replace("+00:00", "Z")
 
 
+def _state_schema_version() -> int:
+    """``agent.sssm.schema.STATE_FORMAT_VERSION`` when importable, else this build's 1."""
+    try:
+        from agent.sssm.schema import STATE_FORMAT_VERSION  # type: ignore[import-not-found]
+
+        return int(STATE_FORMAT_VERSION)
+    except Exception:
+        return 1
+
+
+def _validate_bundle(bundle: Any) -> Tuple[Optional[Dict[str, Any]], Optional[str]]:
+    """Return ``(bundle, None)`` when the file is a usable bundle, else ``(None, why)``.
+
+    Validation runs *before* anything is written, so an invalid or truncated file can
+    never replace the last-known-good state.  It is deliberately structural (versions,
+    schema, task identity) rather than a hash check: hashes only exist on an
+    unredacted export, and the manager re-verifies them on import anyway.
+    """
+    if not isinstance(bundle, Mapping):
+        return None, "bundle is not a JSON object"
+    raw_version = bundle.get("bundle_version", bundle.get("schema_version"))
+    if raw_version is None:
+        return None, "bundle has no bundle_version (not a `hermes sssm export` file?)"
+    try:
+        version = int(raw_version)
+    except (TypeError, ValueError):
+        return None, f"bundle_version={raw_version!r} is not an integer"
+    if version < 1:
+        return None, f"bundle_version={version} is not valid"
+    if version > BUNDLE_VERSION:
+        return None, (
+            f"bundle_version={version} is newer than this build supports ({BUNDLE_VERSION}); "
+            "upgrade Hermes before importing it"
+        )
+
+    state = bundle.get("state")
+    if not isinstance(state, Mapping):
+        state = bundle.get("payload")
+    if not isinstance(state, Mapping):
+        return None, "bundle has no state/payload object"
+
+    raw_task = bundle.get("task")
+    task: Mapping[str, Any] = raw_task if isinstance(raw_task, Mapping) else {}
+    task_id = str(task.get("task_id") or bundle.get("task_id") or state.get("task_id") or "").strip()
+    if not task_id:
+        return None, "bundle has no task_id"
+
+    state_version = state.get("schema_version", state.get("format_version"))
+    if state_version is not None:
+        try:
+            state_number = int(state_version)
+        except (TypeError, ValueError):
+            return None, f"state schema_version={state_version!r} is not an integer"
+        supported = _state_schema_version()
+        if state_number > supported:
+            return None, (
+                f"state schema_version={state_number} is newer than this build supports "
+                f"({supported}); refusing a partial read"
+            )
+
+    versions = bundle.get("versions")
+    if versions is not None:
+        if not isinstance(versions, list):
+            return None, "versions is not a list"
+        previous = 0
+        for entry in versions:
+            if not isinstance(entry, Mapping):
+                return None, "versions contains a non-object entry"
+            raw_number = entry.get("version")
+            try:
+                number = int(raw_number) if raw_number is not None else 0
+            except (TypeError, ValueError):
+                number = 0
+            if number < 1:
+                return None, "a versions entry has no integer version"
+            if number <= previous:
+                return None, f"versions are not strictly increasing (v{previous} then v{number})"
+            previous = number
+            payload = entry.get("payload")
+            if payload is not None and not isinstance(payload, Mapping):
+                return None, f"v{number} payload is not an object"
+    return dict(bundle), None
+
+
 def _cmd_import(args: argparse.Namespace) -> int:
     path = Path(str(getattr(args, "path", "") or "")).expanduser()
     if not path.is_file():
         print(f"bundle not found: {path}", file=sys.stderr)
         return EXIT_NOT_FOUND
     try:
+        if path.stat().st_size > MAX_BUNDLE_BYTES:
+            print(f"bundle is larger than {MAX_BUNDLE_BYTES} bytes; refusing to read it", file=sys.stderr)
+            return EXIT_INTEGRITY
         bundle = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, ValueError) as exc:
         print(f"bundle is not valid JSON: {exc}", file=sys.stderr)
         return EXIT_INTEGRITY
-    if not isinstance(bundle, Mapping) or not (bundle.get("state") or bundle.get("task")):
-        print("bundle has no state/task payload", file=sys.stderr)
-        return EXIT_USAGE
+    bundle, problem = _validate_bundle(bundle)
+    if problem or bundle is None:
+        print(f"invalid bundle, nothing written: {problem}", file=sys.stderr)
+        return EXIT_INTEGRITY
+    if bundle.get("redacted") and not getattr(args, "accept_redacted", False):
+        print(
+            "bundle is redacted (secrets replaced by placeholders); importing it would "
+            "replace the live state with a degraded copy. Re-export without redaction or "
+            "pass --accept-redacted on purpose.",
+            file=sys.stderr,
+        )
+        return EXIT_INTEGRITY
     if getattr(args, "dry_run", False):
         raw_task = bundle.get("task")
         task: Mapping[str, Any] = raw_task if isinstance(raw_task, Mapping) else {}
         result = {
             "ok": True,
             "dry_run": True,
-            "task_id": task.get("task_id"),
+            "task_id": task.get("task_id") or bundle.get("task_id"),
+            "bundle_version": bundle.get("bundle_version", bundle.get("schema_version")),
+            "redacted": bool(bundle.get("redacted")),
             "versions": len(bundle.get("versions") or []),
             "would_replace": bool(getattr(args, "replace", False)),
         }
@@ -851,66 +1094,327 @@ def _cmd_compact(args: argparse.Namespace) -> int:
     return EXIT_OK if ok else EXIT_INTEGRITY
 
 
-def _cmd_gc(args: argparse.Namespace) -> int:
+# ---------------------------------------------------------------------------
+# Retention: gc, archive, delete
+# ---------------------------------------------------------------------------
+
+
+def _db_write(home: Path, operation: Callable[[sqlite3.Connection], Any]) -> Any:
+    """Run one ``BEGIN IMMEDIATE`` transaction on ``sssm.db``.
+
+    The CLI is a separate process from the agent, so it takes the same write lock the
+    store takes instead of touching rows behind the writer thread's back.
+    """
+    conn = sqlite3.connect(str(_db_path(home)), timeout=5.0, isolation_level=None)
+    try:
+        conn.execute("PRAGMA busy_timeout=5000")
+        conn.execute("PRAGMA foreign_keys=ON")
+        conn.execute("BEGIN IMMEDIATE")
+        try:
+            changed = operation(conn)
+            conn.execute("COMMIT")
+        except BaseException:
+            conn.execute("ROLLBACK")
+            raise
+        return changed
+    finally:
+        conn.close()
+
+
+_TASK_SCOPED_TABLES = (
+    "sssm_versions",
+    "sssm_requirements",
+    "sssm_claims",
+    "sssm_decisions",
+    "sssm_actions",
+    "sssm_artifacts",
+    "sssm_evidence",
+    "sssm_links",
+    "sssm_conflicts",
+    "sssm_mode_state",
+)
+
+
+def _archive_task(home: Path, task_id: str) -> bool:
+    """Mark a task archived (the only status explicit deletion accepts)."""
+    stamp = _utc_now()
+    changed = _db_write(
+        home,
+        lambda conn: conn.execute(
+            "UPDATE sssm_tasks SET status = 'archived', updated_at = ? "
+            "WHERE task_id = ? AND status <> 'archived'",
+            (stamp, task_id),
+        ).rowcount,
+    )
+    return int(changed or 0) > 0
+
+
+def _delete_task(home: Path, task_id: str) -> Dict[str, int]:
+    """Delete an archived task and its rows; returns the per-table row counts."""
+
+    def _op(conn: sqlite3.Connection) -> Dict[str, int]:
+        removed: Dict[str, int] = {}
+        for table in _TASK_SCOPED_TABLES:
+            try:
+                removed[table] = int(
+                    conn.execute(f"DELETE FROM {table} WHERE task_id = ?", (task_id,)).rowcount or 0
+                )
+            except sqlite3.Error:
+                removed[table] = 0
+        removed["sssm_tasks"] = int(
+            conn.execute("DELETE FROM sssm_tasks WHERE task_id = ?", (task_id,)).rowcount or 0
+        )
+        return removed
+
+    result = _db_write(home, _op)
+    return dict(result) if isinstance(result, Mapping) else {}
+
+
+def _deletion_log_path(home: Path) -> Path:
+    return home / DEFAULT_DATA_DIR / DELETION_LOG
+
+
+def _log_deletion(home: Path, record: Mapping[str, Any]) -> Path:
+    """Append one JSON object to the deletion audit trail, flushed to disk."""
+    path = _deletion_log_path(home)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with open(path, "a", encoding="utf-8", newline="\n") as fh:
+        fh.write(json.dumps(dict(record), sort_keys=True, default=str) + "\n")
+        fh.flush()
+        os.fsync(fh.fileno())
+    return path
+
+
+def _older_than(stamp: Any, days: int) -> bool:
+    if days <= 0:
+        return False
+    text = str(stamp or "").strip()
+    if not text:
+        return False
+    try:
+        from datetime import datetime, timezone
+
+        parsed = datetime.fromisoformat(text.replace("Z", "+00:00"))
+        if parsed.tzinfo is None:
+            parsed = parsed.replace(tzinfo=timezone.utc)
+        return (datetime.now(timezone.utc) - parsed).total_seconds() > days * 86400
+    except (TypeError, ValueError):
+        return False
+
+
+def _cmd_archive(args: argparse.Namespace) -> int:
     home = _hermes_home()
-    keep = max(50, int(getattr(args, "keep", DEFAULT_KEEP_VERSIONS) or DEFAULT_KEEP_VERSIONS))
-    days = max(0, int(getattr(args, "days", DEFAULT_ARCHIVE_DAYS) or 0))
     store = ReadOnlyStore(_db_path(home))
     if not store.available:
         print("no SSSM state yet", file=sys.stderr)
         return EXIT_NOT_FOUND
-    plan: List[Dict[str, Any]] = []
-    for task_id in store.task_ids():
+    task = _resolve_task(store, getattr(args, "task", None))
+    if task is None:
+        print(f"task not found: {getattr(args, 'task', '')!r}", file=sys.stderr)
+        return EXIT_NOT_FOUND
+    task_id = str(task.get("task_id"))
+    already = str(task.get("status") or "") == "archived"
+    changed = False if already else _archive_task(home, task_id)
+    if changed:
+        _log_deletion(
+            home,
+            {
+                "at": _utc_now(),
+                "action": "archive",
+                "actor": "cli",
+                "task_id": task_id,
+                "versions": len(store.list_versions(task_id, limit=1_000_000)),
+                "db": str(_db_path(home)),
+            },
+        )
+    payload = {
+        "ok": True,
+        "task_id": task_id,
+        "status": "archived",
+        "changed": changed,
+        "already_archived": already,
+        "audit_log": str(_deletion_log_path(home)) if changed else None,
+    }
+    if getattr(args, "json", False):
+        _emit_json(payload)
+    else:
+        print(
+            f"{task_id}: already archived"
+            if already
+            else f"{task_id}: archived (deletion is now allowed: `hermes sssm delete {task_id} --yes`)"
+        )
+    return EXIT_OK
+
+
+def _cmd_delete(args: argparse.Namespace) -> int:
+    home = _hermes_home()
+    store = ReadOnlyStore(_db_path(home))
+    if not store.available:
+        print("no SSSM state yet", file=sys.stderr)
+        return EXIT_NOT_FOUND
+    task = _resolve_task(store, getattr(args, "task", None))
+    if task is None:
+        print(f"task not found: {getattr(args, 'task', '')!r}", file=sys.stderr)
+        return EXIT_NOT_FOUND
+    task_id = str(task.get("task_id"))
+    status = str(task.get("status") or "")
+    if status != "archived":
+        print(
+            f"refusing to delete task {task_id}: status is {status!r}, and only archived "
+            f"tasks may be deleted — run `hermes sssm archive {task_id}` first",
+            file=sys.stderr,
+        )
+        return EXIT_INTEGRITY
+    versions = store.list_versions(task_id, limit=1_000_000)
+    if not getattr(args, "yes", False):
+        print(
+            f"would delete archived task {task_id} ({len(versions)} version rows); "
+            "re-run with --yes to confirm",
+            file=sys.stderr,
+        )
+        return EXIT_USAGE
+    removed = _delete_task(home, task_id)
+    record = {
+        "at": _utc_now(),
+        "action": "delete",
+        "actor": "cli",
+        "task_id": task_id,
+        "status_before": status,
+        "versions": len(versions),
+        "removed": removed,
+        "db": str(_db_path(home)),
+    }
+    log_path = _log_deletion(home, record)
+    payload = {"ok": True, "task_id": task_id, "deleted": True, "removed": removed,
+               "audit_log": str(log_path)}
+    if getattr(args, "json", False):
+        _emit_json(payload)
+    else:
+        print(f"deleted archived task {task_id} ({len(versions)} versions); logged to {log_path}")
+    return EXIT_OK
+
+
+def run_gc(
+    home: Path,
+    *,
+    keep: Optional[int] = None,
+    days: Optional[int] = None,
+    dry_run: bool = False,
+) -> Dict[str, Any]:
+    """Apply the configured retention policy.  Reused by the CLI and by schedulers.
+
+    ``keep``/``days`` default to ``memory.sssm.keep_versions`` and
+    ``memory.sssm.archive_after_days``, so an unattended run needs no numbers.
+    """
+    keep_cfg, days_cfg = _retention(home)
+    keep_value = max(50, int(keep if keep is not None else keep_cfg))
+    days_value = max(0, int(days if days is not None else days_cfg))
+    store = ReadOnlyStore(_db_path(home))
+    result: Dict[str, Any] = {
+        "ok": False,
+        "dry_run": bool(dry_run),
+        "keep": keep_value,
+        "days": days_value,
+        "plan": [],
+        "archive": [],
+        "pruned": 0,
+        "archived": 0,
+        "wrote": False,
+    }
+    if not store.available:
+        result["error"] = "no SSSM state yet"
+        return result
+
+    for row in store.list_tasks(limit=1_000_000):
+        task_id = str(row.get("task_id"))
         versions = store.list_versions(task_id, limit=1_000_000)
-        if len(versions) > keep:
-            plan.append({"task_id": task_id, "versions": len(versions), "prunable": len(versions) - keep})
-    writable = _has_package("agent.sssm.store")
-    if getattr(args, "dry_run", False) or not writable:
-        note = None if writable else "agent.sssm.store is not installed here: dry run only"
-        if getattr(args, "json", False):
-            _emit_json(
-                {
-                    "ok": True,
-                    "dry_run": True,
-                    "keep": keep,
-                    "days": days,
-                    "plan": plan,
-                    "wrote": False,
-                    "note": note,
-                }
+        if len(versions) > keep_value:
+            result["plan"].append(
+                {"task_id": task_id, "versions": len(versions), "prunable": len(versions) - keep_value}
             )
-        else:
-            print(f"gc plan (keep={keep} versions, archive_after={days}d) — dry run, nothing deleted")
-            for item in plan:
-                print(f"  {item['task_id']}: {item['versions']} versions, {item['prunable']} prunable")
-            if not plan:
-                print("  nothing to prune")
-            if note:
-                print(f"  note: {note}")
-        return EXIT_OK
+        if days_value and str(row.get("status") or "") != "archived" and _older_than(row.get("updated_at"), days_value):
+            result["archive"].append({"task_id": task_id, "updated_at": row.get("updated_at")})
+
+    result["ok"] = True
+    if dry_run:
+        return result
+    if not _has_package("agent.sssm.store"):
+        result["note"] = "agent.sssm.store is not installed here: dry run only"
+        result["dry_run"] = True
+        return result
+
     manager, backend_store = _open_manager(home)
     if backend_store is None:
-        print("SSSM store present but could not be opened (degraded)", file=sys.stderr)
-        return EXIT_INTEGRITY
+        result["ok"] = False
+        result["error"] = "SSSM store present but could not be opened (degraded)"
+        return result
+
     pruned = 0
     try:
-        if hasattr(backend_store, "gc"):
-            result = backend_store.gc(keep=keep, days=days)
-            pruned = int(result) if isinstance(result, int) else len(plan)
-        else:
-            for item in plan:
-                if hasattr(backend_store, "prune_versions"):
-                    pruned += int(backend_store.prune_versions(item["task_id"], keep=keep) or 0)
-            if hasattr(backend_store, "archive_old"):
-                pruned += int(backend_store.archive_old(days=days) or 0)
-    except Exception as exc:  # noqa: BLE001
-        print(f"gc failed: {exc}", file=sys.stderr)
+        for item in result["plan"]:
+            if hasattr(backend_store, "prune_versions"):
+                pruned += int(backend_store.prune_versions(item["task_id"], keep=keep_value) or 0)
+    except Exception as exc:  # noqa: BLE001 - surface, never traceback at a CLI
+        result["ok"] = False
+        result["error"] = f"prune failed: {exc}"
+        return result
+
+    archived = 0
+    for item in result["archive"]:
+        try:
+            if _archive_task(home, item["task_id"]):
+                archived += 1
+                _log_deletion(
+                    home,
+                    {
+                        "at": _utc_now(),
+                        "action": "archive",
+                        "actor": "gc",
+                        "task_id": item["task_id"],
+                        "days": days_value,
+                        "db": str(_db_path(home)),
+                    },
+                )
+        except sqlite3.Error as exc:
+            result.setdefault("warnings", []).append(f"{item['task_id']}: {exc}")
+
+    result.update(wrote=True, pruned=pruned, archived=archived)
+    return result
+
+
+def _cmd_gc(args: argparse.Namespace) -> int:
+    home = _hermes_home()
+    result = run_gc(
+        home,
+        keep=getattr(args, "keep", None),
+        days=getattr(args, "days", None),
+        dry_run=bool(getattr(args, "dry_run", False)),
+    )
+    if not result.get("ok"):
+        if result.get("error") == "no SSSM state yet":
+            print("no SSSM state yet", file=sys.stderr)
+            return EXIT_NOT_FOUND
+        print(str(result.get("error") or "gc failed"), file=sys.stderr)
         return EXIT_INTEGRITY
     if getattr(args, "json", False):
-        _emit_json({"ok": True, "dry_run": False, "keep": keep, "days": days, "pruned": pruned})
+        _emit_json(result)
     else:
-        print(f"gc done: {pruned} version(s) pruned, archive_after={days}d")
+        print(
+            f"gc plan (keep={result['keep']} versions, archive_after={result['days']}d)"
+            + (" — dry run, nothing deleted" if result["dry_run"] else "")
+        )
+        for item in result["plan"]:
+            print(f"  {item['task_id']}: {item['versions']} versions, {item['prunable']} prunable")
+        for item in result["archive"]:
+            print(f"  {item['task_id']}: stale since {str(item.get('updated_at'))[:19]} -> archived")
+        if not result["plan"] and not result["archive"]:
+            print("  nothing to prune")
+        if result.get("note"):
+            print(f"  note: {result['note']}")
+        if result.get("wrote"):
+            print(f"gc done: {result['pruned']} version(s) pruned, {result['archived']} task(s) archived")
     return EXIT_OK
+
 
 
 # -- enable / disable (config.yaml, minimal and surgical) --------------------
@@ -1050,6 +1554,8 @@ _HANDLERS: Dict[str, Callable[[argparse.Namespace], int]] = {
     "verify": _cmd_verify,
     "compact": _cmd_compact,
     "gc": _cmd_gc,
+    "archive": _cmd_archive,
+    "delete": _cmd_delete,
     "enable": _cmd_enable,
     "disable": _cmd_disable,
 }
@@ -1113,7 +1619,8 @@ def _configure_sssm_parser(parser: argparse.ArgumentParser, handler: Callable) -
 
     export = sub.add_parser("export", help="Export a task bundle as JSON")
     export.add_argument("task", nargs="?", default=None, help="Task id or unique prefix (default: latest)")
-    export.add_argument("--out", default="", metavar="PATH", help="Write the bundle to PATH (default: stdout)")
+    export.add_argument("--out", default="", metavar="PATH",
+                        help="Write the bundle to PATH outside this checkout (default: stdout)")
     _add_json(export)
     export.set_defaults(func=handler)
 
@@ -1121,6 +1628,8 @@ def _configure_sssm_parser(parser: argparse.ArgumentParser, handler: Callable) -
     import_cmd.add_argument("path", help="Bundle JSON written by `hermes sssm export`")
     import_cmd.add_argument("--replace", action="store_true", help="Replace the task's state instead of merging")
     import_cmd.add_argument("--dry-run", action="store_true", help="Validate only, write nothing")
+    import_cmd.add_argument("--accept-redacted", action="store_true",
+                            help="Allow a redacted bundle (secrets replaced by placeholders)")
     _add_json(import_cmd)
     import_cmd.set_defaults(func=handler)
 
@@ -1142,12 +1651,25 @@ def _configure_sssm_parser(parser: argparse.ArgumentParser, handler: Callable) -
         _add_json(toggle)
         toggle.set_defaults(func=handler)
 
-    gc = sub.add_parser("gc", help="Prune old versions / archive stale tasks")
-    gc.add_argument("--keep", type=int, default=DEFAULT_KEEP_VERSIONS, help="Versions to keep (min 50)")
-    gc.add_argument("--days", type=int, default=DEFAULT_ARCHIVE_DAYS, help="Archive tasks older than N days")
+    gc = sub.add_parser("gc", help="Apply the configured retention policy (prune + archive)")
+    gc.add_argument("--keep", type=int, default=None,
+                    help="Versions to keep (default: memory.sssm.keep_versions, min 50)")
+    gc.add_argument("--days", type=int, default=None,
+                    help="Archive tasks older than N days (default: memory.sssm.archive_after_days)")
     gc.add_argument("--dry-run", action="store_true", help="Show the plan, delete nothing")
     _add_json(gc)
     gc.set_defaults(func=handler)
+
+    archive = sub.add_parser("archive", help="Mark a task archived (required before delete)")
+    archive.add_argument("task", nargs="?", default=None, help="Task id or unique prefix (default: latest)")
+    _add_json(archive)
+    archive.set_defaults(func=handler)
+
+    delete = sub.add_parser("delete", help="Delete an ARCHIVED task and log the deletion")
+    delete.add_argument("task", nargs="?", default=None, help="Task id or unique prefix")
+    delete.add_argument("--yes", action="store_true", help="Confirm the deletion")
+    _add_json(delete)
+    delete.set_defaults(func=handler)
 
     parser.set_defaults(func=handler)
 

@@ -36,10 +36,16 @@ MODES: tuple[str, ...] = (
     "hybrid",
 )
 
+#: Enablement is staged in exactly one place: R7 flips this constant to ``True``
+#: after the live verification pass, which makes the shipped default match the
+#: finished feature without touching ``DEFAULTS`` or any code path.  Until then it
+#: stays ``False`` so a fresh checkout changes no prompt bytes and creates no DB.
+SSSM_ENABLED_STAGED_DEFAULT: bool = False
+
 #: Safe defaults.  ``enabled`` is False so a fresh checkout changes no prompt
 #: bytes and creates no database until the user opts in.
 DEFAULTS: dict[str, Any] = {
-    "enabled": False,
+    "enabled": SSSM_ENABLED_STAGED_DEFAULT,
     "mode": "adaptive",
     "data_dir": "sssm",
     "db_filename": "sssm.db",
@@ -72,6 +78,9 @@ DEFAULTS: dict[str, Any] = {
     "selective_read_window_chars": 6000,
     "retrieval_expand_rounds": 3,
     # integration
+    #: Redact secrets in `hermes sssm export` output (keys always; this also
+    #: runs the free-text pass).  False = key-name redaction only.
+    "export_redaction": True,
     "mirror_to_memory_store": True,
     "mirror_scope": "task",
     "handoff_max_bytes": 32768,
@@ -83,6 +92,7 @@ BOOL_KEYS: tuple[str, ...] = (
     "enabled",
     "verify_on_read",
     "verify_on_write",
+    "export_redaction",
     "mirror_to_memory_store",
     "debug",
 )
@@ -173,6 +183,7 @@ class SSSMConfig:
     selective_read_window_chars: int
     retrieval_expand_rounds: int
     # integration
+    export_redaction: bool
     mirror_to_memory_store: bool
     mirror_scope: str
     handoff_max_bytes: int

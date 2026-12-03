@@ -13,7 +13,8 @@ superset check can prove that nothing which existed has disappeared:
   7. plugins            discovered plugin names + every hook name plugins.py dispatches
   8. memory_providers   providers under plugins/memory/ (bundled + user + entry points)
   9. state_db           state.db table + column names, read from a .backup copy
- 10. pytest_nodes       pytest node ids via --collect-only (opt-in; it is slow)
+ 10. sssm               memory.sssm keys, `hermes sssm` subcommands + the `sssm` tool
+ 11. pytest_nodes       pytest node ids via --collect-only (opt-in; it is slow)
 
 Design rules (the "preservation contract"):
 
@@ -180,6 +181,16 @@ def collect_config_keys(sec: Section, ctx: "Context") -> None:
     for key, value in _flatten_defaults(DEFAULT_CONFIG):
         sec.add(f"config:{key}")
         defaults[key] = _json_scalar(value)
+    # `memory.sssm` is documented and read from config.yaml but is NOT in DEFAULT_CONFIG
+    # (it is default-off), so it is flattened from its own public defaults block.
+    try:
+        from agent.sssm.config import DEFAULTS as _SSSM_DEFAULTS  # noqa: PLC0415
+
+        for key in sorted(_SSSM_DEFAULTS):
+            sec.add(f"config:memory.sssm.{key}")
+            defaults[f"memory.sssm.{key}"] = _json_scalar(_SSSM_DEFAULTS[key])
+    except Exception as exc:  # health: allow BLE001 -- best-effort section; record the error and keep inventorying
+        sec.meta["sssm_error"] = _err(exc)
     sec.meta["defaults"] = defaults
 
 
@@ -431,7 +442,53 @@ def collect_pytest_nodes(sec: Section, ctx: "Context") -> None:
 
 
 # --------------------------------------------------------------------------------------
-# orchestration
+# 10. SSSM surface (memory.sssm keys, `hermes sssm` subcommands, the `sssm` tool)
+# --------------------------------------------------------------------------------------
+
+
+def collect_sssm(sec: Section, ctx: "Context") -> None:
+    """SSSM's own inventory: it lives outside DEFAULT_CONFIG and the tool registry.
+
+    The keys come from ``agent.sssm.config.DEFAULTS`` (the public defaults block), the
+    subcommands from the real ``build_sssm_parser`` (so a deleted subcommand moves the
+    gate), and the tool from ``agent.sssm.engine.TOOL_SCHEMA`` (the engine exposes it
+    per-agent, so the global tool registry never sees it).
+    """
+    from agent.sssm.config import DEFAULTS as _SSSM_DEFAULTS  # noqa: PLC0415
+
+    defaults: Dict[str, Any] = {}
+    for key in sorted(_SSSM_DEFAULTS):
+        sec.add(f"config:memory.sssm.{key}")
+        defaults[f"memory.sssm.{key}"] = _json_scalar(_SSSM_DEFAULTS[key])
+    sec.meta["defaults"] = defaults
+
+    from hermes_cli.subcommands.sssm import build_sssm_parser  # noqa: PLC0415
+
+    parser = argparse.ArgumentParser(prog="hermes")
+    subparsers = parser.add_subparsers(dest="command")
+    build_sssm_parser(subparsers)
+    sssm_parser = subparsers.choices.get("sssm") if hasattr(subparsers, "choices") else None
+    if sssm_parser is None:
+        sec.error = "build_sssm_parser did not register an `sssm` subparser"
+        return
+    _walk_parser(sssm_parser, "hermes sssm", sec)
+
+    try:
+        from agent.sssm.engine import TOOL_SCHEMA  # noqa: PLC0415
+
+        function = TOOL_SCHEMA.get("function") if isinstance(TOOL_SCHEMA, dict) else None
+        name = str((function or {}).get("name") or "").strip()
+        if name:
+            sec.add(f"tool:{name}")
+            params = ((function or {}).get("parameters") or {}).get("properties") or {}
+            for param in sorted(params):
+                sec.add(f"tool-param:{name}.{param}")
+    except Exception as exc:  # health: allow BLE001 -- best-effort section; record the error and keep inventorying
+        sec.meta["tool_error"] = _err(exc)
+
+
+# --------------------------------------------------------------------------------------
+# orchestrations
 # --------------------------------------------------------------------------------------
 
 
@@ -453,6 +510,7 @@ SECTIONS: List[Tuple[str, Any]] = [
     ("plugins", collect_plugins),
     ("memory_providers", collect_memory_providers),
     ("state_db", collect_state_db),
+    ("sssm", collect_sssm),
     ("pytest_nodes", collect_pytest_nodes),
 ]
 
@@ -488,6 +546,45 @@ def build_inventory(ctx: Context) -> Dict[str, Any]:
     return out
 
 
+def _merge_inventory(previous: Dict[str, Any], current: Dict[str, Any]) -> Dict[str, Any]:
+    """Union a fresh run into a previous inventory without ever dropping an item.
+
+    A section that errored or was skipped in this run (a host missing one optional
+    dependency) keeps the previous body verbatim; every other section is the union of
+    old and new items.  This is what makes a baseline refresh safe on a partial
+    install: the gate can only grow.
+    """
+    merged = dict(current)
+    old_sections = previous.get("sections") or {}
+    new_sections = dict(current.get("sections") or {})
+    carried: List[str] = []
+    for name, old_body in old_sections.items():
+        if not isinstance(old_body, dict):
+            continue
+        new_body = new_sections.get(name)
+        if not isinstance(new_body, dict) or new_body.get("error") or new_body.get("skipped"):
+            new_sections[name] = old_body
+            carried.append(name)
+            continue
+        items = sorted(set(old_body.get("items") or []) | set(new_body.get("items") or []))
+        new_body = dict(new_body, items=items, count=len(items))
+        new_sections[name] = new_body
+    merged["sections"] = new_sections
+    merged["errors"] = {
+        name: body["error"] for name, body in new_sections.items() if isinstance(body, dict) and body.get("error")
+    }
+    merged["totals"] = {
+        name: body["count"]
+        for name, body in new_sections.items()
+        if isinstance(body, dict) and not body.get("skipped") and not body.get("error")
+    }
+    merged["merged_from"] = {
+        "previous_generated_at_utc": previous.get("generated_at_utc"),
+        "sections_carried_forward": sorted(carried),
+    }
+    return merged
+
+
 def _write_json(path: Path, data: Dict[str, Any]) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_suffix(path.suffix + ".tmp")
@@ -521,6 +618,11 @@ def main(argv: List[str] | None = None) -> int:
     ap.set_defaults(with_pytest=False)
     ap.add_argument("--pytest-timeout", type=int, default=600, help="Seconds allowed for pytest --collect-only")
     ap.add_argument("--quiet", action="store_true", help="Suppress the per-section progress lines")
+    ap.add_argument(
+        "--merge",
+        action="store_true",
+        help="Union into the existing --out file instead of replacing it (keeps sections this host cannot measure)",
+    )
     args = ap.parse_args(argv)
 
     if args.hermes_home:
@@ -541,6 +643,14 @@ def main(argv: List[str] | None = None) -> int:
     data = build_inventory(ctx)
 
     out_path = Path(args.out).expanduser().resolve()
+    if args.merge and out_path.is_file():
+        try:
+            previous = json.loads(out_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError) as exc:
+            print(f"[capability_inventory] --merge ignored, previous baseline unreadable: {exc}", file=sys.stderr)
+            previous = None
+        if isinstance(previous, dict):
+            data = _merge_inventory(previous, data)
     _write_json(out_path, data)
 
     totals = data.get("totals", {})

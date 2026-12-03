@@ -123,12 +123,19 @@ build_sssm_parser(subparsers)
 `build_sssm_parser(subparsers)` defaults its handler to `run_sssm_command`; no
 `cmd_sssm` shim was needed. Verified by building a parser over a bare
 `argparse` subparsers group: `sssm` is registered with
-`compact, disable, enable, export, gc, history, import, show, status, tasks,
-verify`, and `sssm status --json` parses to
+`archive, compact, delete, disable, enable, export, gc, history, import, show, status,
+tasks, verify`, and `sssm status --json` parses to
 `{'command': 'sssm', 'sssm_command': 'status', 'func': run_sssm_command, 'json': True}`.
 
-Exit codes: `0` ok, `1` task/version/file not found, `2` usage, `3` integrity
-failure or a write the installed backend cannot perform.
+Exit codes: `0` ok, `1` task/version/file not found, `2` usage (including an export
+`--out` inside this checkout), `3` integrity failure or a write the installed backend
+cannot perform.
+
+`export` redacts the bundle (secret-looking keys, then free text through
+`agent/redact.py`) before printing or writing it, and refuses any path inside the source
+tree. A bundle that was actually redacted says so and drops its payload hashes, so
+`import` refuses it unless `--accept-redacted` is passed; `import` also validates the
+bundle format and never replaces the stored state with an invalid file.
 
 ---
 
