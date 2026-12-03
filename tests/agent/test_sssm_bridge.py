@@ -13,7 +13,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
 from agent.sssm.bridge import EngineStateBridge, engine_dict_to_task_state, task_state_to_engine_dict
-from agent.sssm.config import DEFAULTS, SSSMConfig
+from agent.sssm.config import DEFAULTS, SSSMConfig, load_config
 from agent.sssm.engine import build_engine
 from agent.sssm.integrity import verify_task
 from agent.sssm.manager import SemanticStateManager
@@ -68,7 +68,10 @@ TURNS = [
 
 def scenario():
     home = Path(tempfile.mkdtemp(prefix="sssm-bridge-"))
-    cfg = SSSMConfig(**{**DEFAULTS, "enabled": True})
+    # per_turn is still a supported granularity (contract v1 §2): this scenario
+    # pins it so the "one version per turn" assertion keeps its original meaning.
+    # The per-action default is covered by tests/agent/test_sssm_lifecycle.py.
+    cfg = load_config(section={"enabled": True, "commit_granularity": "per_turn"})
     agent = Agent(home)
     engine = build_engine(Delegate(), cfg, agent=agent, hermes_home=str(home))
     for turn in TURNS:

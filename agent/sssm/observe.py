@@ -42,6 +42,7 @@ __all__ = [
     "classify_tool_result",
     "tool_call_pairs",
     "action_id_for",
+    "tool_result_evidence",
 ]
 
 # Tools whose successful call produces a filesystem artifact worth referencing.
@@ -201,6 +202,36 @@ def _evidence_id_for(tool_call_id: str, text: str) -> str:
         f"{tool_call_id}\x00{text[:4096]}".encode("utf-8", "replace")
     ).hexdigest()[:12]
     return f"ev_{digest}"
+
+
+def tool_result_evidence(
+    tool_call_id: str,
+    text: str,
+    *,
+    session_id: str = "",
+    message_row_id: int | None = None,
+    captured_at: str = "",
+    success: bool = True,
+) -> dict[str, Any]:
+    """EvidenceRef payload for one observed tool result (never a copy of it).
+
+    The id is content-addressed, so re-observing the same result is a no-op and
+    two different results for the same call can never collide silently.
+    """
+    body = "" if text is None else str(text)
+    locator = f"tool:{tool_call_id}" if tool_call_id else f"session:{session_id}#{message_row_id or 0}"
+    return {
+        "id": _evidence_id_for(tool_call_id, body),
+        "kind": "tool_output",
+        "locator": locator,
+        "session_id": session_id,
+        "message_row_id": message_row_id,
+        "tool_call_id": tool_call_id,
+        "sha256": hashlib.sha256(body.replace("\r\n", "\n").encode("utf-8", "replace")).hexdigest(),
+        "captured_at": captured_at or "",
+        "source_quality": 0.9 if success else 0.8,
+        "resolver_hint": "session messages by tool_call_id",
+    }
 
 
 def _intent_text(name: str, args: Mapping[str, Any]) -> str:
