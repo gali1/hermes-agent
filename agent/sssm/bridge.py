@@ -8,35 +8,89 @@ would always be empty, and every restart would lose the state.
 
 Design rules:
   * the engine stays the source of truth for turn-level detail;
-  * every completed turn is committed to SQLite as a new version;
-  * on start-up the newest committed version is projected back into the engine;
+  * a tool boundary commits a transition (``action_start`` then ``action_observe``),
+    and a turn without boundaries commits once (``per_turn`` granularity);
+  * every candidate state passes ``StateTransitionEngine.validate`` *before*
+    ``manager.save``: an invalid state is never persisted and the previous
+    version stays authoritative;
+  * every observed tool result gets a real ``EvidenceRef`` row, linked from the
+    action that produced it;
+  * on start-up the store is verified/recovered and the newest committed version
+    is projected back into the engine; on shutdown the store is drained and closed;
   * any failure here is swallowed by the caller - SSSM must never break a turn.
 """
 
 from __future__ import annotations
 
 import hashlib
+import logging
 from typing import Any, Mapping
 
 from agent.sssm.schema import (
     ActionRecord,
     Claim,
     Decision,
+    EvidenceRef,
     Requirement,
     TaskState,
 )
+from agent.sssm.transition import (
+    StateTransitionEngine,
+    build_transition,
+)
+
+logger = logging.getLogger(__name__)
 
 __all__ = [
     "engine_dict_to_task_state",
     "task_state_to_engine_dict",
     "EngineStateBridge",
+    "ACTION_BOUNDARIES",
 ]
+
+#: Payload keys that mark an action boundary instead of a whole turn.
+ACTION_BOUNDARIES: tuple[str, ...] = ("action_start", "action_observe")
 
 
 def _rid(prefix: str, text: str) -> str:
     """Stable id so re-committing the same text does not mint new rows."""
     digest = hashlib.sha1(text.encode("utf-8", "replace")).hexdigest()[:12]
     return f"{prefix}-{digest}"
+
+
+def _evidence_refs(payload: Mapping[str, Any]) -> list[EvidenceRef]:
+    """EvidenceRef rows carried by the engine's action records (NEW-7)."""
+    refs: list[EvidenceRef] = []
+    seen: set[str] = set()
+    for item in payload.get("actions") or []:
+        if not isinstance(item, Mapping):
+            continue
+        raw = item.get("evidence")
+        if not isinstance(raw, Mapping):
+            continue
+        ref_id = str(raw.get("id") or "").strip()
+        locator = str(raw.get("locator") or "").strip()
+        if not ref_id or not locator or ref_id in seen:
+            continue
+        seen.add(ref_id)
+        refs.append(
+            EvidenceRef(
+                id=ref_id,
+                kind=str(raw.get("kind") or "tool_output"),
+                locator=locator,
+                session_id=str(raw.get("session_id") or ""),
+                message_row_id=raw.get("message_row_id")
+                if isinstance(raw.get("message_row_id"), int)
+                else None,
+                tool_call_id=str(raw.get("tool_call_id") or ""),
+                path=str(raw.get("path") or ""),
+                sha256=str(raw.get("sha256") or ""),
+                captured_at=str(raw.get("captured_at") or ""),
+                source_quality=float(raw.get("source_quality") or 0.5),
+                resolver_hint=str(raw.get("resolver_hint") or ""),
+            )
+        )
+    return refs
 
 
 def engine_dict_to_task_state(
@@ -64,7 +118,10 @@ def engine_dict_to_task_state(
                 text=text,
                 exact=True,
                 pinned=True,
-                status="open",
+                # NEW-5: "open" is not a REQUIREMENT_STATUS member, and every
+                # renderer filters on status == "active" - so a pinned constraint
+                # written with any other value silently disappears.
+                status="active",
                 introduced_version=version,
             )
         )
@@ -108,10 +165,19 @@ def engine_dict_to_task_state(
             )
         )
 
+    evidence = list(getattr(prior, "evidence", []) or [])
+    known_evidence = {str(getattr(ref, "id", "") or "") for ref in evidence}
+    for ref in _evidence_refs(payload):
+        if ref.id not in known_evidence:
+            evidence.append(ref)
+            known_evidence.add(ref.id)
+
     actions: list[ActionRecord] = []
     for item in payload.get("actions") or []:
         if not isinstance(item, Mapping) or not item.get("id"):
             continue
+        raw_evidence = item.get("evidence") if isinstance(item.get("evidence"), Mapping) else {}
+        evidence_id = str(item.get("evidence_id") or (raw_evidence or {}).get("id") or "")
         actions.append(
             ActionRecord(
                 id=str(item.get("id")),
@@ -120,7 +186,7 @@ def engine_dict_to_task_state(
                 args_digest=str(item.get("args_digest") or ""),
                 status=str(item.get("status") or "intended"),
                 error=str(item.get("error") or ""),
-                output_evidence_id=str(item.get("evidence_id") or ""),
+                output_evidence_id=evidence_id,
                 intended_version=version,
                 started_at=str(item.get("started_at") or ""),
                 ended_at=str(item.get("ended_at") or ""),
@@ -143,7 +209,7 @@ def engine_dict_to_task_state(
         objective_change_reason="",
         requirements=requirements,
         claims=claims,
-        evidence=list(getattr(prior, "evidence", []) or []),
+        evidence=evidence,
         artifacts=list(getattr(prior, "artifacts", []) or []),
         decisions=decisions,
         actions=actions,
@@ -218,14 +284,25 @@ def task_state_to_engine_dict(state: Any) -> dict[str, Any]:
 class EngineStateBridge:
     """state_provider / state_sink pair backed by SemanticStateManager."""
 
-    def __init__(self, manager: Any, *, session_id: str = "", task_id: str = "") -> None:
+    def __init__(
+        self,
+        manager: Any,
+        *,
+        session_id: str = "",
+        task_id: str = "",
+        commit_granularity: str = "per_action",
+    ) -> None:
         self._manager = manager
         self._session_id = session_id
         self._task_id = task_id
         self._task: Any = None
         self._version = 0
+        self.commit_granularity = "per_turn" if str(commit_granularity) == "per_turn" else "per_action"
         self.errors = 0
         self.last_error = ""
+        self.last_violations: list[str] = []
+        self.store_status: dict[str, Any] = {"checked": False, "ok": None, "action": "not_checked"}
+        self.closed = False
 
     # -- engine hooks ------------------------------------------------------
     def provider(self) -> dict[str, Any] | None:
@@ -246,67 +323,324 @@ class EngineStateBridge:
 
     def _newest_task(self) -> Any:
         """Resume the newest task, preferring this engine's own session."""
+        tid = self._candidate_task_id()
+        if not tid:
+            return None
+        try:
+            return self._manager.load(tid)
+        except Exception:  # a corrupt chain raises here; recovery reports it
+            logger.debug("sssm: newest task %r could not be loaded", tid, exc_info=True)
+            return None
+
+    def _candidate_task_id(self) -> str:
+        """The task this bridge resumes, resolved without loading its state."""
+        if self._task_id:
+            return self._task_id
+        if self._task is not None:
+            return str(getattr(self._task, "task_id", "") or "")
         try:
             rows = self._manager.list_tasks(limit=10) or []
         except Exception:
-            return None
-        pick = None
+            return ""
+        if not rows:
+            return ""
         for row in rows:
             sid = row.get("origin_session_id") if isinstance(row, Mapping) else getattr(row, "origin_session_id", "")
             if self._session_id and sid == self._session_id:
-                pick = row
-                break
-        if pick is None and rows:
-            pick = rows[0]
-        if pick is None:
-            return None
-        tid = pick.get("task_id") if isinstance(pick, Mapping) else getattr(pick, "task_id", "")
-        return self._manager.load(tid) if tid else None
+                return str(row.get("task_id") if isinstance(row, Mapping) else getattr(row, "task_id", ""))
+        pick = rows[0]
+        return str(pick.get("task_id") if isinstance(pick, Mapping) else getattr(pick, "task_id", ""))
 
-    def sink(self, payload: Mapping[str, Any]) -> dict[str, Any]:
-        """Commit one turn. Returns the store's identity so the engine can adopt it."""
-        result: dict[str, Any] = {}
+    # -- session lifecycle (D-19) -----------------------------------------
+    def open_session(self) -> dict[str, Any]:
+        """Verify the chain and recover a broken task before the engine reads it.
+
+        A corrupt store must be *reported*, not silently presented as an empty
+        engine: the outcome is kept on ``store_status`` for ``get_status``.
+        """
+        status: dict[str, Any] = {
+            "checked": True,
+            "ok": None,
+            "action": "unknown",
+            "task_id": "",
+            "notes": [],
+            "error": "",
+        }
+        if self.closed and not self._reopen():
+            status["action"] = "error"
+            status["ok"] = False
+            status["error"] = "store_could_not_be_reopened"
+            self.store_status = status
+            return status
         try:
-            objective = str(payload.get("objective") or "")
-            if self._task is None:
-                self._task = self._manager.load_or_create(
-                    session_id=self._session_id,
-                    objective=objective or "untitled task",
-                    explicit_task_id=self._task_id or str(payload.get("task_id") or ""),
+            task_id = self._task_id or self._candidate_task_id()
+            if not task_id:
+                # Nothing has been created for this session yet: nothing to verify.
+                status["action"] = "empty"
+                status["ok"] = True
+                self.store_status = status
+                return status
+            report = self._manager.recover(task_id)
+            status["action"] = str(getattr(report, "action", "") or "unknown")
+            status["task_id"] = str(getattr(report, "task_id", "") or task_id)
+            status["notes"] = list(getattr(report, "notes", []) or [])
+            status["ok"] = bool(getattr(report, "ok", status["action"] == "ok"))
+            status["broken_at"] = getattr(report, "broken_at", None)
+            payload = getattr(report, "state", None)
+            if payload is not None:
+                # Recovery returns the *payload* it committed; re-read it as a
+                # TaskState so later commits can diff against a real object.
+                recovered = None
+                try:
+                    recovered = self._manager.load(status["task_id"] or task_id)
+                except Exception:  # noqa: BLE001 - reported by the status above
+                    recovered = None
+                if recovered is not None:
+                    self._task = recovered
+                    self._version = int(getattr(recovered, "version", 0) or 0)
+            if not status["ok"]:
+                logger.warning(
+                    "sssm: store verification reported %r for task %r (%s)",
+                    status["action"],
+                    status["task_id"],
+                    ",".join(str(n) for n in status["notes"]) or "no notes",
                 )
-                self._version = int(getattr(self._task, "version", 0) or 0)
-            # The store's task id is authoritative: the engine derives its own id
-            # from the session, and a mismatch would make every later commit look
-            # like a conflict against a task that does not exist.
-            committed_id = str(getattr(self._task, "task_id", "") or "")
-            if committed_id and str(payload.get("task_id") or "") != committed_id:
-                payload = {**payload, "task_id": committed_id}
-            state = engine_dict_to_task_state(
-                payload, version=self._version + 1, prior=self._task
+        except Exception as exc:  # noqa: BLE001 - never break session start
+            status["action"] = "error"
+            status["ok"] = False
+            status["error"] = f"{type(exc).__name__}: {exc}"
+            self.errors += 1
+            self.last_error = status["error"]
+            logger.warning("sssm: store verification failed", exc_info=True)
+        self.store_status = status
+        return status
+
+    def close_session(self) -> dict[str, Any]:
+        """Drain and close the store; never raises out of session end."""
+        status = {"closed": False, "error": ""}
+        if self.closed:
+            status["closed"] = True
+            return status
+        try:
+            self._manager.close()
+            status["closed"] = True
+            self.closed = True
+            self.store_status["closed"] = True
+        except Exception as exc:  # noqa: BLE001
+            status["error"] = f"{type(exc).__name__}: {exc}"
+            self.errors += 1
+            self.store_status["closed"] = False
+            logger.warning("sssm: closing the store failed", exc_info=True)
+        return status
+
+    def open(self) -> None:
+        """Re-open after a close (a restarted session reuses this bridge)."""
+        self.closed = False
+        self.store_status.clear()
+        self.store_status.update({"checked": False, "ok": None, "action": "not_checked"})
+
+    def _reopen(self) -> bool:
+        """Replace the closed store with a fresh handle on the same database.
+
+        A session boundary closes the store (D-19); the next session in the same
+        process (/new, gateway session switch) must get a usable handle back or
+        every later commit would be refused.
+        """
+        try:
+            from agent.sssm.manager import SemanticStateManager
+            from agent.sssm.store import SSSMStore
+
+            store = getattr(self._manager, "store", None)
+            db_path = str(getattr(store, "db_path", "") or "")
+            if not db_path:
+                return False
+            fresh = SSSMStore(db_path)
+            fresh.apply_schema()
+            self._manager = SemanticStateManager(
+                fresh,
+                getattr(self._manager, "config", None),
+                memory_store=getattr(self._manager, "memory_store", None),
+                project=getattr(self._manager, "project", ""),
             )
-            outcome = self._manager.save(
-                kind="turn",
-                reason="context engine turn",
-                state=state,
-                expected_version=self._version,
-            )
-            committed = getattr(outcome, "committed", True)
-            if committed:
-                self._version = int(getattr(outcome, "version", self._version + 1) or self._version + 1)
-                state.version = self._version
-                self._task = state
-            else:
-                current = self._manager.current()
-                if current is not None:
-                    self._task = current
-                    self._version = int(getattr(current, "version", self._version) or self._version)
-            result = {
-                "task_id": str(getattr(self._task, "task_id", "") or ""),
-                "version": self._version,
-                "committed": committed,
-            }
-        except Exception as exc:
+            self.open()
+            return True
+        except Exception:  # noqa: BLE001 - a failed reopen is reported, not raised
+            self.errors += 1
+            logger.warning("sssm: could not reopen the store", exc_info=True)
+            return False
+
+    # -- committing --------------------------------------------------------
+    def sink(self, payload: Mapping[str, Any]) -> dict[str, Any]:
+        """Commit one boundary or one turn; returns the store's identity."""
+        try:
+            boundary = str(payload.get("boundary") or "").strip().lower()
+            if boundary in ACTION_BOUNDARIES:
+                return self._commit_action(boundary, payload)
+            return self._commit_state(payload, kind="turn", reason="context engine turn")
+        except Exception as exc:  # noqa: BLE001 - the sink never breaks a turn
             self.errors += 1
             self.last_error = f"{type(exc).__name__}: {exc}"
-            result = {"error": self.last_error}
-        return result
+            return {"error": self.last_error}
+
+    def _ensure_task(self, payload: Mapping[str, Any]) -> Any:
+        if self._task is not None and not hasattr(self._task, "version"):
+            # never diff against a raw payload dict
+            try:
+                self._task = self._manager.load(str(self._task.get("task_id") or ""))
+            except Exception:
+                self._task = None
+        if self._task is None:
+            self._task = self._manager.load_or_create(
+                session_id=self._session_id,
+                objective=str(payload.get("objective") or "") or "untitled task",
+                explicit_task_id=self._task_id or str(payload.get("task_id") or ""),
+            )
+            self._version = int(getattr(self._task, "version", 0) or 0)
+        return self._task
+
+    def _commit_state(self, payload: Mapping[str, Any], *, kind: str, reason: str) -> dict[str, Any]:
+        task = self._ensure_task(payload)
+        # The store's task id is authoritative: the engine derives its own id
+        # from the session, and a mismatch would make every later commit look
+        # like a conflict against a task that does not exist.
+        committed_id = str(getattr(task, "task_id", "") or "")
+        if committed_id and str(payload.get("task_id") or "") != committed_id:
+            payload = {**payload, "task_id": committed_id}
+        state = engine_dict_to_task_state(payload, version=self._version + 1, prior=task)
+        return self._save_candidate(
+            state,
+            kind=kind,
+            reason=reason,
+            transition=None,
+        )
+
+    def _commit_action(self, boundary: str, payload: Mapping[str, Any]) -> dict[str, Any]:
+        """One tool call: ``action_start`` at intent, ``action_observe`` at result."""
+        task = self._ensure_task(payload)
+        committed_id = str(getattr(task, "task_id", "") or "")
+        if committed_id and str(payload.get("task_id") or "") != committed_id:
+            payload = {**payload, "task_id": committed_id}
+
+        raw_action = payload.get("action")
+        action: Mapping[str, Any] = raw_action if isinstance(raw_action, Mapping) else {}
+        candidate = engine_dict_to_task_state(payload, version=self._version + 1, prior=task)
+        if not str(candidate.next_action or "").strip() and boundary == "action_observe":
+            # execution transitions require an explicit next action; propose the
+            # deterministic successor instead of leaving the field empty.
+            candidate.next_action = _proposed_next_action(action)
+
+        action_id = str(action.get("id") or "")
+        evidence_id = str(action.get("evidence_id") or "")
+        if not evidence_id and isinstance(action.get("evidence"), Mapping):
+            evidence_id = str((action.get("evidence") or {}).get("id") or "")
+        payload_body: dict[str, Any] = {
+            "action_id": action_id,
+            "tool_name": str(action.get("tool_name") or ""),
+            "args_digest": str(action.get("args_digest") or ""),
+            "status": str(action.get("status") or ""),
+            "exit_code": action.get("exit_code"),
+            "error": str(action.get("error") or ""),
+            "evidence_id": evidence_id,
+            "output_evidence_id": evidence_id,
+            "next_action": str(candidate.next_action or ""),
+            "action": {
+                "id": action_id,
+                "intent": str(action.get("intent") or action.get("tool_name") or ""),
+                "tool_name": str(action.get("tool_name") or ""),
+                "args_digest": str(action.get("args_digest") or ""),
+                "status": "intended" if boundary == "action_start" else str(action.get("status") or ""),
+                "error": str(action.get("error") or ""),
+                "output_evidence_id": evidence_id,
+            },
+        }
+        transition = build_transition(
+            kind=boundary,
+            payload=payload_body,
+            task_id=committed_id,
+            base_version=self._version,
+            version=self._version + 1,
+            actor="agent",
+            reason=f"tool boundary: {action.get('tool_name') or action_id}",
+        )
+        return self._save_candidate(
+            candidate,
+            kind=boundary,
+            reason=f"tool boundary: {action.get('tool_name') or action_id}",
+            transition=transition,
+        )
+
+    def _save_candidate(
+        self,
+        state: TaskState,
+        *,
+        kind: str,
+        reason: str,
+        transition: Any,
+    ) -> dict[str, Any]:
+        """Validate, then commit. An invalid candidate is never persisted."""
+        violations: list[str] = []
+        if transition is not None:
+            violations = StateTransitionEngine().validate(
+                self._task, transition, candidate=state
+            )
+        else:
+            violations = self._validate_document(state)
+        if violations:
+            self.errors += 1
+            self.last_violations = list(violations)
+            self.last_error = "validation_refused: " + ",".join(violations)
+            logger.warning(
+                "sssm: refused to persist %s for task %r: %s",
+                kind,
+                getattr(state, "task_id", ""),
+                ",".join(violations),
+            )
+            return {
+                "task_id": str(getattr(self._task, "task_id", "") or ""),
+                "version": self._version,
+                "committed": False,
+                "violations": list(violations),
+                "error": self.last_error,
+            }
+
+        outcome = self._manager.save(
+            kind=kind,
+            reason=reason,
+            state=state,
+            expected_version=self._version,
+        )
+        committed = bool(getattr(outcome, "committed", True))
+        if committed:
+            self.last_violations = []
+            self._version = int(getattr(outcome, "version", self._version + 1) or self._version + 1)
+            state.version = self._version
+            self._task = state
+        else:
+            current = self._manager.current()
+            if current is not None:
+                self._task = current
+                self._version = int(getattr(current, "version", self._version) or self._version)
+        return {
+            "task_id": str(getattr(self._task, "task_id", "") or ""),
+            "version": self._version,
+            "committed": committed,
+        }
+
+    def _validate_document(self, state: TaskState) -> list[str]:
+        """Whole-turn commits have no delta; validate the document invariants."""
+        transition = build_transition(
+            kind="progress",
+            payload={"phase": str(getattr(state, "phase", "") or "")},
+            task_id=str(getattr(state, "task_id", "") or ""),
+            base_version=self._version,
+            version=self._version + 1,
+            actor="agent",
+        )
+        return StateTransitionEngine().validate(self._task, transition, candidate=state)
+
+
+def _proposed_next_action(action: Mapping[str, Any]) -> str:
+    status = str(action.get("status") or "")
+    if status == "observed_failure":
+        return "inspect the failure before retrying"
+    return "continue from the observed result"

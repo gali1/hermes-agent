@@ -25,6 +25,12 @@ from datetime import datetime, timezone
 from typing import Any, Iterable, Mapping, Sequence
 
 from agent.sssm.schema import (
+    ACTION_STATUS,
+    ARTIFACT_KINDS,
+    CLAIM_TYPES,
+    EVIDENCE_KINDS,
+    REQUIREMENT_KINDS,
+    REQUIREMENT_STATUS,
     STATE_FORMAT_VERSION,
     ActionRecord,
     ArtifactRef,
@@ -68,6 +74,7 @@ TRANSITION_KINDS: tuple[str, ...] = (
     "claim_refute",        # claim_id, evidence_ids, reason
     "decision_add",        # decision
     "action_intend",       # action
+    "action_start",        # action  (contract v1 §2 spelling of action_intend)
     "action_observe",      # action_id, status, exit_code, error, output_evidence_id
     "artifact_add",        # artifact
     "evidence_add",        # evidence
@@ -450,8 +457,14 @@ class StateTransitionEngine:
         self.config = config
 
     # -- validation -------------------------------------------------------
-    def validate(self, base: TaskState, t: Transition) -> list[str]:
-        """Return violation codes; ``[]`` means the transition is applicable."""
+    def validate(self, base: TaskState, t: Transition, *, candidate: TaskState | None = None) -> list[str]:
+        """Return violation codes; ``[]`` means the transition is applicable.
+
+        ``candidate`` is optional: when supplied, the *resulting* state document is
+        checked as well (enum membership, monotonic version, non-empty objective),
+        so a caller that materialises a state before saving can refuse it with the
+        same call that validated the transition that produced it.
+        """
         if base is None:
             return ["payload_invalid"]
         kind = transition_kind(t)
@@ -481,8 +494,58 @@ class StateTransitionEngine:
             if not (isinstance(next_action, str) and next_action.strip()):
                 violations.append("next_action_explicit")
 
+        if candidate is not None:
+            violations.extend(self._validate_candidate(base, t, candidate))
+
         # Preserve order, drop duplicates.
         return list(dict.fromkeys(violations))
+
+    # -- whole-document checks --------------------------------------------
+    def _validate_candidate(self, base: TaskState, t: Transition, candidate: TaskState) -> list[str]:
+        """Invariants the *state to be persisted* must satisfy, not the delta."""
+        violations: list[str] = []
+        if not isinstance(candidate, TaskState):
+            return ["candidate_invalid"]
+        if not str(candidate.task_id or "").strip():
+            violations.append("candidate_task_id")
+        elif str(candidate.task_id) != str(base.task_id or ""):
+            violations.append("candidate_task_id")
+        if int(candidate.version or 0) != int(base.version or 0) + 1:
+            violations.append("candidate_version")
+        if not str(candidate.objective_current or candidate.objective_original or "").strip():
+            violations.append("candidate_objective")
+
+        for req in candidate.requirements or []:
+            if not str(getattr(req, "id", "") or "").strip() or not str(getattr(req, "text", "") or "").strip():
+                violations.append("candidate_requirement_invalid")
+                break
+            if str(getattr(req, "kind", "") or "") not in REQUIREMENT_KINDS:
+                violations.append("candidate_requirement_kind")
+            if str(getattr(req, "status", "") or "") not in REQUIREMENT_STATUS:
+                violations.append("candidate_requirement_status")
+        for action in candidate.actions or []:
+            if not str(getattr(action, "id", "") or "").strip():
+                violations.append("candidate_action_invalid")
+                break
+            if str(getattr(action, "status", "") or "") not in ACTION_STATUS:
+                violations.append("candidate_action_status")
+        for claim in candidate.claims or []:
+            if str(getattr(claim, "claim_type", "") or "") not in CLAIM_TYPES:
+                violations.append("candidate_claim_type")
+                break
+        for ref in candidate.evidence or []:
+            if str(getattr(ref, "kind", "") or "") not in EVIDENCE_KINDS or not str(
+                getattr(ref, "locator", "") or ""
+            ).strip():
+                violations.append("candidate_evidence_invalid")
+                break
+        for artifact in candidate.artifacts or []:
+            if str(getattr(artifact, "kind", "") or "") not in ARTIFACT_KINDS or not str(
+                getattr(artifact, "locator", "") or ""
+            ).strip():
+                violations.append("candidate_artifact_invalid")
+                break
+        return violations
 
     def _validate_objective_change(self, base: TaskState, payload: dict, t: Transition) -> list[str]:
         violations: list[str] = []
@@ -501,7 +564,14 @@ class StateTransitionEngine:
             return ["payload_invalid"]
         if not req.text.strip():
             return ["payload_invalid"]
-        return []
+        violations: list[str] = []
+        if str(req.kind or "") not in REQUIREMENT_KINDS:
+            violations.append("payload_invalid")
+        # NEW-5: a status outside REQUIREMENT_STATUS makes every renderer drop the
+        # requirement silently, so it must never reach the store.
+        if str(req.status or "") not in REQUIREMENT_STATUS:
+            violations.append("requirement_status_invalid")
+        return violations
 
     def _validate_requirement_retire(self, base: TaskState, payload: dict, t: Transition) -> list[str]:
         req_id = str(payload.get("requirement_id", payload.get("id", "")) or "")
@@ -585,6 +655,9 @@ class StateTransitionEngine:
             # an intent transition must never record a completed action
             return ["payload_invalid"]
         return []
+
+    def _validate_action_start(self, base: TaskState, payload: dict, t: Transition) -> list[str]:
+        return self._validate_action_intend(base, payload, t)
 
     def _validate_action_observe(self, base: TaskState, payload: dict, t: Transition) -> list[str]:
         status = str(payload.get("status", "") or "")
@@ -828,6 +901,9 @@ class StateTransitionEngine:
         if not action.started_at:
             action.started_at = str(p.get("started_at", now) or now)
         s.actions.append(action)
+
+    def _apply_action_start(self, s: TaskState, base: TaskState, p: dict, t: Transition, v: int, now: str) -> None:
+        self._apply_action_intend(s, base, p, t, v, now)
 
     def _apply_action_observe(self, s: TaskState, base: TaskState, p: dict, t: Transition, v: int, now: str) -> None:
         status = str(p.get("status", "") or "")
