@@ -35,7 +35,10 @@ from agent.sssm.compaction import estimate_tokens
 logger = logging.getLogger(__name__)
 
 __all__ = [
+    "CHILD_BUNDLE_FORMAT_VERSION",
     "HANDOFF_FORMAT_VERSION",
+    "apply_child_result",
+    "build_child_bundle",
     "export_handoff",
     "import_handoff",
     "render_handoff_prompt",
@@ -44,8 +47,12 @@ __all__ = [
 # Version of the *bundle* shape (not of the state document inside it).
 HANDOFF_FORMAT_VERSION = 1
 
+# Version of the child-delegation slice (build_child_bundle / apply_child_result).
+CHILD_BUNDLE_FORMAT_VERSION = 1
+
 DEFAULT_MAX_BYTES = 32768
 DEFAULT_MAX_PROMPT_CHARS = 24000
+DEFAULT_MAX_CHILD_BYTES = 16384
 
 _REQUIRED_BUNDLE_KEYS: tuple[str, ...] = (
     "schema_version",
@@ -795,3 +802,660 @@ def _render_prompt(bundle: Mapping[str, Any], level: int) -> str:
 
     lines.extend(["", "</sssm_handoff>"])
     return "\n".join(lines)
+
+
+# ---------------------------------------------------------------------------
+# D-17: delegation slice
+#
+# ``clone_for_agent`` hands a child agent the parent's live ``_state`` and sink,
+# so the child writes the parent's version history in place and receives no
+# validated briefing.  The two functions below replace that with a one-way
+# transfer: the parent builds a bounded slice, the child returns an observed
+# result, and only the parent's commit path records it.
+# ---------------------------------------------------------------------------
+
+_CHILD_BUNDLE_KEYS: tuple[str, ...] = (
+    "schema_version",
+    "kind",
+    "parent_task_id",
+    "parent_state_version",
+    "parent_payload_hash",
+    "created_at",
+    "scope",
+    "objective",
+    "completed",
+    "must_not_change",
+    "evidence",
+    "open_assumptions",
+    "next_action",
+    "next_action_source",
+    "limits",
+)
+
+_CHILD_RESULT_STATUSES: tuple[str, ...] = (
+    "observed_success",
+    "observed_failure",
+    "unknown",
+)
+
+
+def _rel_path(value: Any) -> str:
+    text = str(value or "").strip().replace("\\", "/")
+    while text.startswith("./"):
+        text = text[2:]
+    if len(text) > 1:
+        text = text.rstrip("/")
+    return text.lower()
+
+
+def _path_list(raw: Any) -> list[str]:
+    if raw is None:
+        return []
+    if isinstance(raw, (str, bytes)):
+        items: list[Any] = [raw]
+    elif isinstance(raw, Sequence):
+        items = list(raw)
+    else:
+        return []
+    out: list[str] = []
+    for item in items:
+        path = _rel_path(item)
+        if path and path not in out:
+            out.append(path)
+    return sorted(out)
+
+
+def _path_within(path: str, root: str) -> bool:
+    if not path or not root:
+        return False
+    return path == root or path.startswith(root.rstrip("/") + "/")
+
+
+def _parent_declared_scope(state: TaskState) -> dict[str, list[str]]:
+    """The parent's own delegation boundary, when the state records one."""
+    metadata = _attr(state, "metadata", {}) or {}
+    if not isinstance(metadata, Mapping):
+        return {"paths": [], "deny": []}
+    raw = metadata.get("delegation_scope") or metadata.get("scope") or {}
+    paths: list[str] = []
+    deny: list[str] = []
+    if isinstance(raw, Mapping):
+        paths = _path_list(
+            raw.get("paths") or raw.get("allow") or raw.get("allow_paths") or raw.get("files")
+        )
+        deny = _path_list(
+            raw.get("deny") or raw.get("deny_paths") or raw.get("must_not_touch")
+        )
+    else:
+        paths = _path_list(raw)
+    if not deny:
+        deny = _path_list(metadata.get("deny_paths"))
+    return {"paths": paths, "deny": deny}
+
+
+def _normalise_scope(scope: Any) -> dict[str, Any]:
+    """Accept a plain string or a mapping; return the canonical scope record."""
+    if isinstance(scope, str):
+        text = _one_line(scope, 2000)
+        paths: list[str] = []
+        deny: list[str] = []
+        next_action = ""
+        kind = "task"
+    elif isinstance(scope, Mapping):
+        text = _one_line(
+            scope.get("text")
+            or scope.get("objective")
+            or scope.get("summary")
+            or scope.get("task")
+            or "",
+            2000,
+        )
+        paths = _path_list(
+            scope.get("paths")
+            or scope.get("allow")
+            or scope.get("allow_paths")
+            or scope.get("files")
+        )
+        deny = _path_list(scope.get("deny") or scope.get("deny_paths"))
+        next_action = _one_line(scope.get("next_action") or scope.get("action") or "", 400)
+        kind = str(scope.get("kind") or "task").strip().lower() or "task"
+    else:
+        raise ValueError("handoff_scope_invalid")
+    if not text and not paths:
+        raise ValueError("handoff_scope_required")
+    return {
+        "kind": kind,
+        "text": text,
+        "paths": paths,
+        "deny": deny,
+        "next_action": next_action,
+    }
+
+
+def _check_scope_narrowing(child: Mapping[str, Any], parent: Mapping[str, Any]) -> None:
+    """Refuse a slice that reaches outside the parent's declared delegation scope."""
+    parent_paths = list(parent.get("paths") or [])
+    denied = list(parent.get("deny") or []) + list(child.get("deny") or [])
+    child_paths = list(child.get("paths") or [])
+    if parent_paths:
+        for path in child_paths:
+            if not any(_path_within(path, allowed) for allowed in parent_paths):
+                raise ValueError("handoff_scope_widens_parent")
+    for path in child_paths:
+        for blocked in denied:
+            if _path_within(path, blocked) or _path_within(blocked, path):
+                raise ValueError("handoff_scope_denied")
+
+
+def _observed_actions(state: Any) -> list[Any]:
+    actions = _attr(state, "actions", []) or []
+    if isinstance(actions, Mapping):
+        actions = list(actions.values())
+    return list(actions)
+
+
+def _must_not_change(state: TaskState) -> list[dict[str, Any]]:
+    """Constraints the child may never relax, copied verbatim, never dropped.
+
+    Pinned active requirements plus any path the parent's metadata declares
+    off-limits.  Both ``build_child_bundle`` and ``apply_child_result`` use this
+    one function, so a child cannot return a narrower list and have it accepted.
+    """
+    out: list[dict[str, Any]] = []
+    for index, req in enumerate(_attr(state, "requirements", []) or []):
+        if str(_attr(req, "status", "active") or "active") != "active":
+            continue
+        if not bool(_attr(req, "pinned", False)):
+            continue
+        out.append(
+            {
+                "id": str(_attr(req, "id", "") or f"constraint-{index + 1}"),
+                "kind": str(_attr(req, "kind", "constraint") or "constraint"),
+                "text": str(_attr(req, "text", "")),
+            }
+        )
+    if not out:
+        for index, text in enumerate(_attr(state, "constraints", []) or []):
+            out.append(
+                {
+                    "id": f"constraint-{index + 1}",
+                    "kind": "constraint",
+                    "text": str(text),
+                }
+            )
+    for index, path in enumerate(_parent_declared_scope(state)["deny"]):
+        out.append(
+            {
+                "id": f"deny-path-{index + 1}",
+                "kind": "preservation",
+                "text": f"never modify {path}",
+            }
+        )
+    out.sort(key=lambda item: item["id"])
+    return out
+
+
+def _child_completed(state: TaskState) -> list[dict[str, Any]]:
+    out: list[dict[str, Any]] = []
+    for action in _observed_actions(state):
+        if str(_attr(action, "status", "")) != "observed_success":
+            continue
+        out.append(
+            {
+                "id": str(_attr(action, "id", "")),
+                "intent": _clip(_attr(action, "intent", ""), 200),
+                "tool_name": str(_attr(action, "tool_name", "")),
+                "output_evidence_id": str(
+                    _attr(action, "output_evidence_id", "") or _attr(action, "evidence_id", "")
+                ),
+            }
+        )
+    out.sort(key=lambda item: item["id"])
+    return out
+
+
+def _child_assumptions(state: TaskState) -> list[dict[str, Any]]:
+    out: list[dict[str, Any]] = []
+    claims = _attr(state, "claims", []) or []
+    for index, claim in enumerate(claims):
+        if str(_attr(claim, "claim_type", "")) != "assumption":
+            continue
+        if str(_attr(claim, "status", "open") or "open") in ("refuted", "superseded"):
+            continue
+        out.append(
+            {
+                "id": str(_attr(claim, "id", "") or f"assumption-{index + 1}"),
+                "text": _clip(_attr(claim, "text", ""), 400),
+                "confidence": float(_attr(claim, "confidence", 0.5) or 0.5),
+                "evidence_ids": _ev_ids(_attr(claim, "evidence_ids", [])),
+            }
+        )
+    if not claims:
+        for index, text in enumerate(_attr(state, "assumptions", []) or []):
+            out.append(
+                {
+                    "id": f"assumption-{index + 1}",
+                    "text": _clip(text, 400),
+                    "confidence": 0.5,
+                    "evidence_ids": [],
+                }
+            )
+    out.sort(key=lambda item: item["id"])
+    return out
+
+
+def _child_evidence(
+    state: TaskState,
+    *,
+    wanted_ids: Iterable[str],
+    scope_paths: Sequence[str],
+    limit: int = 100,
+) -> list[dict[str, Any]]:
+    """Only the evidence this slice points at, never the parent's whole index."""
+    wanted = {str(i) for i in wanted_ids if str(i).strip()}
+    out: list[dict[str, Any]] = []
+    for ref in _attr(state, "evidence", []) or []:
+        ref_id = str(_attr(ref, "id", ""))
+        locator = str(_attr(ref, "locator", ""))
+        if ref_id not in wanted:
+            if not scope_paths or not any(
+                _path_within(_rel_path(locator.split(":", 1)[-1]), path) for path in scope_paths
+            ):
+                continue
+        out.append(
+            {
+                "id": ref_id,
+                "kind": str(_attr(ref, "kind", "")),
+                "locator": locator,
+                "sha256": str(_attr(ref, "sha256", "")),
+                "missing": bool(_attr(ref, "missing", False)),
+            }
+        )
+        if len(out) >= limit:
+            break
+    out.sort(key=lambda item: item["id"])
+    return out
+
+
+def _validate_child_bundle(bundle: Mapping[str, Any]) -> None:
+    if set(bundle) != set(_CHILD_BUNDLE_KEYS):
+        missing = sorted(set(_CHILD_BUNDLE_KEYS) - set(bundle))
+        extra = sorted(set(bundle) - set(_CHILD_BUNDLE_KEYS))
+        raise ValueError(f"child_bundle_shape:missing={missing}:extra={extra}")
+    if int(bundle["schema_version"]) != CHILD_BUNDLE_FORMAT_VERSION:
+        raise ValueError("child_bundle_schema")
+    if not isinstance(bundle.get("parent_task_id"), str):
+        raise ValueError("child_bundle_parent")
+    if not isinstance(bundle.get("scope"), Mapping):
+        raise ValueError("child_bundle_scope")
+    objective = bundle.get("objective")
+    if not isinstance(objective, Mapping) or not isinstance(objective.get("delegated"), str):
+        raise ValueError("child_bundle_objective")
+    for name in ("completed", "must_not_change", "evidence", "open_assumptions"):
+        if not isinstance(bundle.get(name), list):
+            raise ValueError(f"child_bundle_field:{name}")
+    for item in bundle["must_not_change"]:
+        if not isinstance(item, Mapping) or not str(item.get("text") or "").strip():
+            raise ValueError("child_bundle_must_not_change")
+    if not isinstance(bundle.get("next_action"), str):
+        raise ValueError("child_bundle_next_action")
+
+
+def build_child_bundle(
+    state: TaskState,
+    *,
+    scope: Any,
+    config: Any = None,
+    max_bytes: int | None = None,
+) -> dict[str, Any]:
+    """Build the validated slice a delegated child may receive (D-17).
+
+    ``scope`` is what the child is asked to do -- a string, or a mapping with
+    ``text``/``objective``, ``paths`` (default-deny outside these),
+    ``deny`` (extra off-limits paths) and ``next_action``.  The bundle carries
+    exactly six things and nothing else:
+
+    * ``objective`` -- inherited objective plus the delegated sub-objective,
+    * ``completed`` -- only actions the parent *observed* to succeed,
+    * ``must_not_change`` -- every pinned constraint verbatim, plus the
+      parent's declared off-limits paths (a child cannot relax one),
+    * ``evidence`` -- only the refs this slice points at (plus refs located
+      under ``scope.paths``),
+    * ``open_assumptions`` -- unresolved assumptions, with confidence,
+    * ``next_action`` -- the scoped action, or the parent's with
+      ``next_action_source="parent"`` so the child knows it is inherited.
+
+    It never widens scope: a path outside the parent's declared
+    ``metadata["scope"]["paths"]`` raises ``handoff_scope_widens_parent``, and
+    a path overlapping a declared denial (parent or child) raises
+    ``handoff_scope_denied``.  The result is shape-validated before it is
+    returned and is JSON-serialisable; oversize refuses rather than silently
+    dropping a constraint, matching :func:`export_handoff`.
+    """
+    parent_scope = _parent_declared_scope(state)
+    child_scope = _normalise_scope(scope)
+    _check_scope_narrowing(child_scope, parent_scope)
+
+    original = str(_attr(state, "objective_original", "") or "")
+    current = str(_attr(state, "objective_current", "") or "") or str(
+        _attr(state, "objective", "") or ""
+    )
+    if not original:
+        original = current
+
+    completed = _child_completed(state)
+    assumptions = _child_assumptions(state)
+    must_not_change = _must_not_change(state)
+
+    wanted: list[str] = []
+    for action in completed:
+        if action.get("output_evidence_id"):
+            wanted.append(str(action["output_evidence_id"]))
+    for assumption in assumptions:
+        wanted.extend(str(i) for i in assumption.get("evidence_ids") or [])
+    evidence = _child_evidence(
+        state, wanted_ids=wanted, scope_paths=child_scope["paths"]
+    )
+
+    if child_scope["next_action"]:
+        next_action = child_scope["next_action"]
+        next_source = "scope"
+    else:
+        next_action = _clip(_attr(state, "next_action", ""), 400)
+        next_source = "parent"
+
+    limit = max_bytes
+    if limit is None:
+        limit = int(_cfg(config, "handoff_child_max_bytes", DEFAULT_MAX_CHILD_BYTES) or DEFAULT_MAX_CHILD_BYTES)
+    try:
+        limit = max(1024, int(limit))
+    except (TypeError, ValueError):
+        limit = DEFAULT_MAX_CHILD_BYTES
+
+    bundle: dict[str, Any] = {
+        "schema_version": CHILD_BUNDLE_FORMAT_VERSION,
+        "kind": "sssm.child_bundle",
+        "parent_task_id": str(_attr(state, "task_id", "")),
+        "parent_state_version": int(_attr(state, "version", 0) or 0),
+        "parent_payload_hash": _state_hash(state),
+        "created_at": _now_iso(),
+        "scope": {
+            "kind": child_scope["kind"],
+            "text": child_scope["text"],
+            "paths": list(child_scope["paths"]),
+            "deny": list(child_scope["deny"]),
+        },
+        "objective": {
+            "original": original,
+            "inherited": current,
+            "delegated": child_scope["text"],
+        },
+        "completed": completed,
+        "must_not_change": must_not_change,
+        "evidence": evidence,
+        "open_assumptions": assumptions,
+        "next_action": next_action,
+        "next_action_source": next_source,
+        "limits": {"max_bytes": limit, "scope_paths": list(child_scope["paths"])},
+    }
+    _validate_child_bundle(bundle)
+    if _bundle_size(bundle) > limit:
+        raise ValueError("handoff_child_oversize")
+    return bundle
+
+
+def _result_status(value: Any) -> str:
+    status = str(value or "").strip().lower()
+    if status in _CHILD_RESULT_STATUSES:
+        return status
+    if status == "intended":
+        # intent is never success (contract §2)
+        raise ValueError("child_result_intent_is_not_observed")
+    raise ValueError(f"child_result_invalid_status:{status or 'missing'}")
+
+
+def _scope_marker(bundle: Mapping[str, Any]) -> str:
+    scope = bundle.get("scope")
+    if isinstance(scope, Mapping):
+        return _one_line(scope.get("text") or "", 400)
+    return _one_line(scope or "", 400)
+
+
+def apply_child_result(
+    parent_state: TaskState,
+    bundle: Mapping[str, Any],
+    *,
+    actor: str = "handoff",
+) -> TaskState:
+    """Record a delegated child's *observed* result on a new parent version.
+
+    ``bundle`` is the child's return value, not the input slice::
+
+        {
+          "child_id": "w2-child-1",              # required, provenance
+          "parent_task_id": "<parent>",          # optional; must match when given
+          "parent_state_version": 7,             # optional; must not be from the future
+          "scope": "...",                        # optional, informational
+          "status": "observed_success",          # observed_success|observed_failure|unknown
+          "summary": "three tests pass",
+          "actions": [{"intent": "...", "tool_name": "...", "status": "observed_success",
+                       "exit_code": 0, "error": "", "evidence_id": "ev-1"}],
+          "evidence": [{"id": "ev-1", "kind": "test_run", "locator": "pytest:..."}],
+          "assumptions": [{"text": "...", "confidence": 0.6}],
+          "next_action": "..."                   # optional; only adopted on success
+        }
+
+    Everything is appended as *observed* facts: one action record per entry, the
+    child's evidence with its ids namespaced under ``child_id`` so they cannot
+    collide with the parent's, and its assumptions as unresolved claims.  The
+    parent's objective and ``must_not_change`` set are immutable here -- a
+    bundle that tries to restate or drop a constraint raises
+    ``child_result_changes_constraints``, a different objective raises
+    ``child_result_changes_objective``, ``status="intended"`` raises
+    ``child_result_intent_is_not_observed``.
+
+    Pure: the parent state is deep-copied, never mutated, and the result is
+    returned at ``parent.version + 1`` for the caller to persist with
+    ``manager.save(..., expected_version=parent.version)``.  ``row_version``
+    bookkeeping stays in ``metadata["child_results"]`` so the audit trail
+    survives subsequent commits.
+    """
+    if not isinstance(bundle, Mapping):
+        raise ValueError("child_result_not_a_mapping")
+    for name in ("requirements", "constraints"):
+        if name in bundle:
+            raise ValueError("child_result_changes_constraints")
+    if "must_not_change" in bundle:
+        if canonical_json(_must_not_change(parent_state)) != canonical_json(bundle["must_not_change"]):
+            raise ValueError("child_result_changes_constraints")
+
+    objective = bundle.get("objective")
+    if objective is not None:
+        proposed = (
+            str(objective.get("current") or objective.get("inherited") or "")
+            if isinstance(objective, Mapping)
+            else str(objective)
+        )
+        current = str(_attr(parent_state, "objective_current", "") or "")
+        if proposed.strip() and current.strip() and proposed.strip() != current.strip():
+            raise ValueError("child_result_changes_objective")
+
+    child_id = str(bundle.get("child_id") or bundle.get("task_id") or "").strip()
+    if not child_id:
+        raise ValueError("child_result_missing_child_id")
+
+    parent_task_id = str(bundle.get("parent_task_id") or "").strip()
+    parent_id = str(_attr(parent_state, "task_id", "") or "")
+    if parent_task_id and parent_id and parent_task_id != parent_id:
+        raise ValueError("child_result_wrong_parent")
+
+    version_before = int(_attr(parent_state, "version", 0) or 0)
+    claimed_version = bundle.get("parent_state_version")
+    if claimed_version is not None:
+        try:
+            claimed = int(claimed_version)
+        except (TypeError, ValueError):
+            raise ValueError("child_result_invalid_field:parent_state_version") from None
+        if claimed < 0:
+            raise ValueError("child_result_invalid_field:parent_state_version")
+        if claimed > version_before:
+            raise ValueError("child_result_from_future")
+
+    status = _result_status(bundle.get("status"))
+    summary = _one_line(bundle.get("summary") or bundle.get("progress") or "", 2000)
+    now = _now_iso()
+
+    raw_actions = bundle.get("actions") or bundle.get("completed") or []
+    if isinstance(raw_actions, (str, bytes, Mapping)):
+        raise ValueError("child_result_invalid_field:actions")
+    actions: list[dict[str, Any]] = []
+    for index, raw in enumerate(raw_actions):
+        if not isinstance(raw, Mapping):
+            raise ValueError("child_result_invalid_field:actions")
+        item_status = raw.get("status")
+        if item_status is not None and str(item_status) not in _CHILD_RESULT_STATUSES:
+            if str(item_status) == "intended":
+                raise ValueError("child_result_intent_is_not_observed")
+            raise ValueError("child_result_invalid_field:action_status")
+        actions.append(
+            {
+                "id": str(raw.get("id") or f"{child_id}-action-{index + 1}"),
+                "intent": _one_line(raw.get("intent") or raw.get("summary") or summary, 400),
+                "tool_name": str(raw.get("tool_name") or "delegated_agent"),
+                "status": str(item_status or status),
+                "exit_code": raw.get("exit_code"),
+                "error": _one_line(raw.get("error") or "", 800),
+                "evidence_id": str(raw.get("evidence_id") or raw.get("output_evidence_id") or ""),
+            }
+        )
+
+    raw_evidence = bundle.get("evidence") or []
+    if isinstance(raw_evidence, (str, bytes, Mapping)):
+        raise ValueError("child_result_invalid_field:evidence")
+    evidence: list[dict[str, Any]] = []
+    for index, raw in enumerate(raw_evidence):
+        if not isinstance(raw, Mapping):
+            raise ValueError("child_result_invalid_field:evidence")
+        raw_id = str(raw.get("id") or f"{child_id}-ev-{index + 1}")
+        evidence.append(
+            {
+                "id": raw_id if raw_id.startswith(f"{child_id}:") else f"{child_id}:{raw_id}",
+                "kind": str(raw.get("kind") or "tool_output"),
+                "locator": str(raw.get("locator") or ""),
+                "sha256": str(raw.get("sha256") or ""),
+                "missing": bool(raw.get("missing", False)),
+            }
+        )
+
+    raw_assumptions = bundle.get("assumptions") or bundle.get("open_assumptions") or []
+    if isinstance(raw_assumptions, (str, bytes, Mapping)):
+        raise ValueError("child_result_invalid_field:assumptions")
+    assumptions: list[dict[str, Any]] = []
+    for index, raw in enumerate(raw_assumptions):
+        text = raw.get("text") if isinstance(raw, Mapping) else str(raw)
+        if not _one_line(text, 400):
+            continue
+        assumptions.append(
+            {
+                "id": str(
+                    (raw.get("id") if isinstance(raw, Mapping) else "")
+                    or f"{child_id}-assumption-{index + 1}"
+                ),
+                "text": _one_line(text, 400),
+                "confidence": float(
+                    (raw.get("confidence") if isinstance(raw, Mapping) else 0.5) or 0.5
+                ),
+                "evidence_ids": _ev_ids(raw.get("evidence_ids") if isinstance(raw, Mapping) else []),
+            }
+        )
+
+    state = copy.deepcopy(parent_state)
+    new_version = version_before + 1
+
+    if not isinstance(getattr(state, "actions", None), list) or not isinstance(
+        getattr(state, "requirements", None), list
+    ):
+        raise ValueError("child_result_unsupported_parent")
+
+    for action in actions:
+        child_evidence_id = str(action["evidence_id"] or "")
+        if child_evidence_id:
+            child_evidence_id = (
+                child_evidence_id
+                if child_evidence_id.startswith(f"{child_id}:")
+                else f"{child_id}:{child_evidence_id}"
+            )
+        state.actions.append(
+            ActionRecord(
+                id=action["id"],
+                intent=action["intent"],
+                tool_name=action["tool_name"],
+                status=action["status"],
+                exit_code=action["exit_code"] if isinstance(action["exit_code"], int) else None,
+                error=action["error"],
+                output_evidence_id=child_evidence_id,
+                intended_version=new_version,
+                observed_version=new_version,
+                ended_at=now,
+            )
+        )
+    for item in evidence:
+        state.evidence.append(
+            EvidenceRef(
+                id=item["id"],
+                kind=item["kind"],
+                locator=item["locator"],
+                sha256=item["sha256"],
+                missing=item["missing"],
+                captured_at=now,
+            )
+        )
+    for item in assumptions:
+        state.claims.append(
+            Claim(
+                id=item["id"],
+                claim_type="assumption",
+                text=item["text"],
+                confidence=item["confidence"],
+                status="open",
+                evidence_ids=list(item["evidence_ids"]),
+                introduced_version=new_version,
+                updated_version=new_version,
+            )
+        )
+
+    if status == "observed_success":
+        proposed_next = _one_line(bundle.get("next_action") or "", 400)
+        if proposed_next:
+            state.next_action = proposed_next
+    if summary:
+        state.progress = summary if not str(_attr(state, "progress", "") or "") else (
+            f"{str(state.progress).rstrip()} | {summary}" if len(str(state.progress)) < 1500 else summary
+        )
+
+    metadata = dict(_attr(state, "metadata", {}) or {})
+    record = {
+        "child_id": child_id,
+        "scope": _scope_marker(bundle),
+        "status": status,
+        "summary": summary,
+        "observed_at": now,
+        "actions": len(actions),
+        "evidence": len(evidence),
+        "actor": actor,
+    }
+    history = [item for item in (metadata.get("child_results") or []) if isinstance(item, Mapping)]
+    metadata["child_results"] = history[-9:] + [record]
+    metadata["last_child_result"] = record
+    state.metadata = metadata
+    state.version = new_version
+    state.updated_at = now
+
+    logger.debug(
+        "sssm child result applied parent=%s child=%s status=%s version=%s",
+        parent_id,
+        child_id,
+        status,
+        new_version,
+    )
+    return state
