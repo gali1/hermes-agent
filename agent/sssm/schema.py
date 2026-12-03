@@ -83,10 +83,34 @@ def _canonical_default(obj: Any) -> Any:
     raise TypeError(f"object of type {type(obj).__name__} is not JSON serializable")
 
 
+def normalize_newlines(obj: Any) -> Any:
+    """Return a copy with every ``\\r\\n`` / lone ``\\r`` in strings coerced to ``\\n``.
+
+    Two instances that see the same logical payload must hash identically; text
+    captured on Windows (``\\r\\n``) and on POSIX (``\\n``) is the same document,
+    so line endings are normalised *before* the sha256, not after.
+    """
+    if isinstance(obj, str):
+        return obj.replace("\r\n", "\n").replace("\r", "\n") if "\r" in obj else obj
+    if isinstance(obj, Mapping):
+        return {key: normalize_newlines(value) for key, value in obj.items()}
+    if isinstance(obj, (list, tuple)):
+        return [normalize_newlines(item) for item in obj]
+    if is_dataclass(obj) and not isinstance(obj, type):
+        # Serialised through ``_canonical_default`` otherwise; normalise its
+        # nested strings the same way the raw mapping would be.
+        return normalize_newlines(_as_dict(obj))
+    return obj
+
+
 def canonical_json(obj: Any) -> str:
-    """Return deterministic JSON: sorted keys, compact separators, UTF-8 text."""
+    """Return deterministic JSON: sorted keys, compact separators, UTF-8 text.
+
+    Line endings inside strings are normalised to ``\\n`` first so the digest is
+    independent of the platform that produced the text (D-12).
+    """
     return json.dumps(
-        obj,
+        normalize_newlines(obj),
         sort_keys=True,
         separators=(",", ":"),
         ensure_ascii=False,
