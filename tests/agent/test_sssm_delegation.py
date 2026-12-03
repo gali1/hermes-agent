@@ -91,11 +91,13 @@ def test_scoped_child_cannot_commit_to_the_parent(tmp_path):
     assert after == before, (before, after)
 
 
-def test_unscoped_clone_keeps_the_previous_sharing_semantics(tmp_path):
+def test_unscoped_clone_is_isolated_too(tmp_path):
+    """RT-04: the default clone must not be able to write the parent's chain."""
     eng = _engine(tmp_path)
     clone = eng.clone_for_agent()
-    assert clone.state is eng.state
-    assert getattr(clone, "_child_bundle", None) is None
+    assert getattr(clone, "_state_sink", "missing") is None
+    assert clone.state is not eng.state
+    assert clone.state.objective == eng.state.objective
 
 
 def test_bundle_is_bounded(tmp_path):

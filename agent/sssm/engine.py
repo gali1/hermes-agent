@@ -23,6 +23,7 @@ message; the host system prompt keeps its authority.  Standard library only.
 
 from __future__ import annotations
 
+import copy
 import hashlib
 import inspect
 import json
@@ -630,7 +631,19 @@ def _tool_evidence(
 
 
 def classify_tool_result(text: str) -> tuple[str, str]:
-    """Return ``(status, error)`` for a tool row; ``unknown`` when there is no content."""
+    """Return ``(status, error)`` for a tool row; ``unknown`` when the outcome is not known.
+
+    Delegates to :func:`agent.sssm.observe.classify_tool_result` so the engine and the
+    transition path cannot disagree (RT-02: the engine's local copy called
+    "exit status unknown" a success).
+    """
+    try:
+        from agent.sssm.observe import classify_tool_result as _observe_classify
+
+        status, error, _exit_code = _observe_classify(text)
+        return status, error
+    except Exception:  # noqa: BLE001 - observation module absent: fall back below
+        pass
     stripped = (text or "").strip()
     if not stripped:
         return "unknown", ""
@@ -841,8 +854,9 @@ class SssmContextEngine(_ContextEngineBase):  # type: ignore[misc,valid-type]
         """Persist the whole state once (per-turn granularity); skip exact repeats."""
         self._last_reason = reason
         if self._state_sink is None:
-            if bump:
-                self._state.version += 1
+            # RT-07: with no store attached there are no versions. Bumping a number
+            # here invents history a reader would take as persisted.
+            self._local_commits = getattr(self, "_local_commits", 0) + 1
             return
         digest = _digest(self._state.to_dict())
         if digest and digest == self._committed_digest:
@@ -1439,7 +1453,9 @@ class SssmContextEngine(_ContextEngineBase):  # type: ignore[misc,valid-type]
             hermes_home=self._hermes_home,
             model=self._model,
             session_id=self._session_id,
-            state_sink=self._state_sink,
+            # RT-04: a clone must never write the parent's chain. The child gets its
+            # own copy of the state and no sink, scoped or not.
+            state_sink=None,
             state_provider=None,
         )
         if delegation_scope:
@@ -1452,7 +1468,10 @@ class SssmContextEngine(_ContextEngineBase):  # type: ignore[misc,valid-type]
                 logger.warning("sssm: child bundle failed; child starts without parent state", exc_info=True)
                 object.__setattr__(clone, "_state_sink", None)
         else:
-            object.__setattr__(clone, "_state", self._state)
+            try:
+                object.__setattr__(clone, "_state", copy.deepcopy(self._state))
+            except Exception:
+                object.__setattr__(clone, "_state", self._state)
         return clone
 
     # -- SSSM tool ---------------------------------------------------------

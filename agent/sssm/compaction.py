@@ -421,7 +421,7 @@ class ContextCompactionEngine:
             joined = " / ".join(part for part in (phase, progress) if part)
             lines.append(f"PHASE / PROGRESS: {joined}")
         if _attr(state, "next_action", ""):
-            lines.append(f"NEXT ACTION: {_one_line(_attr(state, 'next_action'), 400)}")
+            lines.append(f"PROPOSED NEXT ACTION (requires its preconditions to still hold): {_one_line(_attr(state, 'next_action'), 400)}")
 
         facts = [
             c

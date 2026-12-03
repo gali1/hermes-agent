@@ -311,7 +311,10 @@ integrity failure or a write the installed backend cannot perform.
 
 ```bash
 python3 -m pytest tests/agent/test_sssm_*.py -q
-# no pytest available? each file is also a plain assert script:
+# no pytest available? the stdlib-only modules still run standalone:
+#   python3 tests/agent/test_sssm_store.py
+# Files that import pytest (bridge, delegation, durability, modes, long-horizon,
+# long-input, compaction-stress, cli-surface) require pytest itself — RT-08.
 python3 tests/agent/test_sssm_store.py
 ```
 

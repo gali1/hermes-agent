@@ -77,6 +77,40 @@ def _schema_module() -> Any:
         return None
 
 
+def _verify_bundle_chain(bundle: dict) -> None:
+    """RT-03: reject a bundle whose recorded version chain does not verify.
+
+    Exports carry per-version payload hashes and parent links. An impostor can
+    recompute them, so this is not a signature — but it catches tampering that
+    leaves the chain internally inconsistent, and stops a bundle whose hashes were
+    edited or dropped from being treated as authoritative.
+    """
+    versions = bundle.get("versions")
+    if not isinstance(versions, list) or not versions:
+        return
+    previous: str | None = None
+    try:
+        ordered = sorted(versions, key=lambda entry: int(entry.get("version") or 0))
+    except (TypeError, ValueError, AttributeError):
+        raise ValueError("import_invalid: malformed versions list")
+    for entry in ordered:
+        if not isinstance(entry, dict):
+            raise ValueError("import_invalid: malformed versions list")
+        payload = entry.get("payload")
+        recorded = entry.get("payload_hash")
+        if recorded:
+            if not isinstance(payload, dict) or payload_hash(payload) != recorded:
+                raise ValueError(
+                    "import_invalid: forged version payload_hash at v%s" % entry.get("version")
+                )
+        parent = entry.get("parent_hash")
+        if parent and previous and parent != previous:
+            raise ValueError(
+                "import_invalid: broken parent_hash chain at v%s" % entry.get("version")
+            )
+        previous = recorded or previous
+
+
 def _to_payload(state: Any) -> dict:
     if isinstance(state, Mapping):
         return {key: value for key, value in state.items()}
@@ -775,6 +809,33 @@ class SemanticStateManager:
         reason = str(_get(transition, "reason", "") or "")
         actor = str(_get(transition, "actor", "agent") or "agent")
         explicit = _get(transition, "payload", None) or _get(transition, "state", None)
+        if explicit is not None:
+            probe = explicit.to_payload() if hasattr(explicit, "to_payload") else dict(explicit)
+            required = {"task_id", "objective_original", "objective_current", "version"}
+            if not required.issubset(set(probe or {})):
+                # RT-06: a fragment used to overwrite the whole document. Apply it to
+                # the current state instead, so objective/requirements survive.
+                try:
+                    from .transition import StateTransitionEngine  # noqa: WPS433
+
+                    engine = StateTransitionEngine(self.config)
+                except Exception as exc:  # noqa: BLE001
+                    raise ValueError("transition_requires_state: cannot apply a fragment") from exc
+                tid = str(_get(transition, "task_id", "") or "")
+                current = self.load(tid) if tid else self.current()
+                if current is None:
+                    raise ValueError("transition_requires_state: no base state to apply onto")
+                try:
+                    applied = engine.apply(current, transition)
+                except Exception as exc:  # noqa: BLE001
+                    raise ValueError(f"transition_invalid: {exc}") from exc
+                return self.save(
+                    kind=kind,
+                    reason=reason or "transition",
+                    actor=actor,
+                    state=applied,
+                    expected_version=int(getattr(current, "version", 0) or 0),
+                )
         engine = None
         if explicit is None:
             try:
@@ -956,6 +1017,7 @@ class SemanticStateManager:
         recorded = bundle.get("payload_hash")
         if recorded and payload_hash(payload) != recorded:
             raise ValueError("import_invalid: payload_hash mismatch")
+        _verify_bundle_chain(bundle)
 
         existing = self.store.get_task(task_id)
         if existing and int(existing["current_version"]) > 0:
@@ -966,10 +1028,11 @@ class SemanticStateManager:
                     "task_id": task_id,
                     "version": int(existing["current_version"]),
                 }
-            if payload.get("objective_original") != existing.get("objective_original"):
-                bundle_note = "objective_original_preserved"
-            else:
-                bundle_note = ""
+            if str(payload.get("objective_original") or "") != str(existing.get("objective_original") or ""):
+                # RT-03: an import may not rewrite the immutable objective of a task
+                # that already exists, and it may not silently drop its history.
+                raise ValueError("import_invalid: objective_rewrite")
+            bundle_note = ""
         else:
             bundle_note = ""
             now = _now()

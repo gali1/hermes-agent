@@ -302,7 +302,36 @@ def classify_tool_result(text: str) -> tuple[str, str, int | None]:
 
     if exit_code is not None and exit_code != 0:
         return "observed_failure", f"exit code {exit_code}", exit_code
+    if exit_code is None and _looks_indeterminate(lowered):
+        # RT-02: "exit status unknown" / "still running" / "connection dropped" is not
+        # success. Without an observation the action stays unknown; it is never
+        # recorded as completed and never retried blindly.
+        return "unknown", "", exit_code
     return "observed_success", "", exit_code
+
+
+_INDETERMINATE_MARKERS = (
+    "exit status unknown",
+    "result unknown",
+    "outcome unknown",
+    "unknown outcome",
+    "status: unknown",
+    "timed out",
+    "connection dropped",
+    "connection reset",
+    "did not return",
+    "no response from",
+    "still running",
+    "in progress",
+    "indeterminate",
+    "outcome not reported",
+    "not reported",
+    "partial output",
+)
+
+
+def _looks_indeterminate(lowered: str) -> bool:
+    return any(marker in lowered for marker in _INDETERMINATE_MARKERS)
 
 
 def _write_target(name: str, args: Mapping[str, Any]) -> str:
