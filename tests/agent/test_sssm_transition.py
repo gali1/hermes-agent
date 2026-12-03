@@ -301,3 +301,22 @@ def _run_standalone() -> int:
 
 if __name__ == "__main__":
     raise SystemExit(_run_standalone())
+
+# --- pytest collection guard (W7) ------------------------------------------
+# The repository-level autouse fixture in tests/conftest.py imports
+# agent.moa_loop -> hermes_yaml -> ruamel. On a host without the project's
+# runtime dependencies that import fails and every test in this module errors at
+# setup, even though SSSM never touches MoA. This module-local fixture shadows
+# it. It is defined only when pytest is importable so the standalone
+# ``python test_sssm_*.py`` runner keeps working without pytest installed.
+try:  # pragma: no cover - exercised by pytest, not by the standalone runner
+    import pytest as _pytest
+except ImportError:  # pragma: no cover
+    _pytest = None
+
+if _pytest is not None:
+
+    @_pytest.fixture(autouse=True)
+    def _moa_caches_isolated():
+        yield
+
