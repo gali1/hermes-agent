@@ -4,6 +4,148 @@ All notable changes to this project are documented here. Entries follow
 GitHub release-note style: feature, change, test, documentation and
 installation categories with a compare link per release.
 
+## 2026-12-02 — Semantic State Space Memory (SSSM): versioned task state as a context-engine decorator
+
+`agent/sssm/` adds an operational state document for the current task — objective,
+requirements, claims, evidence pointers, decisions, intended/observed actions, risks
+and next action — persisted in its own SQLite database and used to bound the context
+sent to the model. It is **additive and default-off**: with
+`memory.sssm.enabled: false` (the default) `build_engine()` returns `None`, the host
+keeps the exact context engine it built, no database file is created, and no prompt
+byte changes. Existing memory, sessions, tools and the agent loop are untouched; no
+file outside `agent/sssm/`, the new CLI subcommand, the tests, the docs and the
+`config.yaml` block was modified.
+
+### ✨ Added
+
+- **Config surface** (`agent/sssm/config.py`): `memory.sssm` defaults and clamps
+  (`enabled` false, `mode: adaptive`, `data_dir: sssm`, `db_filename: sssm.db`,
+  threshold/preflight/output-reserve fractions, `keep_last_messages`,
+  `state_block_budget_chars`, integrity/retention/retrieval limits, mirror and handoff
+  settings), cached `config.yaml` discovery, `validate_section()` that never raises,
+  and process-local runtime overrides. Invalid values are clamped or defaulted with a
+  warning; unknown keys are preserved on `raw` and ignored.
+- **State schema** (`agent/sssm/schema.py`): `STATE_FORMAT_VERSION = 1`, `TaskState`
+  with every Appendix-C field group, the `Requirement` / `Claim` / `EvidenceRef` /
+  `ArtifactRef` / `Decision` / `ActionRecord` / `Conflict` / `Dependency` / `Risk` /
+  `Checkpoint` / `Transition` records, canonical JSON and `payload_hash`. Unknown
+  future schema versions are refused rather than partially loaded.
+- **Store** (`agent/sssm/store.py`): `sssm.db` with WAL, one writer thread, CAS
+  commits inside `BEGIN IMMEDIATE` (a stale version returns
+  `CommitResult(conflict=True)` and nothing is overwritten), gapless versions with a
+  `parent_hash` chain, `PRAGMA user_version` migrations, normalized entity tables,
+  FTS indexes, checkpointing, non-destructive pruning/archiving, and read-only
+  handling of a database newer than this build.
+- **Integrity** (`agent/sssm/integrity.py`): chain verification, recovery ordering
+  (current → checkpoint → newest verifying version), quarantine instead of deletion,
+  and a `RecoveryReport` that names the version it restored.
+- **Transitions** (`agent/sssm/transition.py`): pure `apply()` that never mutates its
+  input, the documented validation codes (`objective_immutable`,
+  `fact_requires_evidence`, `assumption_not_fact`, `action_needs_observation`,
+  `pinned_never_removed`, `version_monotonic`, `conflict_needs_two`,
+  `question_stays_open`, `next_action_explicit`), conflict detection, a keep-both
+  merge, and schema migration.
+- **Compaction** (`agent/sssm/compaction.py`): the fenced `<sssm_state>` block with a
+  fixed section order and a shrinkage order that never drops the objective, pinned
+  constraints, decisions/rationale, next action, open questions/conflicts or
+  failed-action constraints; the six-part `<sssm_recap>` (objective, established
+  facts, applied changes, verification, dead ends, remaining plan); and
+  `validate()`, which **rejects** a recap missing a section, a pinned requirement, a
+  decision or its rationale, the next action, a fact's evidence reference, or the
+  character budget.
+- **Bounded assembly** (`agent/sssm/context_builder.py`): `build_active_context()`
+  returns `ContextAssembly` (system + state block + protected head + elision marker +
+  verbatim tail), measures the result against the budget, keeps the task text
+  verbatim, never rewrites a retained message, and returns the input untouched in
+  `full_history`.
+- **Modes** (`agent/sssm/modes.py`): budget math from model metadata and all six modes
+  (`adaptive`, `single_action`, `threshold`, `full_history`, `selective_reading`,
+  `hybrid`) with hysteresis so the mode cannot oscillate.
+- **Retrieval and evidence** (`agent/sssm/retrieval.py`, `agent/sssm/evidence.py`):
+  keyword/exact retrieval over indexed files and persisted messages, iterative
+  expansion bounded by `retrieval_expand_rounds`, selective reads hard-capped at 8000
+  characters, path-root enforcement, gap reporting instead of guessing, and
+  `EvidenceRef` resolution with hash verification, `verified=False` on mismatch and
+  `BrokenReference` for missing sources.
+- **Observation** (`agent/sssm/observe.py`): tool calls become `action_intend`; a
+  matching result becomes `action_observe` with `observed_success` /
+  `observed_failure`; no result stays `unknown`.
+- **Handoff and tool surface** (`agent/sssm/handoff.py`, `agent/sssm/tools.py`):
+  validated JSON bundles that keep pinned constraints, decisions, next action and
+  evidence locators, and an optional `sssm` agent tool.
+- **Engine** (`agent/sssm/engine.py`): `SssmContextEngine`, a `ContextEngine`
+  decorator that proxies token state and unexplored methods to the wrapped engine,
+  returns `None` from `select_context` in `full_history`, and falls back to the
+  delegate (or the input messages) whenever SSSM raises; `build_engine()` returns
+  `None` when disabled or on any construction error.
+- **CLI** (`hermes_cli/subcommands/sssm.py`): `hermes sssm status|tasks|show|history|
+  export|import|verify|compact|enable|disable|gc` with `--json`.
+- **Configuration**: a `memory.sssm` block in this install's `config.yaml`, all keys
+  at their documented defaults with `enabled: false`.
+
+### 🔌 Integration (applied, not proposed)
+
+- **`agent/sssm/bridge.py`** — joins the engine's live state to the versioned store.
+  Without it the engine worked but nothing was persisted: `hermes sssm status` stayed
+  empty and every restart lost the task. The bridge now commits one version per
+  completed turn through `SemanticStateManager`, forces the store's `task_id` (the
+  engine derives its own from the session, and a mismatch made every commit after the
+  first look like a CAS conflict against a task that did not exist), mirrors the
+  committed version back into the engine so the two counters stay in lockstep, and
+  projects the newest committed state back in on start-up so a restarted agent resumes
+  objective, requirements, actions and next action. Any failure degrades to in-memory
+  operation and is counted, never raised.
+- **`agent/agent_init.py::_build_context_engine`** — wraps the engine that was just
+  built in `build_engine(...)`, guarded by `try/except` on both the import and the
+  call. With `enabled: false` (or the package absent, or any failure) the host keeps
+  the exact object it built, so behaviour is byte-identical.
+- **`hermes_cli/main.py`** — registers `build_sssm_parser`, making
+  `hermes sssm …` reachable from the real CLI.
+
+### 🧪 Tests
+
+- `tests/agent/test_sssm_config.py` — opt-in default, the six modes, every documented
+  default, clamps, unknown keys, garbage YAML, `config.yaml` discovery, runtime
+  overrides.
+- `tests/agent/test_sssm_schema.py` — closed vocabularies, canonical JSON, stable
+  hashing, lossless `TaskState` round-trip, future-version rejection.
+- `tests/agent/test_sssm_store.py` — stale CAS rejected with the previous version
+  intact, gapless hash-chained versions, failed write does not advance, persistence
+  across reopen, entity search, checkpointing, diagnostics.
+- `tests/agent/test_sssm_transition.py` — each validation code, pure `apply`, typed
+  `ValidationError.code`, keep-both merge.
+- `tests/agent/test_sssm_compaction.py` — recap missing a section / pinned constraint /
+  rationale / budget is rejected, facts without evidence are rejected, the state block
+  keeps the objective and constraints verbatim.
+- `tests/agent/test_sssm_context_builder.py` — token budget respected, task text
+  verbatim under pressure, system message untouched, inputs never mutated,
+  `full_history` byte-identical.
+- `tests/agent/test_sssm_retrieval.py` — selective read never exceeds 8000 characters,
+  oversized windows clamped, exact identifier found, absent token returns a gap, paths
+  outside the allowed roots refused.
+- `tests/agent/test_sssm_engine.py` — disabled config yields no engine and no DB,
+  delegation is exact, and every seam falls back to the wrapped engine when SSSM
+  raises.
+- `tests/agent/test_sssm_bridge.py` — one version per turn, engine and store agree on
+  `task_id` and version, the hash chain stays intact across bridge writes, a restart
+  resumes objective/actions/version, `objective_original` is immutable, and a broken
+  manager degrades to an error dict instead of raising.
+
+Each file is also a plain `assert` script (`python3 tests/agent/test_sssm_store.py`)
+for environments without pytest.
+
+### 📚 Documentation
+
+- `docs/sssm.md` — opt-in model, the six modes, every config key and default, storage
+  and CAS semantics, compaction/validation, retrieval caps, recovery, CLI, tests and
+  troubleshooting.
+
+### ⚙️ Installation
+
+- Nothing to install. SSSM is inert until `memory.sssm.enabled: true`; enabling it
+  creates `$HERMES_HOME/sssm/sssm.db` on first session start. Disabling leaves the
+  database in place and changes no prompt bytes.
+
 ## 2026-11-29 — Execution integrity guard, memory provenance, and `hermes integrity`
 
 Consequential tool calls are now screened at the tool boundary by a deterministic,

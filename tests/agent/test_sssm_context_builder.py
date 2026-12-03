@@ -1,0 +1,192 @@
+"""Contract tests for ``agent.sssm.context_builder`` (spec §5.7).
+
+The two acceptance-critical properties:
+
+* the assembled request stays inside the token budget, and
+* the task (original objective + pinned constraints) survives verbatim,
+  because dropping it to save tokens is the failure mode SSSM exists to avoid.
+"""
+
+from __future__ import annotations
+
+import copy
+import sys
+import traceback
+from pathlib import Path
+
+_REPO_ROOT = Path(__file__).resolve().parents[2]
+if str(_REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(_REPO_ROOT))
+
+
+def _mod(name: str):
+    import importlib
+
+    try:
+        return importlib.import_module(name)
+    except Exception as exc:  # pragma: no cover
+        raise AssertionError(f"{name} is not importable yet: {exc}") from exc
+
+
+OBJECTIVE = (
+    "Implement SSSM as a ContextEngine decorator that never removes an existing "
+    "capability and never touches run_agent.py or agent/memory/*"
+)
+PINNED = "preserve full_history behaviour byte for byte"
+
+
+def _state():
+    schema = _mod("agent.sssm.schema")
+    return schema.TaskState(
+        task_id="t-ctx",
+        version=5,
+        objective_original=OBJECTIVE,
+        objective_current=OBJECTIVE,
+        requirements=[schema.Requirement(id="r1", kind="constraint", text=PINNED)],
+        claims=[
+            schema.Claim(
+                id="f1",
+                claim_type="fact",
+                text="the host calls select_context per request",
+                evidence_ids=["e1"],
+            )
+        ],
+        evidence=[schema.EvidenceRef(id="e1", kind="file", locator="file:agent/conversation_loop.py")],
+        next_action="assemble the request",
+    )
+
+
+def _block(state) -> str:
+    compaction = _mod("agent.sssm.compaction")
+    config = _mod("agent.sssm.config")
+    engine = compaction.ContextCompactionEngine(config.load_config(section={"enabled": True}))
+    return engine.render_state_block(state, budget_chars=2600)
+
+
+def _messages(count: int = 40, size: int = 300):
+    messages = [{"role": "system", "content": "You are a careful engineer. " + "x" * 150}]
+    for index in range(count):
+        role = "user" if index % 2 == 0 else "assistant"
+        messages.append({"role": role, "content": f"message {index}: " + "y" * size})
+    return messages
+
+
+def _build(messages, state, block, *, budget_tokens=1200, mode=None, config=None):
+    builder = _mod("agent.sssm.context_builder")
+    cfg = config or _mod("agent.sssm.config").load_config(section={"enabled": True})
+    return builder.build_active_context(
+        messages=messages,
+        state=state,
+        block=block,
+        mode=mode,
+        budget_tokens=budget_tokens,
+        config=cfg,
+    )
+
+
+# --------------------------------------------------------------------------- #
+# the budget
+# --------------------------------------------------------------------------- #
+def test_assembly_respects_the_token_budget():
+    state = _state()
+    messages = _messages()
+    block = _block(state)
+    assembly = _build(messages, state, block, budget_tokens=1200)
+
+    assert assembly.budget_tokens == 1200
+    assert assembly.estimated_tokens <= 1200, assembly.summary()
+    assert len(assembly.messages) < len(messages), "an over-budget tail must be elided"
+    # chars/4 must also agree, so the measurement is not optimistic
+    total_chars = sum(len(str(m.get("content", ""))) for m in assembly.messages)
+    assert total_chars <= 4 * 1200 + 200, (total_chars, assembly.summary())
+
+
+def test_assembly_keeps_the_task_verbatim_under_pressure():
+    state = _state()
+    messages = _messages(count=60, size=400)
+    block = _block(state)
+    assembly = _build(messages, state, block, budget_tokens=900)
+
+    joined = "\n".join(str(m.get("content", "")) for m in assembly.messages)
+    assert OBJECTIVE in joined, "the original objective must survive the budget"
+    assert PINNED in joined, "pinned constraints must survive the budget"
+    assert assembly.injected is True
+
+
+def test_block_is_injected_once_and_accounted_for():
+    state = _state()
+    block = _block(state)
+    assembly = _build(_messages(count=4), state, block, budget_tokens=8000)
+    occurrences = sum(1 for m in assembly.messages if block in str(m.get("content", "")))
+    assert occurrences == 1, "the state block must appear exactly once"
+    assert assembly.block_chars == len(block)
+
+
+# --------------------------------------------------------------------------- #
+# structure / no rewriting
+# --------------------------------------------------------------------------- #
+def test_system_message_is_preserved_first_and_unmodified():
+    state = _state()
+    messages = _messages(count=10)
+    assembly = _build(messages, state, _block(state), budget_tokens=1500)
+    assert assembly.messages[0] is messages[0]
+    assert assembly.messages[0]["content"] == messages[0]["content"]
+    assert assembly.messages[0]["role"] == "system"
+
+
+def test_input_messages_are_not_mutated():
+    state = _state()
+    messages = _messages(count=20)
+    before = copy.deepcopy(messages)
+    _build(messages, state, _block(state), budget_tokens=1000)
+    assert messages == before
+
+
+def test_full_history_returns_the_input_untouched():
+    state = _state()
+    messages = _messages(count=20, size=2000)
+    assembly = _build(messages, state, _block(state), budget_tokens=100, mode="full_history")
+    assert assembly.mode == "full_history"
+    assert assembly.injected is False
+    assert assembly.messages == messages
+    assert assembly.messages[0] is messages[0]
+
+
+def test_assembly_sequence_interface():
+    state = _state()
+    assembly = _build(_messages(count=6), state, _block(state), budget_tokens=4000)
+    assert len(assembly) == len(assembly.messages)
+    assert list(assembly)[0] is assembly.messages[0]
+    summary = assembly.summary()
+    assert summary["messages"] == len(assembly.messages)
+    assert summary["mode"] in (
+        "adaptive",
+        "single_action",
+        "threshold",
+        "full_history",
+        "selective_reading",
+        "hybrid",
+    )
+
+
+# --------------------------------------------------------------------------- #
+# standalone runner
+# --------------------------------------------------------------------------- #
+def _run_standalone() -> int:
+    failures = 0
+    names = [n for n in sorted(globals()) if n.startswith("test_") and callable(globals()[n])]
+    for name in names:
+        try:
+            globals()[name]()
+        except Exception:
+            failures += 1
+            print(f"FAIL {name}")
+            traceback.print_exc()
+        else:
+            print(f"PASS {name}")
+    print(f"\n{len(names) - failures} passed, {failures} failed ({len(names)} total)")
+    return 1 if failures else 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(_run_standalone())

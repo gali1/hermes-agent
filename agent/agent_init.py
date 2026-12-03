@@ -1839,6 +1839,20 @@ def _build_context_engine(agent, _agent_cfg, cs, _custom_providers, _effective_c
             min_tail_user_messages=cs.min_tail_users, tail_mode=cs.tail_mode,
             custom_providers=_custom_providers,
         )
+    # SSSM (opt-in, memory.sssm.enabled) decorates the engine that was just built.
+    # Any failure here leaves the host with the exact engine it had before.
+    try:
+        from agent.sssm.engine import build_engine as _sssm_build_engine
+    except Exception:
+        _sssm_build_engine = None
+    if _sssm_build_engine is not None:
+        try:
+            agent.context_compressor = (
+                _sssm_build_engine(agent.context_compressor, agent=agent, agent_cfg=_agent_cfg)
+                or agent.context_compressor
+            )
+        except Exception:
+            pass
     _bind_session_state = getattr(agent.context_compressor, "bind_session_state", None)
     if callable(_bind_session_state):
         from agent.conversation_compression import context_engine_persistence, context_engine_session_db

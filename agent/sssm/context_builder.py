@@ -1,0 +1,835 @@
+"""Bounded request assembly for SSSM.
+
+Invariants
+----------
+* Nothing retained is rewritten. The system prompt, the retained head, the
+  retained tail and every message the caller passed in are forwarded as the
+  *same* dict objects; only the state block, the elision marker and evidence
+  slices are new messages.
+* The task text always survives verbatim: the original objective and every
+  pinned requirement are rendered byte-for-byte into the state block.
+* Older turns are never silently discarded. One explicit elision marker states
+  how many messages and turns were dropped and reminds the model that the
+  originals remain in the session store.
+* The assembled request is measured and kept within ``Budget.compaction_threshold``.
+  If the fixed parts alone exceed it, the overage is logged rather than
+  resolved by deleting a constraint.
+* ``full_history`` returns the input list untouched (byte-equivalent behaviour).
+"""
+
+from __future__ import annotations
+
+import json
+import logging
+from dataclasses import dataclass, field
+from typing import Any, Mapping, Sequence
+
+from .modes import MODES, Budget, config_value
+
+logger = logging.getLogger(__name__)
+
+CHARS_PER_TOKEN = 4
+MESSAGE_OVERHEAD_TOKENS = 4
+
+ELISION_MARKER_PREFIX = "[sssm:elided"
+EVIDENCE_FENCE_OPEN = "<sssm_evidence>"
+EVIDENCE_FENCE_CLOSE = "</sssm_evidence>"
+
+DEFAULT_KEEP_LAST = 6
+DEFAULT_PROTECT_FIRST_N = 3
+DEFAULT_STATE_BLOCK_CHARS = 2600
+DEFAULT_MAX_TURNS = 40
+
+__all__ = [
+    "ContextAssembly",
+    "ELISION_MARKER_PREFIX",
+    "active_messages",
+    "build_active_context",
+    "estimate_message_tokens",
+    "estimate_messages_tokens",
+    "estimate_tokens",
+    "render_state_block_fallback",
+]
+
+
+# ---------------------------------------------------------------------------
+# measurement
+# ---------------------------------------------------------------------------
+
+
+def estimate_tokens(text: str | None) -> int:
+    """Rough token estimate: ceil(chars / 4), never 0 for non-empty text.
+
+    Byte-identical in spirit to ``agent.model_metadata.estimate_tokens_rough``
+    but dependency-free, because this module must import with the stdlib only.
+    """
+    if not text:
+        return 0
+    return (len(str(text)) + CHARS_PER_TOKEN - 1) // CHARS_PER_TOKEN
+
+
+def _content_text(content: Any) -> str:
+    if content is None:
+        return ""
+    if isinstance(content, str):
+        return content
+    if isinstance(content, (list, tuple)):
+        parts: list[str] = []
+        for part in content:
+            if isinstance(part, str):
+                parts.append(part)
+            elif isinstance(part, Mapping):
+                text = part.get("text")
+                if isinstance(text, str):
+                    parts.append(text)
+                elif part.get("type") == "image":
+                    parts.append("[image]")
+        return "\n".join(parts)
+    return str(content)
+
+
+def estimate_message_tokens(message: Mapping[str, Any]) -> int:
+    """Estimate one message, charging role overhead and tool-call arguments."""
+    if not isinstance(message, Mapping):
+        return estimate_tokens(str(message))
+    total = MESSAGE_OVERHEAD_TOKENS
+    total += estimate_tokens(str(message.get("role") or ""))
+    total += estimate_tokens(_content_text(message.get("content")))
+    tool_calls = message.get("tool_calls")
+    if tool_calls:
+        total += estimate_tokens(
+            json.dumps(tool_calls, ensure_ascii=False, default=str)
+        )
+    return total
+
+
+def estimate_messages_tokens(messages: Sequence[Mapping[str, Any]]) -> int:
+    return sum(estimate_message_tokens(message) for message in messages)
+
+
+# ---------------------------------------------------------------------------
+# duck-typed state access (TaskState is defined in schema.py, written in parallel)
+# ---------------------------------------------------------------------------
+
+
+def _attr(obj: Any, name: str, default: Any = None) -> Any:
+    if obj is None:
+        return default
+    if isinstance(obj, Mapping):
+        return obj.get(name, default)
+    return getattr(obj, name, default)
+
+
+def _sequence(value: Any) -> list[Any]:
+    if not value:
+        return []
+    if isinstance(value, (list, tuple)):
+        return list(value)
+    try:
+        return list(value)
+    except TypeError:
+        return []
+
+
+def _task_text(state: Any) -> str:
+    """The immutable task wording; never summarised."""
+    return (
+        _attr(state, "objective_original", "")
+        or _attr(state, "objective_current", "")
+        or ""
+    )
+
+
+def _pinned_requirements(state: Any) -> list[Any]:
+    getter = getattr(state, "pinned_requirements", None)
+    if callable(getter):
+        try:
+            return _sequence(getter())
+        except Exception:  # pragma: no cover - defensive
+            logger.debug("pinned_requirements() failed", exc_info=True)
+    selected = []
+    for req in _sequence(_attr(state, "requirements", [])):
+        if not _attr(req, "pinned", True):
+            continue
+        if str(_attr(req, "status", "active") or "active") not in ("active", ""):
+            continue
+        if _attr(req, "text", ""):
+            selected.append(req)
+    return selected
+
+
+def _relevant_claims(state: Any, claim_type: str) -> list[Any]:
+    return [
+        claim
+        for claim in _sequence(_attr(state, "claims", []))
+        if str(_attr(claim, "claim_type", "") or "") == claim_type
+        and str(_attr(claim, "status", "open") or "open")
+        not in ("superseded", "refuted")
+    ]
+
+
+def _first_sentence(text: str) -> str:
+    for terminator in (". ", ".\n", "!"):
+        idx = text.find(terminator)
+        if 0 <= idx < 160:
+            return text[: idx + 1].strip()
+    return text if len(text) <= 160 else text[:157].rstrip() + "..."
+
+
+def _ev_ids(obj: Any) -> list[str]:
+    ids = _attr(obj, "evidence_ids", []) or _attr(obj, "evidence_id", [])
+    if isinstance(ids, str):
+        return [ids] if ids else []
+    return [str(item) for item in _sequence(ids) if item]
+
+
+def _ev_suffix(obj: Any) -> str:
+    ids = _ev_ids(obj)
+    return "".join(f" [ev:{ev}]" for ev in ids[:3])
+
+
+# ---------------------------------------------------------------------------
+# state block rendering (fallback until/unless compaction.py is importable)
+# ---------------------------------------------------------------------------
+
+
+def render_state_block_fallback(
+    state: Any,
+    *,
+    budget_chars: int = DEFAULT_STATE_BLOCK_CHARS,
+    mode: str = "adaptive",
+    tier: int = 0,
+) -> str:
+    """Render the fenced state block in the fixed, cache-stable section order.
+
+    ``tier`` is the shrinkage level (0 = full, 4 = most compressed). Objective,
+    pinned constraints, decisions, next action, questions and conflicts are never
+    shrunk: the guide forbids losing a constraint to satisfy a budget.
+    """
+    version = _attr(state, "version", 0) or 0
+    task_id = _attr(state, "task_id", "") or ""
+    lines: list[str] = [
+        f'<sssm_state version="{version}" task="{task_id}" mode="{mode}">'
+    ]
+
+    objective = _task_text(state)
+    if objective:
+        lines.append(f"OBJECTIVE (original): {objective}")
+    current = _attr(state, "objective_current", "") or ""
+    if current and current != objective:
+        reason = _attr(state, "objective_change_reason", "") or ""
+        suffix = f" (changed: {reason})" if reason else ""
+        lines.append(f"OBJECTIVE (current): {current}{suffix}")
+
+    requirements = _pinned_requirements(state)
+    if requirements:
+        lines.append("HARD CONSTRAINTS / PINNED:")
+        for req in requirements:
+            text = _attr(req, "text", "") or ""
+            if not text:
+                continue
+            req_id = _attr(req, "id", "") or ""
+            label = f"  - [{req_id}] {text}" if req_id else f"  - {text}"
+            lines.append(label)
+
+    phase = _attr(state, "phase", "") or ""
+    progress = _attr(state, "progress", "") or ""
+    summary = " ".join(part for part in (phase, progress) if part)
+    if summary:
+        lines.append(f"PHASE / PROGRESS: {summary}")
+
+    next_action = _attr(state, "next_action", "") or ""
+    if next_action:
+        lines.append(f"NEXT ACTION: {next_action}")
+
+    facts = _relevant_claims(state, "fact")
+    if facts:
+        lines.append("ESTABLISHED FACTS:")
+        for claim in facts:
+            text = _attr(claim, "text", "") or ""
+            if tier >= 4:
+                text = _first_sentence(text)
+            lines.append(f"  - {text}{_ev_suffix(claim)}")
+
+    decisions = _sequence(_attr(state, "decisions", []))
+    if decisions:
+        lines.append("DECISIONS:")
+        for decision in decisions:
+            text = _attr(decision, "text", "") or ""
+            rationale = _attr(decision, "rationale", "") or ""
+            body = f"{text} — because {rationale}" if rationale else text
+            lines.append(f"  - {body}{_ev_suffix(decision)}")
+
+    failed = [
+        action
+        for action in _sequence(_attr(state, "actions", []))
+        if str(_attr(action, "status", "") or "") == "observed_failure"
+    ]
+    if failed:
+        lines.append("FAILED ACTIONS:")
+        for action in failed:
+            intent = _attr(action, "intent", "") or ""
+            error = _attr(action, "error", "") or ""
+            body = f"{intent} → {error}" if error else intent
+            lines.append(f"  - {body}{_ev_suffix(action)}")
+
+    if tier < 2:
+        successes = [
+            action
+            for action in _sequence(_attr(state, "actions", []))
+            if str(_attr(action, "status", "") or "") == "observed_success"
+        ]
+        if successes:
+            lines.append("DONE:")
+            for action in successes:
+                lines.append(f"  - {_attr(action, 'intent', '') or ''}")
+
+    questions: list[str] = []
+    seen_questions: set[str] = set()
+
+    def _add_question(text: Any) -> None:
+        value = str(text or "").strip()
+        key = " ".join(value.split()).lower()
+        if value and key not in seen_questions:
+            seen_questions.add(key)
+            questions.append(value)
+
+    for question in _sequence(_attr(state, "open_questions", [])):
+        _add_question(question)
+    for claim in _relevant_claims(state, "question"):
+        _add_question(_attr(claim, "text", ""))
+    if questions:
+        lines.append("OPEN QUESTIONS:")
+        for question in questions:
+            lines.append(f"  - {question}")
+
+    conflicts = _sequence(_attr(state, "conflicts", []))
+    if conflicts:
+        lines.append("OPEN CONFLICTS:")
+        for conflict in conflicts:
+            if str(_attr(conflict, "status", "open") or "open") != "open":
+                continue
+            lines.append(
+                f"  - {_attr(conflict, 'description', '') or ''}"
+                f" (A: {_attr(conflict, 'claim_a_id', '')},"
+                f" B: {_attr(conflict, 'claim_b_id', '')})"
+            )
+
+    risks = _sequence(_attr(state, "risks", []))
+    dependencies = _sequence(_attr(state, "dependencies", []))
+    if risks or dependencies:
+        lines.append("DEPENDENCIES / RISKS:")
+        for dependency in dependencies:
+            text = _attr(dependency, "text", "") or ""
+            if tier >= 3:
+                text = _attr(dependency, "id", "") or text
+            lines.append(f"  - dep: {text}")
+        for risk in risks:
+            text = _attr(risk, "text", "") or ""
+            if tier >= 3:
+                text = _attr(risk, "id", "") or _first_sentence(text)
+            severity = _attr(risk, "severity", "") or ""
+            label = f"  - risk({severity}): {text}" if severity else f"  - risk: {text}"
+            lines.append(label)
+
+    evidence = _sequence(_attr(state, "evidence", []))
+    if evidence:
+        if tier >= 1:
+            lines.append(
+                "EVIDENCE INDEX: " + ", ".join(
+                    str(_attr(ref, "id", "") or "") for ref in evidence[:20]
+                )
+            )
+        else:
+            lines.append("EVIDENCE INDEX:")
+            for ref in evidence[:20]:
+                locator = _attr(ref, "locator", "") or ""
+                lines.append(f"  - {_attr(ref, 'id', '')} {locator}".rstrip())
+
+    lines.append("</sssm_state>")
+    return "\n".join(lines)
+
+
+def _render_block(state: Any, *, budget_chars: int, mode: str) -> str:
+    text = ""
+    for tier in range(5):
+        text = render_state_block_fallback(
+            state, budget_chars=budget_chars, mode=mode, tier=tier
+        )
+        if len(text) <= budget_chars:
+            return text
+    logger.warning(
+        "sssm state block exceeds its %d-char budget; keeping every constraint "
+        "and flagging the block as truncated",
+        budget_chars,
+    )
+    return text.replace(" mode=", ' truncated="true" mode=', 1)
+
+
+def _external_renderer() -> Any:
+    """``compaction.render_state_block`` when the sibling module is importable."""
+    try:  # local import: compaction.py and this module are written in parallel
+        from . import compaction
+
+        return getattr(compaction, "render_state_block", None)
+    except Exception:  # pragma: no cover - optional sibling
+        return None
+
+
+def _block_keeps_task_text(block: str, state: Any) -> bool:
+    if state is None:
+        return True
+    objective = _task_text(state)
+    if objective and objective not in block:
+        return False
+    for req in _pinned_requirements(state):
+        text = _attr(req, "text", "") or ""
+        if text and text not in block:
+            return False
+    return True
+
+
+def _resolve_state_block(
+    state: Any, block: str | None, budget_chars: int, mode: str
+) -> str:
+    if block:
+        text = str(block)
+        if not _block_keeps_task_text(text, state):
+            logger.warning(
+                "provided sssm state block drops the task or a pinned constraint; "
+                "rendering a faithful block instead"
+            )
+            return _render_block(state, budget_chars=budget_chars, mode=mode)
+        return text
+    if state is None:
+        return ""
+    external = _external_renderer()
+    if external is not None:
+        text: str | None = None
+        try:
+            text = external(state, budget_chars=budget_chars)
+        except TypeError:
+            try:
+                text = external(state, budget_chars)
+            except Exception:  # pragma: no cover - signature drift
+                text = None
+        except Exception:  # pragma: no cover - renderer failure
+            logger.debug("compaction.render_state_block failed", exc_info=True)
+            text = None
+        if isinstance(text, str) and text and _block_keeps_task_text(text, state):
+            return text
+    return _render_block(state, budget_chars=budget_chars, mode=mode)
+
+
+# ---------------------------------------------------------------------------
+# assembly
+# ---------------------------------------------------------------------------
+
+
+def _elision_marker_text(
+    count: int, *, turns: int = 0, evidence_ids: Sequence[str] = ()
+) -> str:
+    """One explicit, greppable marker for the dropped span."""
+    head = (
+        f"{ELISION_MARKER_PREFIX} {count} earlier message"
+        f"{'' if count == 1 else 's'}"
+    )
+    if turns:
+        head += f" across {turns} turn{'' if turns == 1 else 's'}"
+    tail = (
+        "; omitted from this request to stay within budget. The originals remain "
+        "in the session store and are reachable through the evidence index"
+    )
+    if evidence_ids:
+        tail += "; evidence: " + ", ".join(str(i) for i in evidence_ids[:8])
+    return head + tail + "]"
+
+
+@dataclass
+class ContextAssembly:
+    """The assembled request plus the accounting that produced it.
+
+    Implements the sequence protocol over ``messages`` so callers that expect a
+    plain message list (``for message in assembly``, ``len(assembly)``) work
+    unchanged while ``elided``/``block_chars`` stay inspectable.
+    """
+
+    messages: list[dict[str, Any]]
+    injected: bool = False
+    block_chars: int = 0
+    evidence_injected: list[str] = field(default_factory=list)
+    elided: int = 0
+    mode: str = "adaptive"
+    estimated_tokens: int = 0
+    budget_tokens: int = 0
+    state_block: str = ""
+    elision_markers: list[str] = field(default_factory=list)
+
+    def __iter__(self) -> Any:
+        return iter(self.messages)
+
+    def __len__(self) -> int:
+        return len(self.messages)
+
+    def __getitem__(self, index: Any) -> Any:
+        return self.messages[index]
+
+    def as_messages(self) -> list[dict[str, Any]]:
+        return list(self.messages)
+
+    def summary(self) -> dict[str, Any]:
+        return {
+            "messages": len(self.messages),
+            "injected": self.injected,
+            "block_chars": self.block_chars,
+            "elided": self.elided,
+            "mode": self.mode,
+            "estimated_tokens": self.estimated_tokens,
+            "budget_tokens": self.budget_tokens,
+            "evidence_injected": list(self.evidence_injected),
+        }
+
+
+def _clamp_int(value: Any, low: int, high: int, default: int) -> int:
+    try:
+        number = int(value)
+    except (TypeError, ValueError):
+        return default
+    return min(max(number, low), high)
+
+
+def _resolve_budget(
+    budget: Budget | None, budget_tokens: int | None, config: Any
+) -> Budget:
+    if budget is not None:
+        return budget
+    if not budget_tokens:
+        raise ValueError(
+            "build_active_context requires a Budget or an explicit budget_tokens"
+        )
+    cap = max(int(budget_tokens), 1)
+    return Budget(
+        total_context_limit=cap,
+        compaction_threshold=cap,
+        state_block_budget=_clamp_int(
+            config_value(config, "state_block_budget_chars", DEFAULT_STATE_BLOCK_CHARS),
+            600,
+            12000,
+            DEFAULT_STATE_BLOCK_CHARS,
+        ),
+        max_turns=_clamp_int(
+            config_value(config, "max_turns", DEFAULT_MAX_TURNS),
+            2,
+            200,
+            DEFAULT_MAX_TURNS,
+        ),
+        usable_tokens=cap,
+    )
+
+
+def _split_prefix(
+    messages: Sequence[dict[str, Any]],
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """Split off the leading system messages without reordering anything."""
+    prefix: list[dict[str, Any]] = []
+    index = 0
+    while index < len(messages) and messages[index].get("role") == "system":
+        prefix.append(messages[index])
+        index += 1
+    return prefix, list(messages[index:])
+
+
+def _count_user_turns(messages: Sequence[Mapping[str, Any]]) -> int:
+    return sum(
+        1
+        for message in messages
+        if isinstance(message, Mapping) and message.get("role") == "user"
+    )
+
+
+def _evidence_message(
+    evidence_slices: Sequence[str] | None,
+    evidence_ids: Sequence[str] | None,
+) -> dict[str, Any] | None:
+    chunks = [str(chunk).strip() for chunk in (evidence_slices or []) if chunk]
+    if not chunks:
+        return None
+    body = "\n\n".join(chunks)
+    label = ""
+    if evidence_ids:
+        label = " ids: " + ", ".join(str(i) for i in list(evidence_ids)[:8])
+    content = (
+        f"{EVIDENCE_FENCE_OPEN}{label}\n{body}\n{EVIDENCE_FENCE_CLOSE}"
+    )
+    return {"role": "user", "content": content}
+
+
+def build_active_context(
+    *args: Any,
+    state: Any = None,
+    messages: Sequence[dict[str, Any]] | None = None,
+    budget: Budget | None = None,
+    mode: str | None = None,
+    block: str | None = None,
+    plan: Any = None,
+    retriever: Any = None,
+    budget_tokens: int | None = None,
+    config: Any = None,
+    evidence_slices: Sequence[str] | None = None,
+    evidence_ids: Sequence[str] | None = None,
+    keep_last: int | None = None,
+    protect_first_n: int | None = None,
+) -> ContextAssembly:
+    """Assemble the bounded request: system + state block + head + marker + tail.
+
+    Positional arguments are dispatched by type, so both call shapes work::
+
+        build_active_context(state, messages, budget, mode)
+        build_active_context(messages, state=state, block=block, plan=plan,
+                             retriever=retriever, budget_tokens=n, config=cfg)
+
+    ``retriever`` is accepted for the compaction-engine call site; evidence is
+    appended only from ``evidence_slices`` (or ``evidence_ids``) so assembly can
+    never block on retrieval, and it is appended as a new trailing message so no
+    retained message is rewritten.
+    """
+    for value in args:
+        if value is None:
+            continue
+        if isinstance(value, Budget):
+            budget = value
+        elif isinstance(value, str):
+            mode = value
+        elif isinstance(value, (list, tuple)):
+            if messages is None:
+                messages = value
+            elif state is None:
+                state = value
+            else:
+                raise TypeError("build_active_context received two message lists")
+        else:
+            state = value
+    if messages is None:
+        raise ValueError("build_active_context requires the message list")
+
+    transcript = list(messages)
+    budget = _resolve_budget(budget, budget_tokens, config)
+
+    mode_name = str(
+        mode or config_value(config, "mode", "adaptive") or "adaptive"
+    ).lower()
+    if mode_name not in MODES:
+        logger.debug("unknown sssm mode %r; assembling in adaptive", mode_name)
+        mode_name = "adaptive"
+
+    cap = max(budget.compaction_threshold, 1)
+    if mode_name == "full_history":
+        return ContextAssembly(
+            messages=transcript,
+            injected=False,
+            block_chars=0,
+            elided=0,
+            mode=mode_name,
+            estimated_tokens=estimate_messages_tokens(transcript),
+            budget_tokens=cap,
+        )
+
+    keep_last_count = _clamp_int(
+        keep_last
+        if keep_last is not None
+        else getattr(plan, "keep_last", None)
+        or config_value(config, "keep_last_messages", DEFAULT_KEEP_LAST),
+        1,
+        200,
+        DEFAULT_KEEP_LAST,
+    )
+    protect_count = _clamp_int(
+        protect_first_n
+        if protect_first_n is not None
+        else getattr(plan, "protect_first_n", None)
+        or config_value(config, "protect_first_n", DEFAULT_PROTECT_FIRST_N),
+        0,
+        50,
+        DEFAULT_PROTECT_FIRST_N,
+    )
+
+    prefix, rest = _split_prefix(transcript)
+    block_text = _resolve_state_block(
+        state, block, budget.state_block_budget, mode_name
+    )
+    block_message = (
+        {"role": "user", "content": block_text} if block_text else None
+    )
+
+    fixed_tokens = estimate_messages_tokens(prefix)
+    if block_message is not None:
+        fixed_tokens += estimate_message_tokens(block_message)
+    # Reserve the marker itself so it never pushes the result over budget.
+    marker_reserve = estimate_tokens(_elision_marker_text(9999, turns=999))
+    available = cap - fixed_tokens - marker_reserve
+    if available < 0:
+        available = 0
+
+    head_limit = min(protect_count, len(rest))
+    turn_limit = max(budget.max_turns, 1)
+
+    # Reserve a slice for the original task turn: the state block repeats it, but
+    # keeping the real opening message reads better than a block-only head.
+    head_reserve = 0
+    head_probe = 0
+    head_cap = max(available // 8, 0)
+    for message in rest[:head_limit]:
+        cost = estimate_message_tokens(message)
+        if head_probe + cost > head_cap:
+            break
+        head_probe += cost
+        head_reserve = head_probe
+
+    tail_available = max(available - head_reserve, 0)
+
+    # Mandatory tail: the most recent ``keep_last`` messages, verbatim.
+    tail_start = max(head_limit, len(rest) - keep_last_count)
+    mandatory = rest[tail_start:]
+    mandatory_tokens = estimate_messages_tokens(mandatory)
+    turn_count = 0
+    if mandatory_tokens > tail_available:
+        tail_start = len(rest)
+        tail_tokens = 0
+    else:
+        tail_tokens = mandatory_tokens
+        turn_count = _count_user_turns(mandatory)
+        index = tail_start - 1
+        while index >= head_limit:
+            candidate = rest[index]
+            cost = estimate_message_tokens(candidate)
+            extra_turns = 1 if candidate.get("role") == "user" else 0
+            if tail_tokens + cost > tail_available:
+                break
+            if turn_count + extra_turns > turn_limit:
+                break
+            tail_tokens += cost
+            turn_count += extra_turns
+            tail_start = index
+            index -= 1
+
+    # Head keeps the original task turn (and the first exchanges) when they fit.
+    remaining = available - tail_tokens
+    head_kept = 0
+    while head_kept < head_limit and head_kept < tail_start:
+        cost = estimate_message_tokens(rest[head_kept])
+        if cost > remaining:
+            break
+        remaining -= cost
+        head_kept += 1
+
+    # Whatever the reserved head slice did not need goes back to older tail turns.
+    index = tail_start - 1
+    while index >= head_kept and remaining > 0:
+        candidate = rest[index]
+        cost = estimate_message_tokens(candidate)
+        if cost > remaining:
+            break
+        if candidate.get("role") == "user" and turn_count + 1 > turn_limit:
+            break
+        remaining -= cost
+        tail_tokens += cost
+        if candidate.get("role") == "user":
+            turn_count += 1
+        tail_start = index
+        index -= 1
+
+    # A retained tail must open on a user turn; orphaned tool/assistant replies
+    # are dropped (their count lands in the elision marker).
+    while tail_start < len(rest) and rest[tail_start].get("role") != "user":
+        tail_start += 1
+
+    evidence_message = _evidence_message(evidence_slices, evidence_ids)
+    evidence_injected = (
+        [str(e) for e in (evidence_ids or [])] if evidence_message else []
+    )
+    if retriever is not None and evidence_message is None:
+        # Assembly never calls retrieval itself: a retrieval miss must not block
+        # the request, and evidence text is appended only when the caller already
+        # resolved it. The retriever stays accepted for the engine call site.
+        logger.debug(
+            "sssm assembly: retriever supplied but no evidence slices requested"
+        )
+
+    assembled: list[dict[str, Any]] = []
+    marker_text = ""
+    total = 0
+    while True:
+        head = rest[:head_kept]
+        tail = rest[tail_start:]
+        dropped = rest[head_kept:tail_start]
+        marker_text = (
+            _elision_marker_text(
+                len(dropped),
+                turns=_count_user_turns(dropped),
+                evidence_ids=evidence_ids or (),
+            )
+            if dropped
+            else ""
+        )
+        assembled = list(prefix)
+        if block_message is not None:
+            assembled.append(block_message)
+        assembled.extend(head)
+        if marker_text:
+            assembled.append({"role": "user", "content": marker_text})
+        assembled.extend(tail)
+        if evidence_message is not None:
+            assembled.append(evidence_message)
+        total = estimate_messages_tokens(assembled)
+        if total <= cap:
+            break
+        if head_kept > 0:
+            head_kept -= 1
+            continue
+        if tail_start < len(rest):
+            tail_start += 1
+            # Keep the tail opening on a user turn after trimming mid-turn.
+            while tail_start < len(rest) and rest[tail_start].get("role") != "user":
+                tail_start += 1
+            continue
+        if evidence_message is not None:
+            evidence_message = None
+            evidence_injected = []
+            continue
+        # Fixed parts alone exceed the budget. Never delete a constraint to fit;
+        # report it so the engine can surface ``state_block_oversize``.
+        logger.warning(
+            "sssm assembly exceeds budget (%d > %d tokens) with only the system "
+            "prompt, state block and final message retained",
+            total,
+            cap,
+        )
+        break
+
+    elided = len(rest) - head_kept - (len(rest) - tail_start)
+    markers = [
+        str(message.get("content"))
+        for message in assembled
+        if isinstance(message.get("content"), str)
+        and str(message["content"]).startswith(ELISION_MARKER_PREFIX)
+    ]
+    if elided > 0 and not markers:  # pragma: no cover - defensive
+        logger.warning("sssm dropped %d messages without an elision marker", elided)
+
+    return ContextAssembly(
+        messages=assembled,
+        injected=block_message is not None,
+        block_chars=len(block_text),
+        evidence_injected=evidence_injected,
+        elided=elided,
+        mode=mode_name,
+        estimated_tokens=total,
+        budget_tokens=cap,
+        state_block=block_text,
+        elision_markers=markers,
+    )
+
+
+def active_messages(*args: Any, **kwargs: Any) -> list[dict[str, Any]]:
+    """Convenience wrapper returning the bare message list."""
+    return build_active_context(*args, **kwargs).as_messages()
