@@ -147,6 +147,13 @@ class Hit:
     message_row_id: Optional[int] = None
     session_id: Optional[str] = None
     message_uid: str = ""
+    # Provenance: content hash of the indexed source at index time, the raw
+    # identifier/phrase matched verbatim, and how many times it occurs.  A
+    # caller can hand ``ref()`` to evidence.resolve_ref and get ``verified``
+    # back without trusting the index.
+    sha256: str = ""
+    exact: bool = False
+    occurrences: int = 0
 
     @property
     def evidence_id(self) -> str:
@@ -163,7 +170,7 @@ class Hit:
                 locator=f"session:{self.session_id or ''}#{key}",
                 session_id=self.session_id or "",
                 message_row_id=self.message_row_id,
-                sha256=self.sha256_of_snippet(),
+                sha256=self.sha256 or self.sha256_of_snippet(),
                 resolver_hint="messages row",
             )
         return EvidenceRef(
@@ -173,7 +180,7 @@ class Hit:
             path=self.path,
             line_start=self.line,
             line_end=self.line,
-            sha256="",
+            sha256=self.sha256,
         )
 
     def sha256_of_snippet(self) -> str:
@@ -482,6 +489,7 @@ class EvidenceRetriever:
                 sha256="",
                 size=size,
             )
+            entry.sha256 = sha256_text(entry.text)
             self._files[key] = entry
             self.stats["indexed_files"] = len(self._files)
         return entry.text
@@ -562,10 +570,20 @@ class EvidenceRetriever:
 
     # -- search ---------------------------------------------------------- #
     def search(self, query: str, limit: int = 20, kind: Optional[str] = None) -> list:
-        """Rank indexed files/messages by keyword overlap with *query*."""
+        """Rank indexed files/messages by keyword overlap with *query*.
+
+        An exact identifier or phrase (``DEADBEEFCAFE1234``, ``MAX_POOL_SIZE``,
+        ``sssm-read-tool``) is matched verbatim first: keyword splitting would
+        otherwise lose hyphenated, dotted or camel-case identifiers, so a query
+        that is literally present always outranks mere keyword overlap.  Each
+        source keeps its own hit — nothing is collapsed by content — so both
+        sides of a contradiction, and every version of a versioned fact, remain
+        retrievable.
+        """
         self.stats["searches"] += 1
         terms = _terms(query)
-        if not terms:
+        needle = " ".join(str(query or "").strip().split()).lower()
+        if not terms and len(needle) < 3:
             return []
         phrase = " ".join(str(query or "").lower().split())
         wanted = (kind or "").strip().lower()
@@ -579,7 +597,8 @@ class EvidenceRetriever:
                 hit = _score(
                     entry.text, terms, phrase, str(entry.path), "file",
                     message_row_id=None, session_id=None, message_uid="",
-                    path_bonus=entry.path.name.lower(),
+                    path_bonus=entry.path.name.lower(), needle=needle,
+                    source_sha=entry.sha256,
                 )
                 if hit is not None:
                     hits.append(hit)
@@ -591,10 +610,11 @@ class EvidenceRetriever:
                     message_row_id=message.message_row_id,
                     session_id=message.session_id,
                     message_uid=message.message_uid,
+                    needle=needle, source_sha=message.sha256,
                 )
                 if hit is not None:
                     hits.append(hit)
-        hits.sort(key=lambda h: (-h.score, h.path, h.line))
+        hits.sort(key=lambda h: (not h.exact, -h.score, h.path, h.line))
         return hits[: max(1, int(limit or 20))]
 
     # -- iterative expansion --------------------------------------------- #
@@ -754,6 +774,8 @@ def _score(
     session_id: Optional[str],
     message_uid: str,
     path_bonus: str = "",
+    needle: str = "",
+    source_sha: str = "",
 ) -> Optional[Hit]:
     lower = text.lower()
     first = None
@@ -773,10 +795,25 @@ def _score(
             position = lower.find(phrase)
             if first is None or position < first:
                 first = position
+    exact = False
+    occurrences = 0
+    if needle and len(needle) >= 3:
+        count = lower.count(needle)
+        if count:
+            # Verbatim presence beats any amount of keyword overlap, and the
+            # verbatim occurrence is the anchor the window must be built on —
+            # an earlier partial keyword match ("head" in "# head log") must
+            # not decide the reported line.
+            exact = True
+            occurrences = count
+            score += 20.0 + 5.0 * count
+            first = lower.find(needle)
     if score <= 0 or first is None:
         return None
     if path_bonus:
         score += sum(2.0 for term in terms if term in path_bonus)
+    if not occurrences:
+        occurrences = max((lower.count(term) for term in terms), default=1) or 1
     return Hit(
         kind=kind,
         path=path,
@@ -786,6 +823,9 @@ def _score(
         message_row_id=message_row_id,
         session_id=session_id,
         message_uid=message_uid,
+        sha256=source_sha,
+        exact=exact,
+        occurrences=occurrences,
     )
 
 
