@@ -1933,6 +1933,24 @@ DEFAULT_CONFIG = {
         "tiers": {},
     },
 
+    # Storage engine and sidecars (hermes_state_engine). Every value here is off/inert by
+    # default: storage.engine sqlite3 plus all features off is byte-identical to today.
+    # `database.driver` is accepted as a deprecated alias for storage.engine.
+    "storage": {
+        "engine": "sqlite3",          # sqlite3 | libsql (libsql needs its wheel; falls back)
+        "group_commit": False,        # batch writes into one transaction per drain
+        "slow_log": None,             # path to a JSONL slow/batch log, or null
+        "shadow_read_pct": 0,         # % of reads also run on the other engine (0 = off)
+        "broker_socket": None,        # set only if a cross-process writer broker is built
+        "vectors": {"enabled": False, "dim": 384, "path": "state.vec.db"},
+        "context_diet": {"enabled": False, "top_k": 5},
+        "tool_cache": {"enabled": False, "ttl_s": 3600},
+        "vault": {"enabled": False, "path": "vault.db"},
+        "audit": {"enabled": False},
+        "branches": {"enabled": False},
+        "sync": {"enabled": False, "url": "", "auth_token_env": "HERMES_LIBSQL_TOKEN", "interval_s": 30},
+    },
+
     "cron": {
         "catch_up_missed": True,  # False skips recurring misses beyond the local grace window.
         # Let cron-spawned agents use the cronjob toolset (the "cron-librarian" pattern). Off by

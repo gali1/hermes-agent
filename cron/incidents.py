@@ -27,6 +27,12 @@ from hermes_time import now as _hermes_now
 # Optional test override (mirrors ``cron.executions.EXECUTIONS_FILE``).
 EXECUTIONS_FILE: Optional[Path] = None
 
+# ``PRAGMA user_version`` ladder position for the SHARED ``cron/executions.db`` (see
+# ``hermes_cli.sqlite_util.run_schema_once``). Position 2 means "``cron.executions``' step 1 plus the
+# incident table", so this initializer runs the executions step itself: whichever module opens the
+# file first leaves the other's tables in place, and neither can silence the other.
+SCHEMA_VERSION = 2
+
 # ``resolved``: the job ran OK after the failure (auto); ``closed``: the operator acked the signature
 # and wants it silent. Only ``closed`` is terminal; a repeat of a resolved error re-opens it.
 INCIDENT_STATES = ("detected", "alerted", "resolved", "closed")
@@ -69,11 +75,16 @@ def _connect() -> sqlite3.Connection:
 
     path = _db_path()
     _ensure_cron_dir(path.parent)
-    return open_db(path, db_label="cron/executions.db", synchronous_full=True, initialize=_initialize_schema)
+    return open_db(path, db_label="cron/executions.db", synchronous_full=True,
+                   initialize=_initialize_schema, schema_version=SCHEMA_VERSION)
 
 
 def _initialize_schema(conn: sqlite3.Connection) -> None:
     from hermes_cli.sqlite_util import add_column_if_missing
+
+    # Ladder step 1 of this shared file: the executions ledger. ``cron.executions`` skips its own
+    # step once the file is stamped 2, so this must stay here.
+    _executions._initialize_schema(conn)
 
     conn.execute(
         """CREATE TABLE IF NOT EXISTS cron_incidents (

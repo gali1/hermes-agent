@@ -49,6 +49,12 @@ FIRER_FINISHED_STATES = frozenset({"completed", "failed", "cancelled"})
 LEDGER_BUSY_TIMEOUT_MS = int(HANDOFF_ADOPTION_GRACE_SECONDS * 1000)
 _lock = threading.RLock()
 _PROCESS_ID = uuid.uuid4().hex
+# ``PRAGMA user_version`` ladder position of this module's schema step (see
+# ``hermes_cli.sqlite_util.run_schema_once``): 1 = ``executions`` plus the widened status CHECK and
+# the additive columns/indexes. ``cron.incidents`` shares this file at the LATER position 2 because
+# its initializer also runs this one; bump both when either DDL changes so every file re-applies
+# the full ladder exactly once.
+SCHEMA_VERSION = 1
 
 
 # --- executions ledger --------------------------------------------------------------------------
@@ -63,7 +69,8 @@ def _connect() -> sqlite3.Connection:
     path = EXECUTIONS_FILE or (get_hermes_home().resolve() / "cron" / "executions.db")
     _ensure_cron_dir(path.parent)
     return open_db(path, db_label="cron/executions.db", busy_timeout_ms=LEDGER_BUSY_TIMEOUT_MS,
-                   synchronous_full=True, initialize=_initialize_schema)
+                   synchronous_full=True, initialize=_initialize_schema,
+                   schema_version=SCHEMA_VERSION)
 
 
 def _initialize_schema(conn: sqlite3.Connection) -> None:
@@ -115,7 +122,12 @@ def _initialize_schema(conn: sqlite3.Connection) -> None:
 def _widen_status_check(conn: sqlite3.Connection) -> None:
     """Rebuild a ledger created before ``cancelled``/``missed`` existed: SQLite cannot alter a
     CHECK constraint in place. Copies every column the old table has; runs once per file, and
-    re-reads the schema under the write lock so two processes opening it together rebuild once."""
+    re-reads the schema under the write lock so two processes opening it together rebuild once.
+
+    Under ``run_schema_once`` we are already inside its ``BEGIN IMMEDIATE`` (the write lock is
+    held and the rebuild must join that transaction, so a failure rolls the whole step back);
+    called on its own it takes the write lock itself, exactly as before.
+    """
     def current_sql() -> Optional[str]:
         row = conn.execute(
             "SELECT sql FROM sqlite_master WHERE type='table' AND name='executions'").fetchone()
@@ -123,21 +135,32 @@ def _widen_status_check(conn: sqlite3.Connection) -> None:
 
     if "'missed'" in (current_sql() or "'missed'"):
         return
+    if conn.in_transaction:
+        _rebuild_executions_pre_missed(conn)
+        return
     conn.commit()
     conn.execute("BEGIN IMMEDIATE")
     try:
-        old_sql = current_sql() or "'missed'"
-        if "'missed'" not in old_sql:
-            columns = ", ".join(r[1] for r in conn.execute("PRAGMA table_info(executions)"))
-            conn.execute("ALTER TABLE executions RENAME TO executions_pre_widen")
-            conn.execute(old_sql.replace("'unknown')", "'unknown','cancelled','missed')", 1))
-            conn.execute(
-                f"INSERT INTO executions ({columns}) SELECT {columns} FROM executions_pre_widen")
-            conn.execute("DROP TABLE executions_pre_widen")
+        _rebuild_executions_pre_missed(conn)
         conn.commit()
     except BaseException:
         conn.rollback()
         raise
+
+
+def _rebuild_executions_pre_missed(conn: sqlite3.Connection) -> None:
+    """The rename-recreate-copy-drop body of :func:`_widen_status_check` (caller holds the lock)."""
+    row = conn.execute(
+        "SELECT sql FROM sqlite_master WHERE type='table' AND name='executions'").fetchone()
+    old_sql = row[0] if row is not None else None
+    if old_sql is None or "'missed'" in old_sql:
+        return
+    columns = ", ".join(r[1] for r in conn.execute("PRAGMA table_info(executions)"))
+    conn.execute("ALTER TABLE executions RENAME TO executions_pre_widen")
+    conn.execute(old_sql.replace("'unknown')", "'unknown','cancelled','missed')", 1))
+    conn.execute(
+        f"INSERT INTO executions ({columns}) SELECT {columns} FROM executions_pre_widen")
+    conn.execute("DROP TABLE executions_pre_widen")
 
 
 @contextmanager

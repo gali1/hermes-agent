@@ -833,7 +833,27 @@ def open_db(
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
     # Resolved at call time: fd-leak tests patch ``sqlite3.connect`` through the caller's module.
-    conn = sqlite3.connect(path, timeout=busy_timeout_ms / 1000, check_same_thread=check_same_thread)
+    # storage.engine selects the driver through the shim; the default stays stdlib sqlite3 and
+    # takes exactly the path it always did. The shim's 'compat' pragma mode deliberately does
+    # not touch journal_mode/synchronous, so apply_wal_with_fallback below keeps ownership.
+    _engine = "sqlite3"
+    try:
+        from hermes_state_engine import engine_from_config
+
+        _engine = engine_from_config()
+    except Exception:  # noqa: BLE001 - a missing shim must never break opening a database
+        _engine = "sqlite3"
+    if _engine != "sqlite3":
+        from hermes_state_engine import connect as _engine_connect
+
+        conn = _engine_connect(
+            path,
+            engine=_engine,
+            check_same_thread=check_same_thread,
+            busy_timeout_ms=busy_timeout_ms,
+        )
+    else:
+        conn = sqlite3.connect(path, timeout=busy_timeout_ms / 1000, check_same_thread=check_same_thread)
     try:
         conn.row_factory = row_factory
         conn.execute(f"PRAGMA busy_timeout={int(busy_timeout_ms)}")

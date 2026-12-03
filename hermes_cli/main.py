@@ -1470,6 +1470,22 @@ _CHAT_PASSTHROUGH = (
 )
 
 
+def cmd_state_stats(args):
+    """`hermes state stats` — summarise the group-commit JSONL written by the shim (F7)."""
+    from hermes_state_stats import format_stats, read_group_commit_log
+
+    path = getattr(args, "log", None)
+    if not path:
+        try:
+            from hermes_cli.config import cfg_get, load_config_readonly
+
+            path = cfg_get(load_config_readonly(), "storage", "slow_log", default=None)
+        except Exception:  # noqa: BLE001 - telemetry must never fail the command
+            path = None
+    print(format_stats(read_group_commit_log(path or "")))
+    return 0
+
+
 def cmd_chat(args):
     """Run interactive chat CLI."""
     from hermes_cli.stream_json import stream_json_requested
@@ -4058,6 +4074,18 @@ def _build_cli_parser():
 
     from hermes_cli.subcommands.sssm import build_sssm_parser
     build_sssm_parser(subparsers)
+
+    # `hermes state branch|branches|restore|stats` — the storage-layer surface. Registered as
+    # its own parent command so the branch names cannot collide with any top-level verb.
+    from hermes_cli.subcommands.storage_state import build_state_parser
+    _state_parser = subparsers.add_parser(
+        "state", help="Storage state: branches, snapshots and write telemetry"
+    )
+    _state_sub = _state_parser.add_subparsers(dest="state_command")
+    build_state_parser(_state_sub)
+    _stats_parser = _state_sub.add_parser("stats", help="Summarise the group-commit slow log")
+    _stats_parser.add_argument("--log", default=None, help="JSONL path (default: storage.slow_log)")
+    _stats_parser.set_defaults(func=cmd_state_stats)
 
     from hermes_cli.portal_cli import add_parser as _add_portal_parser
     _add_portal_parser(subparsers)

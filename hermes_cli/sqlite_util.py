@@ -232,6 +232,69 @@ def _initialize_at_most_once(
         _record_bookmark(conn, key, fingerprint)
 
 
+def run_schema_once(
+    conn: sqlite3.Connection,
+    version: int,
+    initialize: Callable[[sqlite3.Connection], None],
+) -> None:
+    """Apply ``initialize`` at most once per FILE, gated by ``PRAGMA user_version``.
+
+    The gate is the file's own version integer, so it survives process restarts with no bookmark
+    table and no extra read of a side table: an up-to-date file answers in one ``PRAGMA`` read.
+
+    The sequence is the one that makes concurrent openers safe against each other and against a
+    peer process that won the race *between* our read and our write lock:
+
+    1. read ``user_version``; ``>= version`` means the file is already at (or past) this step and
+       nothing (no DDL, no write lock) happens;
+    2. ``BEGIN IMMEDIATE`` — the earliest point at which this connection holds the write lock;
+    3. re-read ``user_version`` under the lock. A peer that applied the step while we waited makes
+       this true, and we roll back having applied nothing (the double-apply guard);
+    4. ``initialize(conn)``, stamp ``PRAGMA user_version=version`` and ``COMMIT`` in ONE
+       transaction, so a half-applied step can never be stamped as applied. Any exception rolls
+       back both the DDL and the stamp and propagates.
+
+    ``version`` is a LADDER position, not an initializer id: N means "every step up to N". Files
+    with more than one initializer (``cron/executions.db`` is set up by both ``cron.executions``
+    and ``cron.incidents``) must use increasing versions where the later initializer also creates
+    everything the earlier one would — otherwise whichever runs first would silence the other.
+
+    ``initialize`` must not commit or start its own transaction; it runs inside ours. A callable
+    that does commit anyway cannot be rolled back by this function (its work is already durable),
+    which is why that contract is stated rather than guessed at.
+    """
+    target = int(version)
+    if target < 1:
+        raise ValueError(f"schema version must be >= 1, got {version!r}")
+    if conn.in_transaction:
+        # The re-check-then-write window is only meaningful if we own the transaction boundary.
+        raise ValueError("run_schema_once requires a connection outside any transaction")
+    if _user_version(conn) >= target:
+        return
+    conn.execute("BEGIN IMMEDIATE")
+    try:
+        if _user_version(conn) >= target:
+            conn.execute("ROLLBACK")
+            return
+        initialize(conn)
+        conn.execute(f"PRAGMA user_version={target}")
+        if conn.in_transaction:  # an initializer that committed ours leaves nothing to commit
+            conn.execute("COMMIT")
+    except BaseException:
+        if conn.in_transaction:
+            conn.execute("ROLLBACK")
+        raise
+
+
+def _user_version(conn: sqlite3.Connection) -> int:
+    """``PRAGMA user_version`` as an int (0 for a fresh file)."""
+    row = conn.execute("PRAGMA user_version").fetchone()
+    try:
+        return int(row[0]) if row is not None and row[0] is not None else 0
+    except (TypeError, ValueError):
+        return 0
+
+
 def open_db(
     path: Path | str,
     *,
@@ -245,6 +308,7 @@ def open_db(
     wal_lock_retries: int = 1,
     initialize: Callable[[sqlite3.Connection], None] | None = None,
     initialize_once: Optional[bool] = None,
+    schema_version: Optional[int] = None,
 ) -> sqlite3.Connection:
     """Open ``path`` (parent created), apply the PRAGMA set, run ``initialize``; closed if anything raises.
 
@@ -263,8 +327,16 @@ def open_db(
     fallback and the never-live-downgrade invariant; a raw ``PRAGMA journal_mode=WAL`` bypasses all
     three. Only the transient ``database is locked`` from that pragma is retried (``wal_lock_retries``):
     a first opener initializing a shared DB can make it ignore the busy timeout, notably on Windows.
+
+    ``schema_version`` switches ``initialize`` from the bookmark in :func:`_initialize_at_most_once`
+    to :func:`run_schema_once`, i.e. a ``PRAGMA user_version`` ladder. Use it for a file this
+    build owns end to end; leave it unset for a file whose ``user_version`` another consumer owns
+    (see the module docstring on why the bookmark exists at all).
     """
     from sqlite_support import apply_wal_with_fallback
+
+    if schema_version is not None and initialize is None:
+        raise ValueError("schema_version requires an initialize callable")
 
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -287,8 +359,11 @@ def open_db(
         if synchronous_full:
             conn.execute("PRAGMA synchronous=FULL")
         if initialize is not None:
-            once = _is_schema_step(initialize) if initialize_once is None else bool(initialize_once)
-            _initialize_at_most_once(conn, path, initialize, once=once)
+            if schema_version is not None:
+                run_schema_once(conn, schema_version, initialize)
+            else:
+                once = _is_schema_step(initialize) if initialize_once is None else bool(initialize_once)
+                _initialize_at_most_once(conn, path, initialize, once=once)
     except BaseException:
         conn.close()
         raise

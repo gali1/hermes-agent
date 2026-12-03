@@ -34,6 +34,10 @@ _ACTIVE_DELIVERIES: set[str] = set()
 _TERMINAL = ("delivered", "failed", "unknown", "suppressed")
 MAX_TERMINAL_DELIVERIES = 1000
 DEFAULT_DELIVERY_WAIT_TIMEOUT_SECONDS = 300.0
+# ``PRAGMA user_version`` ladder position of ``_initialize_schema`` (see
+# ``hermes_cli.sqlite_util.run_schema_once``). This module owns deliveries.db end to end, so the
+# version integer is ours alone; bump it whenever the DDL below changes.
+SCHEMA_VERSION = 1
 
 
 def _prune_terminal_unlocked(conn: sqlite3.Connection) -> None:
@@ -143,7 +147,8 @@ def _connect() -> sqlite3.Connection:
     from hermes_cli.sqlite_util import open_db
 
     path = _path()
-    conn = open_db(path, db_label="cron/deliveries.db", synchronous_full=True, initialize=_initialize_schema)
+    conn = open_db(path, db_label="cron/deliveries.db", synchronous_full=True,
+                   initialize=_initialize_schema, schema_version=SCHEMA_VERSION)
     try:
         path.chmod(0o600)
     except OSError:
