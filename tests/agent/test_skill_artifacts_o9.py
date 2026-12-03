@@ -186,10 +186,11 @@ def test_cli_status_when_disabled(tmp_path, monkeypatch, capsys):
 
 def test_doctor_section_runs(tmp_path, monkeypatch, capsys):
     _home(tmp_path, monkeypatch)
-    from hermes_cli.doctor_report import Finding
     from hermes_cli.doctor_state import _check_skill_cleanup
 
-    _check_skill_cleanup(False, Finding())
+    # The doctor framework wraps checks with @doctor_check: they take the fix flag and
+    # return a Finding, so the two-argument call this test used no longer applies here.
+    _check_skill_cleanup(False)
     out = capsys.readouterr().out
     assert "Skill artifact cleanup enabled" in out
 
@@ -205,10 +206,9 @@ def test_doctor_section_reports_last_cleanup(tmp_path, monkeypatch, capsys):
         sa.record_write(handle)
     sa.cleanup_session("sess-doctor")
 
-    from hermes_cli.doctor_report import Finding
     from hermes_cli.doctor_state import _check_skill_cleanup
 
-    _check_skill_cleanup(False, Finding())
+    _check_skill_cleanup(False)
     assert "Last skill cleanup cleaned" in capsys.readouterr().out
 
 
