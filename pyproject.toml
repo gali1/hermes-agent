@@ -320,7 +320,7 @@ wecom = ["defusedxml==0.7.1"]
 # while the service still starts and says nothing. Two guards: ~/.hermes/tools/ensure_pm_deps.sh
 # runs as a systemd ExecStartPre (drop-in 10-ensure-pm-deps.conf) and installs it if the selected
 # env lacks it, and `python -c "import fastembed"` in that env is the dry check.
-fastembed = ["fastembed>=0.4,<1"]
+fastembed = ["fastembed>=0.4,<1; python_version < '3.14'"]
 # Matrix E2EE (Olm/Megolm). linux-only: python-olm ships no wheels and its
 # vendored libolm does not build on Windows or modern macOS, so the whole
 # extra is gated below. Never in [all]: it is installed when
