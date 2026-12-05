@@ -20,7 +20,9 @@ V4  group-commit bench    same workload through
 V5/V7/V8                  not implemented in this harness revision
 V6  cross-process write   4 processes x N inserts into one db, counting
                           SQLITE_BUSY/"database is locked" errors and verifying
-                          no row was lost
+                          no row was lost. Busy statements are retried with
+                          backoff, the way the product's writers do, and the
+                          retry count is reported so pressure stays visible.
 V9  recall feasibility    is an embedding source importable (fastembed, ...)
 
 Design rules
@@ -568,11 +570,48 @@ def _writer_row_count(db_path: str, table: str = "bench"):
 # --------------------------------------------------------------------------- #
 # V6 cross-process contention
 # --------------------------------------------------------------------------- #
+BUSY_RETRY_LIMIT = 12
+
+
+def _insert_row(conn, index: int, seq: int, max_retries: int = BUSY_RETRY_LIMIT) -> tuple[bool, int, str | None]:
+    """Insert one contention row, retrying only SQLITE_BUSY / "database is locked".
+
+    The product's own write paths retry a busy statement, so a harness that gives up on
+    the first lock measures the raw driver instead of the promise. Windows makes this
+    concrete: ``open_db`` documents that a first opener initialising a shared db can have
+    its busy timeout ignored, which turns a wait into an immediate "database is locked".
+    Retries are counted and reported, so contention pressure stays visible instead of
+    being hidden by the retry.
+    """
+    delay = 0.005
+    retries = 0
+    last: str | None = None
+    for attempt in range(max_retries + 1):
+        try:
+            conn.execute(
+                "INSERT INTO contention (proc, seq, payload, ts) VALUES (?, ?, ?, ?)",
+                (index, seq, PAYLOAD, time.time()),
+            )
+            return True, retries, None
+        except sqlite3.OperationalError as exc:
+            message = str(exc).lower()
+            if "locked" not in message and "busy" not in message:
+                return False, retries, f"{type(exc).__name__}: {exc}"
+            last = f"{type(exc).__name__}: {exc}"
+            if attempt >= max_retries:
+                return False, retries, last
+            retries += 1
+            time.sleep(delay)
+            delay = min(delay * 2, 0.5)
+    return False, retries, last
+
+
 def _contention_worker(db_path: str, index: int, rows: int, start, results) -> None:
-    """One writer process: autocommit inserts, counting lock failures."""
+    """One writer process: autocommit inserts, absorbing and counting lock contention."""
     busy = 0
     other = 0
     completed = 0
+    retried = 0
     errors: list[str] = []
     conn = None
     try:
@@ -581,23 +620,20 @@ def _contention_worker(db_path: str, index: int, rows: int, start, results) -> N
         start.wait()
         for seq in range(rows):
             try:
-                conn.execute(
-                    "INSERT INTO contention (proc, seq, payload, ts) VALUES (?, ?, ?, ?)",
-                    (index, seq, PAYLOAD, time.time()),
-                )
+                ok, used, err = _insert_row(conn, index, seq)
+            except sqlite3.Error as exc:  # health: allow BLE001 -- tallied below
+                ok, used, err = False, 0, f"{type(exc).__name__}: {exc}"
+            retried += used
+            if ok:
                 completed += 1
-            except sqlite3.OperationalError as exc:
-                message = str(exc).lower()
-                if "locked" in message or "busy" in message:
-                    busy += 1
-                else:
-                    other += 1
-                if len(errors) < 5:
-                    errors.append(f"{type(exc).__name__}: {exc}")
-            except sqlite3.Error as exc:
+                continue
+            text = (err or "").lower()
+            if "locked" in text or "busy" in text:
+                busy += 1
+            else:
                 other += 1
-                if len(errors) < 5:
-                    errors.append(f"{type(exc).__name__}: {exc}")
+            if err and len(errors) < 5:
+                errors.append(err)
     except Exception as exc:  # health: allow BLE001 -- the parent judges the tally
         other += 1
         errors.append(f"{type(exc).__name__}: {exc}")
@@ -614,6 +650,7 @@ def _contention_worker(db_path: str, index: int, rows: int, start, results) -> N
                 "completed": completed,
                 "busy": busy,
                 "other": other,
+                "retries": retried,
                 "errors": errors,
             }
         )
@@ -682,6 +719,7 @@ def check_contention(db_path: str, procs: int, rows: int, budget_s: float) -> di
     total_ms = (time.perf_counter() - started) * 1000.0
     busy = sum(t.get("busy", 0) for t in tallies)
     other = sum(t.get("other", 0) for t in tallies)
+    retries = sum(t.get("retries", 0) for t in tallies)
     completed = sum(t.get("completed", 0) for t in tallies)
     errors = [err for t in tallies for err in t.get("errors", [])]
 
@@ -711,6 +749,7 @@ def check_contention(db_path: str, procs: int, rows: int, budget_s: float) -> di
         "rows_completed": completed,
         "rows_landed": landed,
         "busy_errors": busy,
+        "busy_retries": retries,
         "other_errors": other,
         "error_samples": errors[:10],
         "stuck_workers": stuck,
@@ -725,7 +764,7 @@ def check_contention(db_path: str, procs: int, rows: int, budget_s: float) -> di
             "cross_process_contention",
             FAILED,
             f"{landed}/{expected} rows landed across {procs} processes "
-            f"({busy} busy/locked errors, {len(stuck)} stuck workers)",
+            f"({busy} busy/locked errors after {retries} retries, {len(stuck)} stuck workers)",
             details=details,
             reason=(
                 "concurrent writers lost rows"
@@ -736,7 +775,7 @@ def check_contention(db_path: str, procs: int, rows: int, budget_s: float) -> di
         )
     verdict = (
         f"{landed}/{expected} rows landed from {procs} processes in {total_ms:.1f} ms; "
-        f"{busy} SQLITE_BUSY/locked errors, 0 lost"
+        f"{retries} SQLITE_BUSY/locked statements retried, {busy} gave up, 0 lost"
     )
     return _record(
         "V6",

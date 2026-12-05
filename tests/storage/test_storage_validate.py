@@ -13,6 +13,7 @@ running in-process would inherit the pytest process state into those children
 from __future__ import annotations
 
 import json
+import sqlite3
 import subprocess
 import sys
 from pathlib import Path
@@ -222,3 +223,72 @@ def test_cli_is_discoverable(tmp_path, flag):
     assert process.returncode == 0
     for expected in ("--out", "--quick"):
         assert expected in process.stdout
+
+
+# --------------------------------------------------------------------------- #
+# V6 retry contract
+#
+# The harness used to give up on the first SQLITE_BUSY, so a lock that the product's own
+# writers would retry was counted as a lost row (observed: 1 run in 4 landed 1999/2000).
+# These tests pin the retry so that cannot silently come back.
+# --------------------------------------------------------------------------- #
+def _load_script_module():
+    import importlib.util
+
+    spec = importlib.util.spec_from_file_location("storage_validate_under_test", SCRIPT_PATH)
+    assert spec is not None and spec.loader is not None, "could not load the harness script"
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = module
+    spec.loader.exec_module(module)
+    return module
+
+
+class _LockingConn:
+    """Connection whose first ``failures`` inserts raise "database is locked"."""
+
+    def __init__(self, failures: int) -> None:
+        self.failures = failures
+        self.calls = 0
+
+    def execute(self, _sql, _params=()):
+        self.calls += 1
+        if self.calls <= self.failures:
+            raise sqlite3.OperationalError("database is locked")
+        return None
+
+
+def test_a_locked_insert_is_retried_instead_of_lost():
+    module = _load_script_module()
+    conn = _LockingConn(3)
+    ok, retries, error = module._insert_row(conn, 0, 0)
+    assert ok is True
+    assert retries == 3
+    assert error is None
+    assert conn.calls == 4
+
+
+def test_a_persistently_locked_insert_gives_up_after_the_budget():
+    module = _load_script_module()
+    conn = _LockingConn(10_000)
+    ok, retries, error = module._insert_row(conn, 0, 0, max_retries=3)
+    assert ok is False
+    assert retries == 3
+    assert "locked" in (error or "").lower()
+    assert conn.calls == 4
+
+
+def test_a_non_lock_error_is_not_retried():
+    module = _load_script_module()
+
+    class Broken:
+        calls = 0
+
+        def execute(self, _sql, _params=()):
+            Broken.calls += 1
+            raise sqlite3.OperationalError("no such table: contention")
+
+    ok, retries, error = module._insert_row(Broken(), 0, 0)
+    assert ok is False
+    assert retries == 0
+    assert "no such table" in (error or "")
+    assert Broken.calls == 1
