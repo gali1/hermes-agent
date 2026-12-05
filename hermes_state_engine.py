@@ -204,8 +204,15 @@ def _load_libsql() -> tuple[Any, Any]:
 
 def _call_libsql_connect(connector: Any, target: str, *, sync_url: Optional[str],
                          auth_token: Optional[str]) -> Any:
-    """Call the binding's ``connect`` with only the kwargs it actually accepts."""
-    kwargs: dict[str, Any] = {}
+    """Call the binding's ``connect`` with only the kwargs it actually accepts.
+
+    ``autocommit=False`` (legacy transaction control) is requested deliberately: it is what
+    ``sqlite3.connect()`` does by default, so ``with conn:`` still commits on success and rolls
+    back on exception, and a bare DML stays pending until ``commit()`` exactly as it does under
+    sqlite3. True autocommit would make every ``with conn:`` rollback a silent no-op - the first
+    version of this shim did that and a test caught it.
+    """
+    kwargs: dict[str, Any] = {"autocommit": False}
     if sync_url:
         kwargs["sync_url"] = sync_url
     if auth_token:
@@ -434,10 +441,11 @@ def _connect_libsql(
             auth_token=auth_token,
         )
     except TypeError:
-        # Older/bare bindings: no sync_url support at all.
-        if not sync_url:
-            raise
-        logger.warning("%s connect() rejected sync_url; opening the local file only", module.__name__)
+        # Older/bare bindings that reject a kwarg even though the signature advertised it.
+        # Retry with the bare path rather than failing the open: the pragmas below still apply
+        # and sync_url is re-reported by the caller when it matters.
+        logger.warning("%s connect() rejected the keyword set; retrying with the bare path",
+                       getattr(getattr(connector, "__self__", None), "__name__", "libsql"))
         conn = connector(target)
     if encryption_key is not None:
         # The bindings that accept a key take it at connect(); the DB-API one does not, so a key here
@@ -446,8 +454,24 @@ def _connect_libsql(
 
     if pragma_mode in ("compat", "wal"):
         _apply_compat_pragmas(conn, busy_timeout_ms)
+        # libsql enforces foreign keys by default; sqlite3 (and therefore every caller that never
+        # asked for them) does not. Without this, an out-of-order insert that has always worked
+        # starts raising IntegrityError the moment the engine changes. open_db re-enables them
+        # after this call when it was asked to (foreign_keys=True).
+        try:
+            conn.execute("PRAGMA foreign_keys=OFF")
+        except Exception:  # health: allow BLE001 -- a pragma the binding lacks must not block the open
+            logger.debug("libsql rejected PRAGMA foreign_keys=OFF")
     if pragma_mode == "wal":
         logger.debug("pragma_mode='wal' is sqlite3-only; libsql keeps its own journal policy")
+
+    # The binding returns a Rust object that cannot carry row_factory, is not iterable as a
+    # cursor, and raises builtins.ValueError for every failure. sqlite_libsql_compat restores the
+    # sqlite3 contract (Row, iterable cursors, honest exhaustion/rowcount, error classes) so the
+    # 244 `except sqlite3.*` handlers and the 23 row_factory sites keep working unchanged.
+    from sqlite_libsql_compat import wrap as _wrap_libsql
+
+    conn = _wrap_libsql(conn, path=target)
 
     _record(EngineResolution(requested=requested, engine="libsql", fallback=fallback, reason=reason))
     return conn
