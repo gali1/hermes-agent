@@ -203,3 +203,53 @@ def test_create_function_holds_the_callable(conn):
     assert "hermes_release" in conn._functions
     conn.close()
     assert conn._functions == {}
+
+
+def test_large_result_streams_completely(conn):
+    """Beyond PREFETCH the cursor must stream - and still return every row, in order."""
+    from sqlite_libsql_compat import PREFETCH
+
+    rows = [(f"n{i}", i) for i in range(PREFETCH * 3)]
+    conn.executemany("INSERT INTO t (name, n) VALUES (?, ?)", rows)
+    got = conn.execute("SELECT name, n FROM t ORDER BY id").fetchall()
+    assert len(got) == len(rows)
+    assert [r["n"] for r in got] == list(range(len(rows)))
+    # and iteration gives the same set
+    again = [r["n"] for r in conn.execute("SELECT name, n FROM t ORDER BY id")]
+    assert again == list(range(len(rows)))
+
+
+def test_fetchmany_walks_a_large_result_in_chunks(conn):
+    from sqlite_libsql_compat import PREFETCH
+
+    conn.executemany("INSERT INTO t (name, n) VALUES (?, ?)",
+                     [(f"n{i}", i) for i in range(PREFETCH * 2)])
+    cur = conn.execute("SELECT n FROM t ORDER BY id")
+    seen = []
+    while True:
+        chunk = cur.fetchmany(10)
+        if not chunk:
+            break
+        seen.extend(r["n"] for r in chunk)
+    assert seen == list(range(PREFETCH * 2))
+
+
+def test_repeated_identical_queries_return_the_same_answer(conn):
+    """Cursor reuse must never hand a later call the previous statement's rows."""
+    conn.execute("INSERT INTO t (name, n) VALUES (?, ?)", ("only", 1))
+    for _ in range(5):
+        row = conn.execute("SELECT name, n FROM t WHERE name = ?", ("only",)).fetchone()
+        assert row is not None and row["n"] == 1
+    # a different statement on the same connection still sees its own result
+    assert conn.execute("SELECT count(*) FROM t").fetchone()[0] == 1
+
+
+def test_a_small_then_large_statement_on_one_connection(conn):
+    from sqlite_libsql_compat import PREFETCH
+
+    conn.execute("INSERT INTO t (name, n) VALUES (?, ?)", ("one", 1))
+    assert conn.execute("SELECT n FROM t WHERE name = ?", ("one",)).fetchone()[0] == 1
+    conn.executemany("INSERT INTO t (name, n) VALUES (?, ?)",
+                     [(f"m{i}", i) for i in range(PREFETCH + 5)])
+    assert conn.execute("SELECT count(*) FROM t").fetchone()[0] == PREFETCH + 6
+    assert len(conn.execute("SELECT n FROM t").fetchall()) == PREFETCH + 6

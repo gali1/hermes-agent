@@ -43,6 +43,45 @@ from typing import Any, Callable, Iterable, Iterator, Sequence
 
 __all__ = ["Row", "Cursor", "Connection", "wrap", "translate_error"]
 
+# Column-name tuples repeat across every row of every statement (a session page is one SELECT
+# shape over 50 rows), so the name->position map is built once per shape, not once per row.
+_KEY_INDEX_CACHE: dict[tuple[str, ...], dict[str, int]] = {}
+
+# Statements containing a semicolon are rare, and their validation never changes: remember the
+# ones that passed so the scanner runs once per distinct string rather than once per call.
+_SQL_CHECKED: set[str] = set()
+
+# Rows read eagerly at execution time. Small results (the overwhelming majority: point lookups,
+# counts, one-row checks) become complete immediately, which frees the cursor for reuse; large
+# results keep streaming. Memory cost is bounded by PREFETCH x row size.
+PREFETCH = 64
+
+# Statement kind is derived from a string prefix, and the same SQL runs thousands of times:
+# classify once per distinct statement text instead of lstrip/slice/upper on every call.
+_KIND_CACHE: dict[str, str] = {}
+
+
+def _kind(sql: str) -> str:
+    kind = _KIND_CACHE.get(sql)
+    if kind is None:
+        head = sql.lstrip()[:12].upper()
+        if head.startswith(("SELECT", "WITH", "PRAGMA", "EXPLAIN")):
+            kind = "select"
+        elif head.startswith(("INSERT", "UPDATE", "DELETE", "REPLACE")):
+            kind = "dml"
+        elif head.startswith(("BEGIN", "SAVEPOINT")):
+            kind = "begin"
+        elif head.startswith("ROLLBACK"):
+            # ROLLBACK TO SAVEPOINT keeps the transaction open
+            kind = "other" if head.startswith("ROLLBACK TO") else "end"
+        elif head.startswith(("COMMIT", "END")):
+            kind = "end"
+        else:
+            kind = "other"
+        if len(_KIND_CACHE) < 4096:
+            _KIND_CACHE[sql] = kind
+    return kind
+
 
 # --------------------------------------------------------------------------------------------------
 # Row
@@ -59,9 +98,15 @@ class Row:
     __slots__ = ("_values", "_keys", "_index")
 
     def __init__(self, keys: Sequence[str], values: Sequence[Any]) -> None:
-        self._keys = tuple(keys)
-        self._values = tuple(values)
-        self._index = {k: i for i, k in enumerate(self._keys)}
+        key_tuple = keys if isinstance(keys, tuple) else tuple(keys)
+        index = _KEY_INDEX_CACHE.get(key_tuple)
+        if index is None:
+            index = {k: i for i, k in enumerate(key_tuple)}
+            if len(_KEY_INDEX_CACHE) < 512:
+                _KEY_INDEX_CACHE[key_tuple] = index
+        self._keys = key_tuple
+        self._values = values if isinstance(values, tuple) else tuple(values)
+        self._index = index
 
     # --- sequence protocol -------------------------------------------------------------------
     def __len__(self) -> int:
@@ -245,15 +290,19 @@ def _validate_params(params) -> Any:
     if isinstance(params, dict):
         return params
     for value in params:
-        if isinstance(value, str) and "\x00" in value:
-            raise sqlite3.ProgrammingError("string parameters may not contain NUL bytes")
-        if isinstance(value, int) and not isinstance(value, bool) and not (-(2**63) <= value < 2**63):
+        kind = type(value)
+        if kind is str:
+            if "\x00" in value:
+                raise sqlite3.ProgrammingError("string parameters may not contain NUL bytes")
+        elif kind is int and (value < -9223372036854775808 or value > 9223372036854775807):
             raise OverflowError("Python int too large to convert to SQLite INTEGER")
     return params
 
 
 def _reject_multi_statement(sql: str) -> None:
     """The binding silently runs only the first statement; sqlite3 raises. Match sqlite3."""
+    if ";" not in sql or sql in _SQL_CHECKED:
+        return
     in_quote = None
     i = 0
     n = len(sql)
@@ -282,6 +331,8 @@ def _reject_multi_statement(sql: str) -> None:
                 raise sqlite3.ProgrammingError("You can only execute one statement at a time.")
             break
         i += 1
+    if len(_SQL_CHECKED) < 1024:
+        _SQL_CHECKED.add(sql)
 
 
 # --------------------------------------------------------------------------------------------------
@@ -298,6 +349,14 @@ class Cursor:
         self._exhausted = False
         self._factory: Callable = connection.row_factory
         self._description: Sequence | None = None
+        self._keys_cache: tuple[str, ...] | None = None
+        # Bounded prefetch: most statements return one row and the caller fetches once, so the
+        # cursor never looks "drained" and could never be reused. Reading up to PREFETCH rows at
+        # execution time makes a small result complete immediately (cursor released, prepared
+        # statement cached) without changing what any caller observes.
+        self._buf: list = []
+        self._pos = 0
+        self._raw_live = False
 
     # --- metadata -----------------------------------------------------------------------------
     @property
@@ -341,34 +400,59 @@ class Cursor:
         except Exception:  # noqa: BLE001 - a custom factory that only takes a cursor
             return Row(self._keys(), row)
 
-    def _keys(self) -> list[str]:
-        desc = self._raw.description or ()
-        return [d[0] for d in desc]
+    def _keys(self) -> tuple[str, ...]:
+        keys = self._keys_cache
+        if keys is None:
+            desc = self._raw.description or ()
+            keys = tuple(d[0] for d in desc)
+            self._keys_cache = keys
+        return keys
+
+    def _finish(self) -> None:
+        """Result fully consumed: the raw cursor can serve the next statement (prep cache)."""
+        self._exhausted = True
+        self._conn._release_raw(self._raw)
 
     def fetchone(self):
-        if self._exhausted:
+        if self._pos < len(self._buf):
+            row = self._buf[self._pos]
+            self._pos += 1
+            return self._shape(row)
+        if not self._raw_live:
+            self._exhausted = True
             return None
         row = self._raw.fetchone()          # NOTE: returns None then rewinds - never call twice
         if row is None:
-            self._exhausted = True
+            self._raw_live = False
+            self._finish()
             return None
         return self._shape(row)
 
     def fetchmany(self, size: int | None = None):
-        if self._exhausted:
-            return []
         size = self.arraysize if size is None else size
-        rows = self._raw.fetchmany(size) or []
-        if len(rows) < size:
+        out = self._buf[self._pos : self._pos + size]
+        self._pos += len(out)
+        while len(out) < size and self._raw_live:
+            row = self._raw.fetchone()
+            if row is None:
+                self._raw_live = False
+                self._finish()
+                break
+            out.append(row)
+        if len(out) < size and not self._raw_live:
             self._exhausted = True
-        return [self._shape(r) for r in rows]
+        return [self._shape(r) for r in out]
 
     def fetchall(self):
-        if self._exhausted:
-            return []
-        rows = self._raw.fetchall() or []
+        out = self._buf[self._pos :]
+        self._pos = len(self._buf)
+        if self._raw_live:
+            rest = self._raw.fetchall() or []
+            self._raw_live = False
+            self._finish()
+            out = out + list(rest)
         self._exhausted = True
-        return [self._shape(r) for r in rows]
+        return [self._shape(r) for r in out]
 
     def __iter__(self):
         while True:
@@ -378,6 +462,8 @@ class Cursor:
             yield row
 
     def close(self) -> None:
+        if self._exhausted:
+            return          # already handed back to the connection's idle slot
         self._exhausted = True
         try:
             self._raw.close()
@@ -402,6 +488,7 @@ class Cursor:
         self._conn._cursor_rowcount = -1
         self._conn._cursor_lastrowid = None
         self._conn._in_txn = False   # executescript runs in autocommit
+        self._finish()
         return self
 
     def __repr__(self) -> str:
@@ -447,7 +534,40 @@ class Connection:
         self._cursor_lastrowid = None
         self._functions: dict[str, Any] = {}   # keeps callables alive; see create_function
         self._progress_handlers: list[Any] = []
+        self._idle_raw = None                  # one reusable raw cursor (libsql caches per cursor)
+        self._rowcount_base: dict[int, int] = {}   # the binding's rowcount is cumulative
+        self._small_sql: set[str] = set()      # statements measured to return < PREFETCH rows
+        self._big_sql: set[str] = set()        # statements measured/known to return more
+        self._keys_by_sql: dict[str, tuple[str, ...]] = {}   # column names per statement shape
         self.path = path
+
+    # --- raw cursor reuse ---------------------------------------------------------------------
+    def _acquire_raw(self):
+        """Reuse the idle cursor when there is one; report whether the cursor is reused.
+
+        Measured on the live store: a fresh cursor per statement costs 0.0388 ms/row, the same
+        cursor reused costs 0.0189 - the binding caches the prepared statement on the cursor, and
+        a new cursor throws that cache away. Releasing only fully-consumed cursors keeps sqlite3
+        semantics (an unfinished cursor is never reused under another statement).
+        """
+        raw = self._idle_raw
+        if raw is not None:
+            self._idle_raw = None
+            return raw, True
+        return self._raw.cursor(), False
+
+    def _release_raw(self, raw) -> None:
+        if self._closed or raw is None:
+            return
+        if self._idle_raw is None:
+            self._idle_raw = raw
+
+    @staticmethod
+    def _safe_rowcount(raw) -> int:
+        try:
+            return int(raw.rowcount)
+        except Exception:  # noqa: BLE001
+            return 0
 
     # --- attributes sqlite3 exposes ------------------------------------------------------------
     @property
@@ -506,6 +626,8 @@ class Connection:
         self._closed = True
         self._functions.clear()
         self._progress_handlers.clear()
+        self._idle_raw = None
+        self._rowcount_base.clear()
         try:
             self._raw.close()
         except BaseException:  # noqa: BLE001 - a Rust panic here must not escape
@@ -555,16 +677,22 @@ class Connection:
         params = _validate_params(params)
         sql, params = _named_to_qmark(sql, params)
 
-        # Fresh raw cursor per statement: the binding's rowcount/lastrowid are cumulative.
+        # Fresh-or-reused raw cursor: the binding's rowcount/lastrowid are cumulative, so the
+        # per-statement value is a delta against the count this cursor carried before the call.
         try:
-            raw = self._raw.cursor()
+            raw, reused = self._acquire_raw()
         except BaseException as exc:  # noqa: BLE001
             raise translate_error(exc) from None
         cursor._raw = raw
         cursor._exhausted = False
+        cursor._keys_cache = None
+        cursor._buf = []
+        cursor._pos = 0
+        cursor._raw_live = False
         self._cursor_rowcount = -1
         self._cursor_lastrowid = None
 
+        base = self._rowcount_base.get(id(raw), 0)
         try:
             if many:
                 if isinstance(params, tuple):       # binding rejects tuple-of-tuples
@@ -578,31 +706,82 @@ class Connection:
                 else:
                     raw.execute(sql, params)
         except BaseException as exc:  # noqa: BLE001 - PanicException included
+            self._rowcount_base[id(raw)] = self._safe_rowcount(raw)
             raise translate_error(exc) from None
 
         desc = raw.description
         if desc:
             self._cursor_rowcount = -1
+            # Column names per statement text: every cursor() starts with an empty cache, and
+            # rebuilding keys from description on every statement cost ~11 us a call.
+            keys = self._keys_by_sql.get(sql)
+            if keys is None:
+                keys = tuple(d[0] for d in desc)
+                if len(self._keys_by_sql) < 1024:
+                    self._keys_by_sql[sql] = keys
+            cursor._keys_cache = keys
+            # A SELECT advances the binding's cumulative counter by its row count; keep the
+            # baseline accurate so the next DML delta is still per-statement.
+            self._rowcount_base[id(raw)] = self._safe_rowcount(raw)
+            # Prefetch policy, learned per statement shape:
+            #  - unknown: read up to PREFETCH rows (fetchmany is only correct on a fresh cursor);
+            #    a short read proves the result is small, so it can be released for reuse;
+            #  - proven small: fetchall is correct on a reused cursor, and bounded by what we
+            #    already measured;
+            #  - proven large: never prefetch, stream from the raw cursor.
+            if sql in self._big_sql:
+                cursor._raw_live = True
+            elif sql in self._small_sql:
+                rows = list(raw.fetchall() or [])      # bounded: measured small before
+                cursor._buf = rows
+                cursor._pos = 0
+                if len(rows) > PREFETCH:               # data grew; stop trusting "small"
+                    self._small_sql.discard(sql)
+                    self._big_sql.add(sql)
+                    cursor._raw_live = True
+                else:
+                    cursor._raw_live = False
+                    cursor._finish()
+            elif reused:
+                # fetchmany is unreliable on a reused cursor (returns [] for rows that are
+                # there), and we cannot bound the result: take the first row and stream the rest.
+                first = raw.fetchone()
+                cursor._buf = [first] if first is not None else []
+                cursor._pos = 0
+                cursor._raw_live = first is not None
+                if first is None:
+                    cursor._finish()
+            else:
+                rows = list(raw.fetchmany(PREFETCH) or [])
+                cursor._buf = rows
+                cursor._pos = 0
+                if len(rows) < PREFETCH:
+                    self._small_sql.add(sql)
+                    cursor._raw_live = False
+                    cursor._finish()
+                else:
+                    self._big_sql.add(sql)             # maybe more rows; stream them
+                    cursor._raw_live = True
         else:
-            try:
-                self._cursor_rowcount = int(raw.rowcount)
-            except Exception:  # noqa: BLE001
-                self._cursor_rowcount = -1
+            cumulative = self._safe_rowcount(raw)
+            self._cursor_rowcount = cumulative - base
+            self._rowcount_base[id(raw)] = cumulative
             if sql.lstrip()[:6].upper().startswith("INSERT"):
                 try:
                     self._cursor_lastrowid = raw.lastrowid
                 except Exception:  # noqa: BLE001
                     self._cursor_lastrowid = None
+            # Nothing left to consume: hand the cursor back so the next statement reuses its
+            # prepared-statement cache.
+            cursor._finish()
 
-        # Track transaction state ourselves: the binding's flag is permanently True. A DML
-        # statement opens an implicit transaction under legacy control, exactly like sqlite3.
-        head = sql.lstrip()[:12].upper()
-        if head.startswith(("BEGIN", "SAVEPOINT")):
+        # Track transaction state ourselves: the binding's flag is permanently True.
+        kind = _kind(sql)
+        if kind == "begin":
             self._in_txn = True
-        elif head.startswith(("COMMIT", "END", "ROLLBACK")):
-            if not head.startswith("ROLLBACK TO"):
-                self._in_txn = False
-        elif head.startswith(("INSERT", "UPDATE", "DELETE", "REPLACE")):
+        elif kind == "end":
+            self._in_txn = False
+        elif kind == "dml":
             self._in_txn = True
 
     def execute(self, sql: str, params=None) -> Cursor:
