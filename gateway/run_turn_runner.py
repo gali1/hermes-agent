@@ -1157,7 +1157,7 @@ class TurnRunner(GatewayTurnProgressMixin, GatewaySessionAgentMixin):
                 clear_session(session_key)
             reset_current_session_key(token)
 
-    def _finish_stream_consumer(self, result, agent_history, stream_consumer):
+    def _finish_stream_consumer(self, result, agent_history, stream_consumer, agent=None):
         ctx = self._ctx
         # Canonicalize a model-emitted computer-use screenshot path at the common result boundary so
         # the streaming finalizer and the non-streaming delivery path see the same response.
@@ -1165,6 +1165,16 @@ class TurnRunner(GatewayTurnProgressMixin, GatewaySessionAgentMixin):
             result["final_response"] = repair_explicit_computer_use_media_paths(
                 result["final_response"], result.get("messages", []), history_offset=len(agent_history),
             )
+        # C6: the routing switch is announced once on the surface the turn was asked on. The CLI
+        # writes the same line as a diagnostic status; the gateway prefixes it to the reply text.
+        # consume_routing_switch_notice clears it on read, so this fires for one turn only, and the
+        # whole block is non-fatal: a notice must never cost the user their answer.
+        if agent is not None and isinstance(result, dict) and isinstance(result.get("final_response"), str):
+            try:
+                from agent.model_routing import prefix_routing_switch_notice
+                result["final_response"] = prefix_routing_switch_notice(agent, result["final_response"])
+            except Exception:
+                logger.debug("routing switch notice prefix failed", exc_info=True)
         ctx.result_holder[0] = result
         if stream_consumer is None:
             return
@@ -1495,7 +1505,7 @@ class TurnRunner(GatewayTurnProgressMixin, GatewaySessionAgentMixin):
                 from gateway.session_local_inventory import publish_settled_info
                 publish_settled_info(self, agent)
         persisted_turn = _persisted_turn(agent, agent_history, result, compressions)
-        self._finish_stream_consumer(result, agent_history, stream_consumer)
+        self._finish_stream_consumer(result, agent_history, stream_consumer, agent)
         if _finite_viewer_turn() and getattr(agent, "_codex_session", None) is not None:
             # The classic `chat -q` process exit bounded the codex app-server child; a finite turn
             # hosted here must too, or every one-shot leaves one running until the idle-TTL sweep.
