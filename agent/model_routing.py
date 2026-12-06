@@ -403,14 +403,19 @@ def estimate_cost(
     write_tokens = prompt_tokens * write_ratio
     fresh_tokens = prompt_tokens - read_tokens - write_tokens
 
-    read_rate = option.cost_cache_read if option.cost_cache_read is not None else option.cost_in
-    write_rate = option.cost_cache_write if option.cost_cache_write is not None else option.cost_in
+    # An unpriced model (None) is coerced to 0.0 here rather than raising: the pool-level median
+    # charge in the switch gate and in score_model is what keeps "unpriced" from meaning "free",
+    # and this function must never take a turn down with a TypeError.
+    cost_in = option.cost_in if option.cost_in is not None else 0.0
+    cost_out = option.cost_out if option.cost_out is not None else 0.0
+    read_rate = option.cost_cache_read if option.cost_cache_read is not None else cost_in
+    write_rate = option.cost_cache_write if option.cost_cache_write is not None else cost_in
     output_tokens = max(0.0, float(profile.est_output_tokens)) + reasoning
 
-    input_cost = (fresh_tokens * option.cost_in
+    input_cost = (fresh_tokens * cost_in
                   + read_tokens * read_rate
                   + write_tokens * write_rate)
-    output_cost = output_tokens * option.cost_out
+    output_cost = output_tokens * cost_out
     first_attempt = (input_cost + output_cost) / 1_000_000.0
     if not retries:
         return first_attempt
@@ -709,6 +714,15 @@ def _down_switch_refusal(incumbent: ModelOption, candidate: ModelOption,
         return (SKIP_SWITCH_ON_COST,
                 f"keeping {incumbent.name}: moving to the cheaper {candidate.name} mid-session "
                 "needs switch_on_cost (a model change drops the provider's prompt cache)")
+    window = max(1, int(getattr(st, "cache_amortize_turns", 3) or 3))
+    if turns_remaining <= 0:
+        return (SKIP_COST_NOT_AMORTIZED,
+                f"keeping {incumbent.name}: no turns remain to earn back the move to "
+                f"{candidate.name}")
+    if turns_remaining < window:
+        return (SKIP_COST_NOT_AMORTIZED,
+                f"keeping {incumbent.name}: {turns_remaining} turn(s) left is shorter than the "
+                f"{window}-turn amortisation window for {candidate.name}")
     switch_cost = estimate_switch_cost(incumbent, candidate, profile, turns_remaining)
     net_saving = (incumbent_cost - candidate_cost) * turns_remaining
     if net_saving <= switch_cost:
@@ -770,8 +784,10 @@ def select_model(
             score=0.0, profile=profile, candidates=0, skip_reason=SKIP_NO_ELIGIBLE)
 
     best_score, best = ranked[0]
-    turns = st.cache_amortize_turns if turns_remaining is None else max(
-        1, _clamp_count(turns_remaining) or 1)
+    # A horizon of zero or less means there is no future turn to earn the move back on. Keep the
+    # number as given so the gate refuses the switch instead of pretending one turn remains.
+    turns = st.cache_amortize_turns if turns_remaining is None else (
+        _clamp_count(turns_remaining) or 0)
     # tool_calls_only: the configured default model is the assistant for the turn, and the
     # pool exists to serve capabilities it lacks — not to compete with it. An eligible
     # incumbent is never displaced: not for price, not for a better score. (Same semantics
@@ -831,8 +847,17 @@ def select_model(
                     reason=f"keeping current model (within {threshold:.2f} of best)",
                     score=incumbent_score, profile=profile, candidates=len(ranked),
                     skip_reason=SKIP_WITHIN_THRESHOLD)
+            costs = [c for c in (estimate_cost(o, profile) for _s, o in ranked) if c > 0]
+            # An unpublished or zero price must not read as "free": score_model already charges
+            # such a candidate the median of the pool, and the switch gate has to agree with it,
+            # otherwise a 0.0-priced entry wins every comparison against a real price.
+            median_cost = sorted(costs)[len(costs) // 2] if costs else 0.0
             incumbent_cost = estimate_cost(incumbent, profile)
             candidate_cost = estimate_cost(best, profile)
+            if candidate_cost <= 0:
+                candidate_cost = median_cost
+            if incumbent_cost <= 0:
+                incumbent_cost = median_cost
             if candidate_cost < incumbent_cost:
                 refusal = _down_switch_refusal(
                     incumbent, best, profile, st, mid_session, turns_remaining=turns,
@@ -1000,7 +1025,10 @@ def parse_settings(raw: Any) -> RoutingSettings:
     # ``stability_threshold`` (lab) and ``min_improvement`` (earlier) are the same knob.
     threshold = raw.get("stability_threshold", raw.get("min_improvement", 0.15))
     try:
-        threshold = max(0.0, float(threshold))
+        # Both ends matter: a negative value silently removes the hysteresis and a value above
+        # 1.0 is unreachable (the largest possible gain is 1.0), which would freeze every
+        # switch. Clamp instead of trusting the file.
+        threshold = min(1.0, max(0.0, float(threshold)))
     except (TypeError, ValueError):
         threshold = 0.15
     models = raw.get("models")
