@@ -290,6 +290,32 @@ def read_config_section(hermes_home: str | os.PathLike[str] | None = None) -> di
     return section
 
 
+def _resolve_home(hermes_home: Any = "", agent: Any = None) -> str:
+    """Resolve the Hermes home used for SSSM state and config.
+
+    Order: explicit argument, then the agent's own attribute, then the host
+    resolver (``hermes_constants.get_hermes_home``), then ``$HERMES_HOME``.
+    The host resolver is what every other subsystem uses, so an SSSM engine
+    built before the agent carries a home still lands in the same directory.
+    """
+    for candidate in (hermes_home, getattr(agent, "hermes_home", "") if agent is not None else ""):
+        text = str(candidate or "").strip()
+        if text:
+            return text
+    try:
+        from hermes_constants import get_hermes_home
+
+        resolved = str(get_hermes_home() or "").strip()
+        if resolved:
+            return resolved
+    except Exception:  # pragma: no cover - standalone installs without the host module
+        logger.debug("sssm: hermes_constants unavailable for home resolution", exc_info=True)
+    env = os.environ.get("HERMES_HOME", "").strip()
+    if env:
+        return env
+    return str(Path.home() / ".hermes")
+
+
 def _resolve_config(
     config: Any,
     *,
@@ -307,7 +333,7 @@ def _resolve_config(
     if config is not None:
         return coerce_config(config)
     section = _config_section_from_host(agent_cfg)
-    home = hermes_home or str(getattr(agent, "hermes_home", "") or "")
+    home = _resolve_home(hermes_home, agent)
     try:
         from agent.sssm.config import load_config as _load_sssm_config
 
@@ -1605,6 +1631,10 @@ def _placement_index(body: Sequence[Any]) -> int:
 def _build_state_bridge(cfg: Any, home: str, session_id: str) -> Any:
     """Create the SQLite-backed persistence bridge, or None when unavailable."""
     if not home:
+        logger.warning(
+            "sssm: no hermes home available; state persistence disabled for this session "
+            "(pass hermes_home= to build_engine)"
+        )
         return None
     try:
         from pathlib import Path
@@ -1651,7 +1681,7 @@ def build_engine(
         if not cfg.enabled:
             logger.debug("sssm: disabled by config; context engine left untouched")
             return None
-        home = hermes_home or str(getattr(agent, "hermes_home", "") or "")
+        home = _resolve_home(hermes_home, agent)
         session_id = str(getattr(agent, "session_id", "") or "")
         bridge = _build_state_bridge(cfg, home, session_id)
         return SssmContextEngine(

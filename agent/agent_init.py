@@ -1848,7 +1848,12 @@ def _build_context_engine(agent, _agent_cfg, cs, _custom_providers, _effective_c
     if _sssm_build_engine is not None:
         try:
             agent.context_compressor = (
-                _sssm_build_engine(agent.context_compressor, agent=agent, agent_cfg=_agent_cfg)
+                _sssm_build_engine(
+                    agent.context_compressor,
+                    agent=agent,
+                    agent_cfg=_agent_cfg,
+                    hermes_home=str(get_hermes_home()),
+                )
                 or agent.context_compressor
             )
         except Exception:
