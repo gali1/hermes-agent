@@ -374,6 +374,26 @@ def _clip(text: str, limit: int) -> str:
     return flat if len(flat) <= limit else flat[: max(0, limit - 1)] + "…"
 
 
+def _offer_sentence(text: str) -> str:
+    """The last sentence that offers to act, with the sentence before it when it carries the scope.
+
+    A bare "say the word and I'll fix both" answers "do it" with no idea *what* — so the preceding
+    sentence rides along when it is present and short enough to stay readable in the state block.
+    """
+    flat = " ".join(str(text or "").split())
+    if not flat:
+        return ""
+    parts = [part.strip() for part in re.split(r"(?<=[.!?])\s+", flat) if part.strip()]
+    for index in range(len(parts) - 1, max(-1, len(parts) - 7), -1):
+        if not _OFFER_CUE_RE.search(parts[index]):
+            continue
+        body = parts[index]
+        if index and len(parts[index - 1]) <= 240:
+            body = f"{parts[index - 1]} {body}"
+        return body
+    return ""
+
+
 def _no_fence(text: str) -> str:
     """Neutralise backtick fences in state text so the block cannot be closed early."""
     return str(text or "").replace(_FENCE, "'''")
@@ -601,6 +621,21 @@ class SssmState:
 # ---------------------------------------------------------------------------
 
 _QUESTION_RE = re.compile(r"\?\s*$")
+# A closing reply that offers to act. Tracked as pending state so the user's next one-word
+# "do it" resolves from the injected state block instead of a session-history search.
+_PENDING_OFFER_PREFIX = "awaiting user confirmation of the proposal: "
+_OFFER_CUE_RE = re.compile(
+    r"\b("
+    r"say the word|say go|let me know|want me to|do you want me to|"
+    r"shall i (?:proceed|apply|go ahead|start|begin|push|commit|fix|change|run)|"
+    r"should i (?:proceed|apply|go ahead|push|commit|fix|change|run)|"
+    r"if you(?:'d| would)? (?:like|want)|ready to (?:apply|proceed|go ahead|start)|"
+    r"awaiting (?:your )?(?:confirmation|approval|go-ahead|word)|"
+    r"confirm and i(?:'ll| will)|tell me to (?:proceed|go ahead|apply)|"
+    r"happy to (?:apply|do|handle|finish)|once you (?:confirm|approve|say)"
+    r")\b",
+    re.IGNORECASE,
+)
 _CONSTRAINT_RE = re.compile(
     r"\b(must|must not|mustn't|do not|don't|never|only|exactly|without|shall not)\b", re.IGNORECASE
 )
@@ -1008,7 +1043,8 @@ class SssmContextEngine(_ContextEngineBase):  # type: ignore[misc,valid-type]
                         self._state.constraints.append(candidate)
 
     def _observe_assistant(self, message: Mapping[str, Any]) -> None:
-        for call in message.get("tool_calls") or []:
+        calls = message.get("tool_calls") or []
+        for call in calls:
             if not isinstance(call, Mapping):
                 continue
             raw_function = call.get("function")
@@ -1026,6 +1062,27 @@ class SssmContextEngine(_ContextEngineBase):  # type: ignore[misc,valid-type]
                 status="intended",
             )
             self._note_boundary("action_start", call_id)
+        if not calls:
+            # A message without tool calls is the turn's closing reply — the only place an
+            # offer to act can be made.
+            self._note_pending_offer(_text_of(message.get("content")))
+
+    def _note_pending_offer(self, content: str) -> None:
+        """Record (or retire) the closing reply's standing offer as pending state.
+
+        The state block is rebuilt on every request and rides through compaction, so the
+        commitment survives where summarized prose may not. Deterministic in the visible text:
+        re-observing the same reply reproduces the field, and a later reply that makes no offer
+        retires the promise instead of leaving it to go stale.
+        """
+        text = (content or "").strip()
+        if not text:
+            return
+        offer = _offer_sentence(text)
+        if offer:
+            self._state.next_action = _PENDING_OFFER_PREFIX + _clip(offer, 300)
+        elif self._state.next_action.startswith(_PENDING_OFFER_PREFIX):
+            self._state.next_action = ""
 
     def _observe_tool(self, message: Mapping[str, Any], content: str) -> None:
         call_id = str(message.get("tool_call_id") or message.get("id") or "")
