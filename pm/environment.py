@@ -549,7 +549,31 @@ class PythonEnvironment:
             return
         result = self._run(command, cwd=source, timeout=1800)
         if result.returncode:
+            if self._relock_is_a_no_op(source):
+                # `uv lock --check` can answer "needs updating" for a lock that `uv lock`
+                # itself will not change (observed on 3.14 split resolutions plus git
+                # sources).  The lock is not stale if a write is a byte-identical no-op;
+                # failing here bricked every pre-commit hook on those hosts.
+                print("pm: uv lock --check disagrees with the lock, but `uv lock` leaves it "
+                      "byte-identical; continuing with the current lock", file=sys.stderr)
+                return
             raise classify_uv_failure("lock", result.returncode, result.stderr or result.stdout)
+
+    def _relock_is_a_no_op(self, source: Path) -> bool:
+        """True when ``uv lock`` rewrites nothing, i.e. the lock is already current."""
+        lock = source / "uv.lock"
+        try:
+            before = lock.read_bytes()
+        except OSError:
+            return False
+        try:
+            self.lock(source, timeout=1800)
+        except (InstallError, OSError):
+            return False
+        try:
+            return lock.read_bytes() == before
+        except OSError:
+            return False
 
     def sync(self, source: Path, *, extras: Sequence[str] = (), groups: Sequence[str] = (),
              timeout: int = 1800, frozen: bool = True, all_extras: bool = False,

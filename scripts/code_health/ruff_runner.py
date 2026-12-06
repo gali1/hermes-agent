@@ -10,6 +10,7 @@ current directory (the ``just fix`` and pre-commit recipes).
 from __future__ import annotations
 
 import json
+import os
 import re
 import shutil
 import subprocess
@@ -52,20 +53,63 @@ def _version_of(cmd: list[str]) -> str | None:
     return parts[1] if len(parts) >= 2 and parts[0] == "ruff" else None
 
 
+def _candidate_ruffs(repo: Path) -> list[Path]:
+    """Every plausible location of a ruff binary, most explicit first.
+
+    ``uv tool install ruff==<pin>`` lands in ``~/.local/bin`` (both Windows and POSIX), which is
+    routinely missing from the PATH of hooks, cron jobs and background shells -- so the user-level
+    tool bin dirs are probed directly instead of trusting ``which``.
+    """
+    dirs: list[Path] = []
+    for env in ("UV_TOOL_BIN_DIR", "XDG_BIN_HOME"):
+        raw = os.environ.get(env)
+        if raw:
+            dirs.append(Path(raw))
+    dirs.append(Path.home() / ".local" / "bin")
+    dirs.append(Path(sys.prefix) / "bin")
+    dirs.append(Path(sys.prefix) / "Scripts")
+    found: list[Path] = []
+    on_path = shutil.which("ruff")
+    if on_path:
+        found.append(Path(on_path))
+    for d in dirs:
+        for name in ("ruff", "ruff.exe"):
+            cand = d / name
+            if cand.exists():
+                found.append(cand)
+    return found
+
+
+def _find_uv(repo: Path) -> str | None:
+    """A usable uv: on PATH, else the repo-pinned toolchain under ``../tools/uv-*``."""
+    on_path = shutil.which("uv")
+    if on_path:
+        return on_path
+    tools = repo.parent / "tools"
+    if tools.is_dir():
+        for cand in sorted(tools.glob("uv-*/uv.exe"), reverse=True) + sorted(
+            tools.glob("uv-*/uv"), reverse=True
+        ):
+            if cand.is_file():
+                return str(cand)
+    return None
+
+
 def resolve_ruff(repo: Path) -> list[str]:
     """Command prefix for the pinned ruff: a matching install, else ``uvx ruff@<pin>``."""
     pin = pinned_version(repo)
-    candidates = [Path(sys.prefix) / "bin" / "ruff", Path(sys.prefix) / "Scripts" / "ruff.exe"]
-    on_path = shutil.which("ruff")
-    if on_path:
-        candidates.insert(0, Path(on_path))
-    for cand in candidates:
-        if cand.exists() and _version_of([str(cand)]) == pin:
+    for cand in _candidate_ruffs(repo):
+        if _version_of([str(cand)]) == pin:
             return [str(cand)]
+    uv = _find_uv(repo)
+    if uv:
+        # ``uv tool run`` is uvx without needing a separate uvx shim on PATH.
+        if _version_of([uv, "tool", "run", f"ruff@{pin}"]) == pin:
+            return [uv, "tool", "run", f"ruff@{pin}"]
     uvx = shutil.which("uvx")
     if uvx and _version_of([uvx, f"ruff@{pin}"]) == pin:
         return [uvx, f"ruff@{pin}"]
-    found = _version_of(["ruff"]) if on_path else None
+    found = _version_of(["ruff"]) if shutil.which("ruff") else None
     raise RuntimeError(
         f"code health needs ruff {pin} (pyproject dev group); found {found or 'none'}. "
         f"Install it (`uv tool install ruff=={pin}`) or put uv on PATH so `uvx ruff@{pin}` works."

@@ -36,7 +36,7 @@ import uuid
 import warnings
 from concurrent.futures import Future
 from dataclasses import asdict, dataclass, is_dataclass
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timedelta, timezone, UTC
 from pathlib import Path
 from typing import Any, Callable, Iterable, Mapping, Sequence
 
@@ -72,20 +72,20 @@ except Exception:  # ImportError
     LOCK_ERROR_BACKEND = "agent.sssm.store.fallback"
 
 __all__ = [
-    "SCHEMA_VERSION",
+    "HASH_BACKEND",
+    "LOCK_ERROR_BACKEND",
     "MAX_STATE_BYTES",
+    "SCHEMA_VERSION",
+    "SQLITE_SUPPORT_BACKEND",
     "CommitResult",
-    "WriteQueue",
-    "SSSMStore",
     "CorruptionError",
     "ReadOnlyStoreError",
-    "HASH_BACKEND",
-    "SQLITE_SUPPORT_BACKEND",
-    "LOCK_ERROR_BACKEND",
+    "SSSMStore",
+    "WriteQueue",
     "canonical_json",
-    "payload_hash",
-    "normalize_newlines",
     "is_lock_error",
+    "normalize_newlines",
+    "payload_hash",
 ]
 
 #: ``PRAGMA user_version`` this build writes.  v1 built the normative schema;
@@ -150,7 +150,7 @@ def _fallback_payload_hash(payload: Mapping[str, Any]) -> str:
 
 
 try:  # pragma: no cover - exercised by whichever module exists first
-    from .schema import canonical_json, payload_hash  # type: ignore  # noqa: F401
+    from .schema import canonical_json, payload_hash  # type: ignore
 
     HASH_BACKEND = "agent.sssm.schema"
 except Exception:  # ImportError, or schema.py present but not yet complete
@@ -215,13 +215,13 @@ class ReadOnlyStoreError(RuntimeError):
 class _Abort(Exception):
     """Roll an explicit transaction back and return an already-built result."""
 
-    def __init__(self, result: "CommitResult") -> None:
+    def __init__(self, result: CommitResult) -> None:
         self.result = result
         super().__init__(result.reason or "abort")
 
 
 def utcnow() -> str:
-    return datetime.now(timezone.utc).isoformat(timespec="seconds").replace("+00:00", "Z")
+    return datetime.now(UTC).isoformat(timespec="seconds").replace("+00:00", "Z")
 
 
 def _field(obj: Any, name: str, default: Any = None) -> Any:
@@ -320,7 +320,7 @@ class WriteQueue:
 
     def __init__(self, name: str = "sssm-writer") -> None:
         self.name = name
-        self._q: "queue.Queue[Any]" = queue.Queue()
+        self._q: queue.Queue[Any] = queue.Queue()
         self._thread: threading.Thread | None = None
         self._pending = 0
         self._cond = threading.Condition()
@@ -336,7 +336,7 @@ class WriteQueue:
     def alive(self) -> bool:
         return bool(self._thread and self._thread.is_alive())
 
-    def start(self) -> "WriteQueue":
+    def start(self) -> WriteQueue:
         with self._cond:
             if self._thread and self._thread.is_alive():
                 return self
@@ -355,7 +355,7 @@ class WriteQueue:
                 if fut.set_running_or_notify_cancel():
                     try:
                         fut.set_result(fn())
-                    except BaseException as exc:  # noqa: BLE001 - propagated to caller
+                    except BaseException as exc:
                         self._last_error = exc
                         fut.set_exception(exc)
             finally:
@@ -764,7 +764,7 @@ class SSSMStore:
 
     # -- lifecycle --------------------------------------------------------
 
-    def __enter__(self) -> "SSSMStore":
+    def __enter__(self) -> SSSMStore:
         return self.open()
 
     def __exit__(self, exc_type, exc, tb) -> None:
@@ -822,7 +822,7 @@ class SSSMStore:
     def _verify_on_write(self) -> bool:
         return bool(self._cfg("verify_on_write", True))
 
-    def open(self) -> "SSSMStore":
+    def open(self) -> SSSMStore:
         with self._lock:
             if self._closed:
                 raise RuntimeError("store is closed")
@@ -1024,7 +1024,7 @@ class SSSMStore:
         self._schema_state = "ok"
         return target
 
-    def apply_schema(self) -> "SSSMStore":
+    def apply_schema(self) -> SSSMStore:
         """Create/extend the schema.  Idempotent (every statement is IF NOT EXISTS)."""
         with self._lock:
             if self._conn is None:
@@ -2300,7 +2300,7 @@ class SSSMStore:
         which is explicit and floored, and outright removal is
         :meth:`delete_task`, which requires an export first.
         """
-        cutoff = datetime.now(timezone.utc) - timedelta(days=max(0, int(days)))
+        cutoff = datetime.now(UTC) - timedelta(days=max(0, int(days)))
         cutoff_iso = cutoff.isoformat(timespec="seconds").replace("+00:00", "Z")
         tasks = self.read_sql(
             "SELECT task_id FROM sssm_tasks "
@@ -2427,7 +2427,7 @@ class SSSMStore:
     def db_integrity_ok(self) -> bool:
         try:
             return bool(self.integrity_check().get("ok"))
-        except Exception:  # noqa: BLE001 - a broken db must never raise here
+        except Exception:
             return False
 
     def __repr__(self) -> str:  # pragma: no cover

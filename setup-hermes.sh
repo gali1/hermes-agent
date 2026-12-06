@@ -63,6 +63,17 @@ mirror_url_for() { # $1 = lowercase sha256
   printf '%s/%s%s' "$mirror_origin" "$mirror_prefix" "$1"
 }
 
+# Native tools (curl.exe, python.exe on Windows) cannot resolve an MSYS path
+# such as /c/Users/me/.hermes when path conversion is disabled -- curl then
+# fails with "client returned ERROR on write" (23). Hand them a Windows path.
+native_path() { # $1 = path usable by the shell
+  if command -v cygpath >/dev/null 2>&1; then
+    cygpath -w -- "$1" 2>/dev/null || printf '%s' "$1"
+  else
+    printf '%s' "$1"
+  fi
+}
+
 case "$(uname -s)" in
   Linux) os=linux ;;
   Darwin) os=darwin ;;
@@ -120,10 +131,10 @@ else
   tmp="$(mktemp -d "$store/.bootstrap-XXXXXX")"; trap 'rm -rf "$tmp"' EXIT
   archive="$tmp/${url##*/}"
   fetch_pinned() {
-    if curl -fsSL -o "$2" "$1"; then return 0; else _curl_status=$?; fi
+    if curl -fsSL -o "$(native_path "$2")" "$1"; then return 0; else _curl_status=$?; fi
     case "$_curl_status" in 5|6|7|18|22|28|52|55|56) ;; *) return "$_curl_status" ;; esac
     local mirror; mirror="$(mirror_url_for "$sha")" || return 1
-    curl -fsSL -o "$2" "$mirror" || return 1
+    curl -fsSL -o "$(native_path "$2")" "$mirror" || return 1
   }
   if ! fetch_pinned "$url" "$archive"; then
     _tried="$url"
