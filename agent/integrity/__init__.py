@@ -415,7 +415,10 @@ def record_result(tool_name: str, args: Dict[str, Any], result: Any) -> None:
         cls = classify_tool_call(tool_name, args or {})
         if cls.effect != "read":
             return
-        if not (cls.target or {}).get("path") and not (cls.target or {}).get("host"):
+        # A unit is as good a target as a path or a host: `systemctl show <unit>` is the
+        # observation that authorises a later service_control on that unit.
+        _t = cls.target or {}
+        if not any(_t.get(k) for k in ("path", "host", "unit")):
             return
         obs = observations.STORE.record(cls.target, text, source=tool_name)
         try:

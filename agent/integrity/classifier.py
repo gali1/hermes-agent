@@ -247,6 +247,24 @@ def _target_from_text(text: str) -> Dict[str, Any]:
     if vmfs and "path" not in target:
         target["path"] = vmfs.group(0)
         target["kind"] = "vmfs"
+    # systemd unit: any systemctl invocation naming a unit, whichever position the
+    # unit sits in (`systemctl restart X`, `systemctl show X -p Y`, `systemctl status --no-pager X`).
+    # Without this a unit target is empty, so a read can never be recorded against it and
+    # every high-risk service action fails the observation gate forever.
+    for seg in re.finditer(r"\bsystemctl\b([^|;&]*)", text):
+        chunk = seg.group(1)
+        if not re.search(r"\b(?:show|status|cat|is-active|is-enabled|start|stop|restart|"
+                         r"reload|enable|disable|mask|unmask)\b", chunk):
+            continue
+        u = re.search(r"([\w@.:-]+\.(?:service|timer|socket|target|mount|path|scope|slice))\b", chunk)
+        if u:
+            target["unit"] = u.group(1)
+            break
+    if "unit" not in target:
+        svc = re.search(r"\bservice\s+([\w@.:-]+\.(?:service|socket|target))\s+"
+                        r"(?:start|stop|restart|status|reload)\b", text)
+        if svc:
+            target["unit"] = svc.group(1)
     return target
 
 
@@ -353,10 +371,15 @@ def classify_payload(text: str, *, host: str = "", kind: str = "",
 
     # 6. Services.
     if SERVICE_RE.search(body):
-        unit = ""
-        m = re.search(r"systemctl\s+\w+\s+([\w@.-]+)", body) or re.search(r"service\s+(\S+)", body)
-        if m:
-            unit = m.group(1)
+        # Prefer the unit resolved by _target_from_text: it tolerates flags between the
+        # verb and the unit (`systemctl restart --no-block X`), which the local regex
+        # below would otherwise read as a unit literally named "--no-block".
+        unit = target.get("unit", "")
+        if not unit:
+            m = re.search(r"systemctl\s+\w+\s+(?:--\S+\s+)*([\w@.:-]+\.\w+)", body) \
+                or re.search(r"service\s+(\S+)\s+(?:start|stop|restart)", body)
+            if m:
+                unit = m.group(1)
         target["unit"] = unit
         critical = any(word in (unit or "").lower() for word in _CRITICAL_UNITS)
         risk = "high" if critical or "hermes" in body else "moderate"

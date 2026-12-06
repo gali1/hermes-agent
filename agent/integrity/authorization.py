@@ -45,6 +45,7 @@ _KEYWORDS = {
 _TARGET_RE = re.compile(r"\b(?:vm|host|node|server|service|unit|repo|cluster)[:=]?\s+([\w.@\-/]+)",
                         re.IGNORECASE)
 _IP_RE = re.compile(r"\b(?:\d{1,3}\.){3}\d{1,3}\b")
+_UNIT_RE = re.compile(r"\b[\w@.:-]+\.(?:service|timer|socket|target|mount|path|scope|slice)\b")
 _CAPITALISED_RE = re.compile(r"\b([A-Z][\w.-]{2,})\b")
 
 #: Words that look like targets but are the thing being asked about, not where.
@@ -118,6 +119,13 @@ def derive_scope(user_text: str, platform: str = "", origin: str = "turn") -> Sc
             targets.add(word)
     for ip in _IP_RE.findall(body):
         targets.add(ip)
+    # A unit named in the user's own sentence is a target ("restart hermes-gateway.service").
+    # Without this, target matching keys off capitalised words only and a plainly named
+    # unit can fall outside its own scope.
+    for match in _UNIT_RE.findall(body):
+        cleaned = match.strip(".,;:`'\"")
+        if len(cleaned) > 4:
+            targets.add(cleaned)
 
     return Scope(effects=effects, targets=targets, text=body[:4000], origin=origin)
 

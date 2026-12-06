@@ -129,6 +129,16 @@ def parse_facts(text: str, *, kind: str = "") -> Dict[str, Any]:
         facts["unit.exists"] = True
     if re.search(r"could not be found|Unit \S+ not found|\bnot-found\b", body):
         facts["unit.exists"] = False
+    # `systemctl show <unit>` is the cheapest observation a caller can run, so read the
+    # machine-readable form too: without this the only acceptable observation is
+    # `systemctl status`, and `show` would leave unit.exists unknown forever.
+    if re.search(r"^\s*LoadState=loaded\b", body, re.M):
+        facts["unit.exists"] = True
+    if re.search(r"^\s*LoadState=(?:not-found|masked)\b", body, re.M):
+        facts["unit.exists"] = False
+    m = re.search(r"^\s*ActiveState=(\w+)", body, re.M)
+    if m and "unit.active" not in facts:
+        facts["unit.active"] = m.group(1) == "active"
 
     return facts
 
