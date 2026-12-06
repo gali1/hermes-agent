@@ -3,11 +3,14 @@
 
 import asyncio
 import dis
+import importlib
+import importlib.util
 
 import inspect
 import logging
 import json
 import os
+import sys
 import threading
 import time
 from contextlib import contextmanager
