@@ -14,8 +14,10 @@ import pytest
 
 import agent.model_routing as model_routing
 from agent.model_routing import (
-    ROUTING_STRATEGIES, SKIP_ALREADY_CURRENT, TIERS, ModelOption, RequestProfile,
-    RoutingSettings, classify_request, estimate_cost, estimate_tokens,
+    ROUTING_STRATEGIES, SKIP_ALREADY_CURRENT, SKIP_COST_NOT_AMORTIZED, SKIP_SWITCH_ON_COST,
+    SKIP_WITHIN_THRESHOLD, TIERS, ModelOption, RequestProfile,
+    RoutingSettings, classify_request, estimate_cost, estimate_switch_cost, estimate_tokens,
+    merge_routing_config, prefix_routing_switch_notice, routing_switch_notice,
     validate_routing_config,
     _exclusion_reason, explain_routing, is_eligible, maybe_apply_model_routing,
     options_from_config, parse_settings, rank_candidates, score_model, select_model,
@@ -1174,3 +1176,362 @@ class TestCatalogStateReport:
         assert state["state"] == "unavailable"
         assert "registry broken" in state["detail"]
 
+
+
+class TestMidSessionCostSwitch:
+    """C2: a switch DOWN is a price decision and needs the operator's opt-in mid-session.
+
+    The capable-model decision is untouched: a model that wins on score still takes the turn,
+    and a replacement forced by a hard constraint is never gated at all.
+    """
+
+    PROFILE = RequestProfile("simple", est_input_tokens=400, est_output_tokens=200)
+    CHEAP = ModelOption(name="cheap", provider="p", cost_in=0.1, cost_out=0.2, tier_rank=1)
+    STRONG = ModelOption(name="strong", provider="p", cost_in=5.0, cost_out=15.0, tier_rank=1)
+
+    @staticmethod
+    def _settings(**extra):
+        return parse_settings({"enabled": True, **extra})
+
+    def test_cheap_model_chosen_for_a_simple_turn(self):
+        decision = select_model([self.CHEAP, self.STRONG], self.PROFILE,
+                                settings=self._settings())
+        assert decision.model == "cheap" and decision.skip_reason == ""
+
+    def test_no_oscillation_on_turn_two(self):
+        """Once the cheap model holds the turn, the next turn keeps it."""
+        first = select_model([self.CHEAP, self.STRONG], self.PROFILE,
+                             settings=self._settings(), mid_session=True)
+        assert first.model == "cheap"
+        second = select_model([self.CHEAP, self.STRONG], self.PROFILE,
+                              current="cheap", current_provider="p",
+                              settings=self._settings(), mid_session=True)
+        assert second.model == "cheap"
+        assert second.skip_reason == SKIP_ALREADY_CURRENT
+
+    @pytest.mark.parametrize("mid_session,switch_on_cost,expected", [
+        (False, False, "cheap"),   # first turn: not subject to the opt-in gate
+        (False, True, "cheap"),
+        (True, False, "strong"),   # mid-session without the opt-in: keep the incumbent
+        (True, True, "cheap"),     # opted in, and the saving clears the switch cost
+    ])
+    def test_four_mid_session_combinations(self, mid_session, switch_on_cost, expected):
+        decision = select_model(
+            [self.CHEAP, self.STRONG], self.PROFILE, current="strong", current_provider="p",
+            settings=self._settings(switch_on_cost=switch_on_cost), mid_session=mid_session)
+        assert decision.model == expected
+        if expected == "strong":
+            assert decision.skip_reason == SKIP_SWITCH_ON_COST
+
+    def test_cost_gate_refuses_a_saving_that_does_not_pay_for_the_move(self):
+        """Cheaper per token is not enough when the cached prefix must be rewritten."""
+        profile = RequestProfile("routine", est_input_tokens=100_000, est_output_tokens=100,
+                                 cached_input_ratio=1.0)
+        incumbent = ModelOption(name="cached", provider="p", cost_in=10.0, cost_out=1.0,
+                                cost_cache_read=0.05, tier_rank=2)
+        candidate = ModelOption(name="slightly-cheaper", provider="p", cost_in=0.005,
+                                cost_out=1.0, tier_rank=2)
+        decision = select_model([incumbent, candidate], profile, current="cached",
+                                current_provider="p", settings=self._settings(
+                                    switch_on_cost=True, cache_amortize_turns=3),
+                                mid_session=True)
+        assert decision.model == "cached"
+        assert decision.skip_reason == SKIP_COST_NOT_AMORTIZED
+        assert "costs" in decision.reason and "to move" in decision.reason
+
+    def test_overflow_candidate_is_refused(self):
+        """A cheaper rival that cannot hold the live conversation never wins."""
+        profile = RequestProfile("routine", est_input_tokens=100_000, est_output_tokens=500)
+        keeper = ModelOption(name="keeper", provider="p", cost_in=5.0, cost_out=15.0,
+                             context_window=200_000, tier_rank=3)
+        small = ModelOption(name="small", provider="p", cost_in=0.1, cost_out=0.2,
+                            context_window=8_000, tier_rank=3)
+        decision = select_model([keeper, small], profile, current="keeper",
+                                current_provider="p", settings=self._settings())
+        assert decision.model == "keeper"
+        assert not is_eligible(small, profile)
+
+    def test_hard_constraint_switch_says_it_bypassed_the_cost_check(self):
+        """An incumbent that cannot serve the turn is replaced, not metered."""
+        profile = classify_request("describe this", has_images=True)
+        decision = select_model([TEXT_ONLY, VISION], profile, current="text-only",
+                                current_provider="p",
+                                settings=self._settings(switch_on_cost=False), mid_session=True)
+        assert decision.model == "vision"
+        assert decision.skip_reason == ""
+        assert "no vision input" in decision.reason
+        assert "bypasses" in decision.reason and "switch-cost" in decision.reason
+
+    def test_stability_threshold_still_gates_a_down_switch(self):
+        decision = select_model([self.CHEAP, self.STRONG], self.PROFILE, current="strong",
+                                current_provider="p",
+                                settings=self._settings(stability_threshold=0.99,
+                                                        switch_on_cost=True),
+                                mid_session=True)
+        assert decision.model == "strong"
+        assert decision.skip_reason == SKIP_WITHIN_THRESHOLD
+
+    def test_incumbent_absent_from_the_list_is_a_gated_down_switch(self):
+        """The old ``return best`` hole: absent is not free."""
+        settings = self._settings(switch_on_cost=False)
+        kept = select_model([self.CHEAP, self.STRONG], self.PROFILE, current="ghost",
+                            current_provider="p", settings=settings, mid_session=True)
+        assert kept.model == "ghost" and kept.skip_reason == SKIP_SWITCH_ON_COST
+
+        first_turn = select_model([self.CHEAP, self.STRONG], self.PROFILE, current="ghost",
+                                  current_provider="p", settings=settings, mid_session=False)
+        assert first_turn.model == "cheap"
+
+        opted_in = select_model([self.CHEAP, self.STRONG], self.PROFILE, current="ghost",
+                                current_provider="p",
+                                settings=self._settings(switch_on_cost=True), mid_session=True)
+        assert opted_in.model == "cheap" and opted_in.skip_reason == ""
+
+    def test_tool_calls_only_behaviour_is_unchanged(self):
+        settings = RoutingSettings(enabled=True, strategy="tool_calls_only",
+                                   switch_on_cost=True)
+        decision = select_model([self.CHEAP, self.STRONG], self.PROFILE, current="strong",
+                                current_provider="p", settings=settings, mid_session=True)
+        assert decision.model == "strong"
+        assert decision.skip_reason == SKIP_ALREADY_CURRENT
+
+
+class TestSwitchCost:
+    """C3: the expected cost of moving, in the same per-1M units as ``estimate_cost``."""
+
+    PROFILE = RequestProfile("routine", est_input_tokens=1_000_000, est_output_tokens=0)
+
+    def test_none_cache_prices_are_charged_the_normal_input_rate(self):
+        incumbent = ModelOption(name="old", cost_in=10.0, cost_out=0.0)
+        candidate = ModelOption(name="new", cost_in=1.0, cost_out=0.0)
+        cost = estimate_switch_cost(incumbent, candidate,
+                                    RequestProfile("routine", 1_000_000, 0,
+                                                   cached_input_ratio=1.0), 3)
+        # No published cache price anywhere: the incumbent never had a read discount to lose,
+        # and the candidate's cache write is charged its normal input rate -- never zero.
+        assert cost == pytest.approx(1.0)
+
+    def test_published_cache_prices_are_priced_at_their_own_rates(self):
+        incumbent = ModelOption(name="old", cost_in=10.0, cost_out=0.0, cost_cache_read=1.0)
+        candidate = ModelOption(name="new", cost_in=1.0, cost_out=0.0, cost_cache_write=0.5)
+        cost = estimate_switch_cost(incumbent, candidate,
+                                    RequestProfile("routine", 1_000_000, 0,
+                                                   cached_input_ratio=1.0), 3)
+        assert cost == pytest.approx(9.0 + 0.5)
+
+    def test_first_touch_writes_the_whole_prefix(self):
+        """A zero write ratio means nothing is cached on the candidate yet."""
+        incumbent = ModelOption(name="old", cost_in=1.0, cost_out=0.0)
+        candidate = ModelOption(name="new", cost_in=2.0, cost_out=0.0)
+        profile = RequestProfile("routine", 100_000, 0)
+        assert estimate_switch_cost(incumbent, candidate, profile, 1) == pytest.approx(0.2)
+        assert estimate_switch_cost(incumbent, candidate,
+                                    RequestProfile("routine", 100_000, 0,
+                                                   cache_write_ratio=0.5), 1) == pytest.approx(0.1)
+
+    def test_expected_retries_are_a_per_turn_differential(self):
+        """The retry risk recurs every remaining turn, so it is charged per turn."""
+        incumbent = ModelOption(name="old", cost_in=10.0, cost_out=10.0)
+        candidate = ModelOption(name="new", cost_in=1.0, cost_out=1.0)
+        profile = RequestProfile("routine", 100_000, 1_000, expected_retries=1)
+        one = estimate_switch_cost(incumbent, candidate, profile, 1)
+        three = estimate_switch_cost(incumbent, candidate, profile, 3)
+        per_turn = (100_000 * 1.0 + 1_000 * 1.0) / 1e6 - (100_000 * 10.0 + 1_000 * 10.0) / 1e6
+        assert three - one == pytest.approx(2 * per_turn)
+
+    def test_cost_is_never_negative_for_a_more_expensive_candidate(self):
+        incumbent = ModelOption(name="old", cost_in=1.0, cost_out=1.0)
+        candidate = ModelOption(name="new", cost_in=2.0, cost_out=2.0)
+        assert estimate_switch_cost(incumbent, candidate,
+                                    RequestProfile("routine", 10_000, 100), 3) > 0
+
+
+class _NoticeAgent(_Agent):
+    """``_Agent`` plus the status buffer, so the C5 line can be observed."""
+
+    def __init__(self, config=None, model="strong", provider="p"):
+        super().__init__(config=config, model=model, provider=provider)
+        self.notices = []
+
+    def _buffer_diagnostic_status(self, message):
+        self.notices.append(str(message))
+
+
+class TestSwitchNotice:
+    """C5/C6: one line on a real switch, never on a keep, never twice, reusable on the gateway."""
+
+    CFG = {"smart_model_routing": {"enabled": True, "preferred_models_only": False, "models": [
+        {"name": "cheap", "provider": "p", "cost_in": 0.1, "cost_out": 0.2, "tier_rank": 1},
+        {"name": "strong", "provider": "p", "cost_in": 5.0, "cost_out": 15.0, "tier_rank": 1},
+    ]}}
+
+    @staticmethod
+    def _patch_switch(monkeypatch):
+        def _switch(agent, model, provider):
+            agent.model, agent.provider = model, provider
+
+        monkeypatch.setattr("agent.agent_runtime_helpers.switch_model", _switch)
+
+    def test_notice_fires_once_on_a_real_switch(self, monkeypatch):
+        self._patch_switch(monkeypatch)
+        agent = _NoticeAgent(self.CFG, model="strong")
+        decision = maybe_apply_model_routing(agent, "hello")
+        assert decision is not None and decision.model == "cheap"
+        expected = routing_switch_notice("strong", "cheap", decision.profile.tier,
+                                         decision.reason)
+        assert agent.notices == [expected]
+        assert agent.notices[0].startswith("⇄ routing: strong → cheap · simple · ")
+
+    def test_notice_is_absent_on_keep(self, monkeypatch):
+        self._patch_switch(monkeypatch)
+        agent = _NoticeAgent(self.CFG, model="cheap")
+        maybe_apply_model_routing(agent, "hello")
+        assert agent.notices == []
+
+    def test_notice_is_absent_on_skip(self, monkeypatch):
+        self._patch_switch(monkeypatch)
+        agent = _NoticeAgent(self.CFG, model="ghost")
+        agent._user_turn_count = 2  # mid-session, switch_on_cost off -> skip
+        maybe_apply_model_routing(agent, "hello")
+        assert agent.notices == []
+
+    def test_notice_is_absent_for_the_same_identity(self, monkeypatch):
+        self._patch_switch(monkeypatch)
+        config = {"smart_model_routing": {"enabled": True, "preferred_models_only": False,
+                                          "models": [
+            {"name": "dup", "provider": "a", "cost_in": 1.0, "cost_out": 1.0, "tier_rank": 1},
+            {"name": "dup", "provider": "b", "cost_in": 100.0, "cost_out": 100.0,
+             "tier_rank": 1}]}}
+        agent = _NoticeAgent(config, model="dup", provider="a")
+        decision = maybe_apply_model_routing(agent, "hello")
+        assert decision is not None and decision.skip_reason == SKIP_ALREADY_CURRENT
+        assert agent.notices == []
+
+    def test_gateway_prefix_is_used_once_and_only_on_the_switch_turn(self, monkeypatch):
+        self._patch_switch(monkeypatch)
+        agent = _NoticeAgent(self.CFG, model="strong")
+        agent._user_turn_count = 1
+        maybe_apply_model_routing(agent, "hello")
+        notice = agent.notices[0]
+
+        assert prefix_routing_switch_notice(agent, "the answer", turn=1) == (
+            f"{notice}\nthe answer")
+        # Second read: already consumed, so a replayed reply cannot duplicate the line.
+        assert prefix_routing_switch_notice(agent, "the answer", turn=1) == "the answer"
+
+        # A different turn never sees another turn's switch.
+        agent._user_turn_count = 2
+        maybe_apply_model_routing(agent, "hello")  # keep: no notice recorded
+        assert prefix_routing_switch_notice(agent, "later", turn=2) == "later"
+
+    def test_reply_that_already_carries_the_line_is_not_duplicated(self, monkeypatch):
+        self._patch_switch(monkeypatch)
+        agent = _NoticeAgent(self.CFG, model="strong")
+        agent._user_turn_count = 1
+        maybe_apply_model_routing(agent, "hello")
+        notice = agent.notices[0]
+        assert prefix_routing_switch_notice(agent, f"{notice}\nbody", turn=1) == (
+            f"{notice}\nbody")
+
+    def test_a_notice_failure_never_breaks_the_switch(self, monkeypatch):
+        self._patch_switch(monkeypatch)
+
+        def _boom(_message):
+            raise RuntimeError("status rail down")
+
+        agent = _NoticeAgent(self.CFG, model="strong")
+        monkeypatch.setattr(agent, "_buffer_diagnostic_status", _boom)
+        decision = maybe_apply_model_routing(agent, "hello")
+        assert decision is not None and decision.model == "cheap"
+
+
+class TestLiveRequestProfile:
+    """C4: the profile is priced from the live conversation, not the incoming text alone."""
+
+    CFG = {"smart_model_routing": {"enabled": True, "preferred_models_only": False, "models": [
+        {"name": "cheap", "provider": "p", "cost_in": 0.1, "cost_out": 0.2, "tier_rank": 1},
+        {"name": "strong", "provider": "p", "cost_in": 5.0, "cost_out": 15.0, "tier_rank": 1},
+    ]}}
+
+    def test_live_values_replace_the_text_estimate(self, monkeypatch):
+        monkeypatch.setattr("agent.agent_runtime_helpers.switch_model",
+                            lambda agent, model, provider: None)
+        agent = _NoticeAgent(self.CFG, model="cheap")
+        agent._last_prompt_size_tokens = 20_000
+        agent.max_tokens = 1_500
+        agent._last_turn_usage = {"cache_read_tokens": 12_000}
+        agent._routing_last_model = "strong"   # the model changed since the last request
+        agent.reasoning_config = {"enabled": True, "effort": "high"}
+        decision = maybe_apply_model_routing(agent, "hello")
+        profile = decision.profile
+        assert profile.est_input_tokens >= 20_000
+        assert profile.est_output_tokens == 1_500
+        assert profile.cached_input_ratio == 1.0
+        assert profile.cache_write_ratio == 1.0
+        assert profile.reasoning_tokens == 8_192
+
+    def test_missing_live_values_fall_back_per_field(self, monkeypatch):
+        monkeypatch.setattr("agent.agent_runtime_helpers.switch_model",
+                            lambda agent, model, provider: None)
+        agent = _NoticeAgent(self.CFG, model="cheap")
+        decision = maybe_apply_model_routing(agent, "hello world")
+        base = classify_request("hello world")
+        assert decision.profile.est_input_tokens == base.est_input_tokens
+        assert decision.profile.est_output_tokens == base.est_output_tokens
+        assert decision.profile.cached_input_ratio == 0.0
+        assert decision.profile.reasoning_tokens == 0
+
+    def test_a_broken_live_value_never_raises(self, monkeypatch):
+        monkeypatch.setattr("agent.agent_runtime_helpers.switch_model",
+                            lambda agent, model, provider: None)
+        agent = _NoticeAgent(self.CFG, model="cheap")
+        agent._last_prompt_size_tokens = "not-a-number"
+        agent.max_tokens = object()
+        decision = maybe_apply_model_routing(agent, "hello")
+        assert decision is not None
+
+
+class TestSwitchCostSettings:
+    """C1: the two new knobs parse, validate, merge and surface in the status report."""
+
+    def test_defaults_keep_behaviour_identical(self):
+        st = parse_settings({})
+        assert st.switch_on_cost is False and st.cache_amortize_turns == 3
+
+    def test_parsed_values(self):
+        st = parse_settings({"switch_on_cost": True, "cache_amortize_turns": 7})
+        assert st.switch_on_cost is True and st.cache_amortize_turns == 7
+
+    def test_invalid_amortize_falls_back_to_the_default(self):
+        assert parse_settings({"cache_amortize_turns": 0}).cache_amortize_turns == 3
+        assert parse_settings({"cache_amortize_turns": "junk"}).cache_amortize_turns == 3
+
+    @pytest.mark.parametrize("block,expected", [
+        ({"switch_on_cost": "yes"}, "switch_on_cost must be true or false"),
+        ({"cache_amortize_turns": 0}, "cache_amortize_turns must be a positive integer"),
+        ({"cache_amortize_turns": -2}, "cache_amortize_turns must be a positive integer"),
+        ({"cache_amortize_turns": 1.5}, "cache_amortize_turns must be a positive integer"),
+        ({"cache_amortize_turns": True}, "cache_amortize_turns must be a positive integer"),
+        ({"cache_amortize_turns": "x"}, "cache_amortize_turns must be a positive integer"),
+    ])
+    def test_validation_messages(self, block, expected):
+        problems = validate_routing_config(block)
+        assert len(problems) == 1 and problems[0].startswith(expected)
+
+    def test_valid_values_are_accepted(self):
+        assert validate_routing_config({"switch_on_cost": True,
+                                        "cache_amortize_turns": 4}) == []
+
+    def test_merge_preserves_every_key(self):
+        merged = merge_routing_config(
+            {"enabled": True, "from_the_future": 1, "strategy": "cost"},
+            switch_on_cost=True, cache_amortize_turns=5)
+        assert merged == {"enabled": True, "from_the_future": 1, "strategy": "cost",
+                          "switch_on_cost": True, "cache_amortize_turns": 5}
+
+    def test_status_report_exposes_both(self):
+        report = explain_routing({"enabled": True, "switch_on_cost": True,
+                                  "cache_amortize_turns": 6}, "hi",
+                                 options=[CHEAP_WEAK, STRONG])
+        assert report["settings"]["switch_on_cost"] is True
+        assert report["settings"]["cache_amortize_turns"] == 6
