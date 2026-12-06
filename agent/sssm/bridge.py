@@ -51,6 +51,12 @@ __all__ = [
 #: Payload keys that mark an action boundary instead of a whole turn.
 ACTION_BOUNDARIES: tuple[str, ...] = ("action_start", "action_observe")
 
+#: Commits between retention passes.  ``per_action`` granularity writes two
+#: versions per tool call, so a long session would otherwise grow forever.
+#: Pruning is cheap (one DELETE) and never touches the head, the checkpoint or
+#: quarantined rows, so it runs inline on the commit thread.
+PRUNE_EVERY_COMMITS = 64
+
 
 def _rid(prefix: str, text: str) -> str:
     """Stable id so re-committing the same text does not mint new rows."""
@@ -310,6 +316,9 @@ class EngineStateBridge:
         self.last_violations: list[str] = []
         self.store_status: dict[str, Any] = {"checked": False, "ok": None, "action": "not_checked"}
         self.closed = False
+        # retention: bounded version history (see _maybe_prune)
+        self._prune_every = PRUNE_EVERY_COMMITS
+        self._commits = 0
 
     # -- engine hooks ------------------------------------------------------
     def provider(self) -> dict[str, Any] | None:
@@ -482,12 +491,44 @@ class EngineStateBridge:
         try:
             boundary = str(payload.get("boundary") or "").strip().lower()
             if boundary in ACTION_BOUNDARIES:
-                return self._commit_action(boundary, payload)
-            return self._commit_state(payload, kind="turn", reason="context engine turn")
+                result = self._commit_action(boundary, payload)
+            else:
+                result = self._commit_state(payload, kind="turn", reason="context engine turn")
+            if isinstance(result, Mapping) and result.get("committed"):
+                self._maybe_prune()
+            return result
         except Exception as exc:  # noqa: BLE001 - the sink never breaks a turn
             self.errors += 1
             self.last_error = f"{type(exc).__name__}: {exc}"
             return {"error": self.last_error}
+
+    def _maybe_prune(self) -> None:
+        """Apply the configured retention policy to this task's history.
+
+        Called from :meth:`sink` on successful commits.  The store deletes only
+        versions older than ``current - keep_versions`` and always preserves the
+        head, the checkpoint version and quarantined rows; a pruned history is
+        legal and ``hermes sssm verify`` reports it as ``pruned_prefix``.
+        """
+        self._commits += 1
+        every = max(1, int(self._prune_every or PRUNE_EVERY_COMMITS))
+        if self._commits % every:
+            return
+        task_id = str(getattr(self._task, "task_id", "") or "")
+        store = getattr(self._manager, "store", None)
+        prune = getattr(store, "prune_versions", None)
+        if not task_id or not callable(prune):
+            return
+        try:
+            keep = int(self._manager._cfg("keep_versions", 200))  # type: ignore[attr-defined]
+        except Exception:  # noqa: BLE001 - config is advisory here
+            keep = 200
+        try:
+            removed = int(prune(task_id, keep=max(50, keep)) or 0)
+            if removed:
+                logger.debug("sssm: pruned %s version(s) from task %s", removed, task_id)
+        except Exception:  # noqa: BLE001 - retention must never break a turn
+            logger.warning("sssm: retention pass failed for %s", task_id, exc_info=True)
 
     def _ensure_task(self, payload: Mapping[str, Any]) -> Any:
         if self._task is not None and not hasattr(self._task, "version"):

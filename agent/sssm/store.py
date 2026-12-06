@@ -40,6 +40,8 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Callable, Iterable, Mapping, Sequence
 
+from . import payload_codec
+
 logger = logging.getLogger(__name__)
 
 # The repository's shared SQLite plumbing owns the journal-mode policy: WAL with
@@ -1153,7 +1155,11 @@ class SSSMStore:
             "SELECT * FROM sssm_versions WHERE task_id = ? AND version = ?",
             (task_id, int(version)),
         )
-        return rows[0] if rows else None
+        if not rows:
+            return None
+        row = rows[0]
+        row["payload"] = payload_codec.decode(row.get("payload"))
+        return row
 
     def get_current(self, task_id: str) -> dict | None:
         task = self.get_task(task_id)
@@ -1169,6 +1175,8 @@ class SSSMStore:
             f"SELECT * FROM sssm_versions WHERE task_id = ? ORDER BY version {order} LIMIT ?",
             (task_id, max(1, int(limit))),
         )
+        for row in rows:
+            row["payload"] = payload_codec.decode(row.get("payload"))
         if not include_payload:
             for row in rows:
                 row.pop("payload", None)
@@ -1189,7 +1197,7 @@ class SSSMStore:
         if not row:
             return None
         try:
-            payload = json.loads(row["payload"])
+            payload = payload_codec.loads(row["payload"])
         except (TypeError, ValueError) as exc:
             raise CorruptionError(task_id, int(row["version"]), f"unparseable payload: {exc}")
         check = self._verify_on_read() if verify is None else bool(verify)
@@ -1326,7 +1334,9 @@ class SSSMStore:
                         task_id,
                         new_version,
                         prev_hash,
-                        payload_json,
+                        # Stored compressed: the payload embeds the whole action
+                        # log and grows with the session (see payload_codec).
+                        payload_codec.encode(payload_json),
                         p_hash,
                         _as_int(body.get("schema_version"), 1),
                         kind,
@@ -1391,7 +1401,7 @@ class SSSMStore:
             self.set_meta(f"verify_failed:{task_id}:{version}", "row_missing")
             return
         try:
-            recomputed = payload_hash(json.loads(row["payload"]))
+            recomputed = payload_hash(payload_codec.loads(row["payload"]))
         except (TypeError, ValueError):
             recomputed = ""
         if recomputed != expected_hash or row["payload_hash"] != expected_hash:
@@ -2008,6 +2018,68 @@ class SSSMStore:
             )
 
         return int(self._run_write(_op))
+
+    def recompress_payloads(self, *, chunk: int = 100, dry_run: bool = False) -> dict:
+        """Re-encode stored payloads with the current codec.  Idempotent.
+
+        Rows written before :mod:`agent.sssm.payload_codec` existed are plain
+        text; this rewrites them compressed so a legacy database stops paying
+        the full state document per version.  ``payload_hash`` is computed over
+        the canonical *plain* JSON, so re-encoding can never change a hash and
+        the verify chain is unaffected.
+        """
+        stats: dict[str, Any] = {
+            "rows": 0,
+            "rewritten": 0,
+            "bytes_before": 0,
+            "bytes_after": 0,
+            "dry_run": bool(dry_run),
+        }
+        keys = self.read_sql("SELECT task_id, version FROM sssm_versions ORDER BY task_id, version")
+        pending: list[tuple[Any, str, int]] = []
+
+        def _flush() -> int:
+            if not pending:
+                return 0
+            batch = list(pending)
+            pending.clear()
+
+            def _op(conn: sqlite3.Connection) -> int:
+                wrote = 0
+                for blob, tid, ver in batch:
+                    wrote += conn.execute(
+                        "UPDATE sssm_versions SET payload = ? WHERE task_id = ? AND version = ?",
+                        (blob, tid, ver),
+                    ).rowcount
+                return wrote
+
+            return int(self._run_write(lambda conn: self._txn(conn, _op)))
+
+        step = max(1, int(chunk))
+        for i in range(0, len(keys), step):
+            window = keys[i : i + step]
+            for key in window:
+                rows = self.read_sql(
+                    "SELECT payload FROM sssm_versions WHERE task_id = ? AND version = ?",
+                    (key["task_id"], int(key["version"])),
+                )
+                if not rows:
+                    continue
+                raw = rows[0]["payload"]
+                text = payload_codec.decode(raw)
+                packed = payload_codec.encode(text)
+                before = len(raw) if isinstance(raw, (bytes, bytearray)) else len(text)
+                after = len(packed) if isinstance(packed, (bytes, bytearray)) else len(text)
+                stats["rows"] += 1
+                stats["bytes_before"] += before
+                stats["bytes_after"] += after
+                if after < before:
+                    pending.append((packed, str(key["task_id"]), int(key["version"])))
+            if not dry_run:
+                stats["rewritten"] += _flush()
+        if not dry_run:
+            stats["rewritten"] += _flush()
+        return stats
 
     # -- archival (D-21) --------------------------------------------------
     # Archiving is reversible by construction: it flips a status flag and

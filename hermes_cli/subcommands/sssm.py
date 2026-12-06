@@ -462,12 +462,29 @@ def _resolve_task(store: ReadOnlyStore, wanted: Optional[str]) -> Optional[Dict[
     return None
 
 
+def _decode_payload_value(raw: Any) -> str:
+    """Plain-text payload for a stored value (compressed blobs included).
+
+    Version payloads are stored zlib-compressed (``agent.sssm.payload_codec``).
+    The CLI must decode them before hashing or parsing; legacy plain-text rows
+    pass through unchanged.  Import lazily so ``hermes --help`` stays cheap.
+    """
+    if isinstance(raw, (bytes, bytearray, memoryview)):
+        try:
+            from agent.sssm import payload_codec
+
+            return payload_codec.decode(raw)
+        except Exception:  # noqa: BLE001 - fall back to a plain read
+            return bytes(raw).decode("utf-8", "replace")
+    return raw if isinstance(raw, str) else str(raw or "")
+
+
 def _payload(row: Mapping[str, Any]) -> Dict[str, Any]:
     raw = row.get("payload")
     if isinstance(raw, Mapping):
         return dict(raw)
     try:
-        data = json.loads(str(raw or "{}"))
+        data = json.loads(_decode_payload_value(raw) or "{}")
     except (TypeError, ValueError):
         return {}
     return dict(data) if isinstance(data, Mapping) else {}
@@ -479,7 +496,9 @@ def _verify_task(store: ReadOnlyStore, task: Mapping[str, Any]) -> Dict[str, Any
     rows = store.all_versions(task_id)
     issues: List[str] = []
     previous_hash: Optional[str] = None
-    expected = 1
+    # A legally pruned history starts above 1 (``prune_versions`` keeps the tail);
+    # gaps *inside* the surviving range are still corruption.
+    expected = int(rows[0].get("version") or 1) if rows else 1
     last_ok = 0
     for row in rows:
         version = int(row.get("version") or 0)
@@ -490,7 +509,7 @@ def _verify_task(store: ReadOnlyStore, task: Mapping[str, Any]) -> Dict[str, Any
             issues.append(f"v{version}: expected version {expected} (gap)")
         expected = version + 1
         try:
-            computed = _canonical_hash(str(row.get("payload") or ""))
+            computed = _canonical_hash(_decode_payload_value(row.get("payload")))
         except (TypeError, ValueError) as exc:
             issues.append(f"v{version}: payload does not parse ({exc})")
             continue
@@ -1065,7 +1084,7 @@ def _cmd_compact(args: argparse.Namespace) -> int:
             "dry_run": dry_run,
             "block_chars": len(block),
             "budget_chars": budget,
-            "payload_chars_before": len(str(current.get("payload") or "")),
+            "payload_chars_before": len(_decode_payload_value(current.get("payload"))),
             "truncated": 'truncated="true"' in block,
         }
         if not dry_run:

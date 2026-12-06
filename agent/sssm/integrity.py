@@ -13,12 +13,12 @@ forensics.
 
 from __future__ import annotations
 
-import json
 import sqlite3
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from typing import Any, Callable, Mapping, Sequence
 
+from . import payload_codec
 from .store import (
     SCHEMA_VERSION,
     CorruptionError,
@@ -126,7 +126,7 @@ def _version_rows(store: Any, task_id: str) -> list[dict]:
 
 def _row_hash(row: Mapping[str, Any]) -> str | None:
     try:
-        payload = json.loads(row["payload"])
+        payload = payload_codec.loads(row["payload"])
     except (TypeError, ValueError, KeyError):
         return None
     try:
