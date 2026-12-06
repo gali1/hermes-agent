@@ -1070,6 +1070,7 @@ ROUTING_KEYS: Tuple[str, ...] = (
     "preferred_models_only",
     "cost_optimization",
     "switch_on_cost",
+    "cache_amortize_turns",
     "allow_unknown_metadata",
     "llm_assisted_classification",
     "exclude",
@@ -1202,6 +1203,17 @@ def validate_routing(block: Any) -> List[str]:
         if key in block and _as_bool(block[key]) is None:
             problems.append(
                 f"smart_model_routing.{key} must be true or false, got {block[key]!r}")
+
+    # The amortisation window is a whole number of future turns.  Zero or a negative
+    # value would make every switch look free (the saving is divided by the window),
+    # so it is rejected here rather than silently accepted at startup.
+    if "cache_amortize_turns" in block:
+        raw = block["cache_amortize_turns"]
+        ok = isinstance(raw, int) and not isinstance(raw, bool) and raw > 0
+        if not ok:
+            problems.append(
+                f"smart_model_routing.cache_amortize_turns must be a positive whole number "
+                f"of turns, got {raw!r}")
 
     if "strategy" in block:
         strategy = block["strategy"]

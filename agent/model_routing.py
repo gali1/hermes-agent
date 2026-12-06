@@ -1473,9 +1473,21 @@ def _emit_switch_notice(agent: Any, notice: str) -> None:
     except Exception:  # pragma: no cover - defensive
         pass
     try:
-        agent._buffer_diagnostic_status(notice)
+        # A successful turn never flushes the retry buffer (_flush_status_buffer runs only on a
+        # terminal failure), so a notice parked there is invisible exactly when it matters: the
+        # switch worked. Emit it as a lifecycle status - the CLI prints it in the transcript and
+        # the gateway forwards it to its status callback. The buffer stays as the fallback for
+        # drivers with no status sink.
+        emit = getattr(agent, "_emit_status", None)
+        if callable(emit):
+            emit(notice)
+        else:
+            agent._buffer_diagnostic_status(notice)
     except Exception:
-        logger.debug("model routing: switch notice could not be emitted", exc_info=True)
+        try:
+            agent._buffer_diagnostic_status(notice)
+        except Exception:
+            logger.debug("model routing: switch notice could not be emitted", exc_info=True)
     _record_switch_notice(agent, notice)
 
 
