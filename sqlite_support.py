@@ -841,7 +841,7 @@ def open_db(
         from hermes_state_engine import engine_from_config
 
         _engine = engine_from_config()
-    except Exception:  # noqa: BLE001 - a missing shim must never break opening a database
+    except Exception:
         _engine = "sqlite3"
     if _engine != "sqlite3":
         from hermes_state_engine import connect as _engine_connect
@@ -876,6 +876,149 @@ def open_db(
         conn.close()
         raise
     return conn
+
+
+# --------------------------------------------------------------------------------------------------
+# Read split (``storage.read_driver``)
+# --------------------------------------------------------------------------------------------------
+# Reads may be served from a separate, reusable, query-only connection while every write stays on the
+# ``open_db`` connection. The split is opt-in: with ``storage.read_driver`` unset (the default) this
+# module opens no second connection at all, so the pre-existing behaviour is unchanged. journal_mode
+# and synchronous are deliberately NOT touched here -- ``apply_wal_with_fallback`` owns both, and a
+# reader that set them would be a second authority disagreeing with the writer on the next restart.
+# ``busy_timeout`` is the only knob applied.
+
+_READ_CONNECTIONS: dict[str, _QueryOnlyReadConnection] = {}
+_READ_CONNECTIONS_LOCK = threading.Lock()
+_read_connection_failures: set[str] = set()
+_read_connection_failures_lock = threading.Lock()
+
+
+def _read_connection_key(path: Path | str) -> str:
+    """Canonical registry key for a database file, so two spellings share one handle."""
+    try:
+        return str(Path(path).resolve())
+    except (OSError, ValueError):
+        return str(path)
+
+
+def _log_read_connection_failure(db_label: str, path: str, exc: BaseException) -> None:
+    """One line per (process, file): the caller silently falls back to the writer connection."""
+    with _read_connection_failures_lock:
+        if path in _read_connection_failures:
+            return
+        _read_connection_failures.add(path)
+    logger.warning("%s: read-only connection to %s failed (%s); reading through the writer connection",
+                   db_label, path, exc)
+
+
+class _QueryOnlyReadConnection:
+    """One lazily opened, reusable ``PRAGMA query_only=ON`` connection to a database file.
+
+    Opened on first use (never at import, never per query) and kept for the process lifetime so a
+    read-heavy path does not pay a connect per statement. ``check_same_thread=False`` is safe on a
+    threadsafe SQLite build (``sqlite3.threadsafety == 3``); statements are serialised by the
+    module's own lock. A missing file is never created from the read side: :meth:`connection`
+    returns ``None`` and the caller falls back to the writer connection.
+    """
+
+    __slots__ = ("_conn", "_lock", "busy_timeout_ms", "db_label", "path")
+
+    def __init__(self, path: Path | str, *, db_label: str, busy_timeout_ms: int) -> None:
+        self.path = Path(path)
+        self.db_label = db_label
+        self.busy_timeout_ms = max(0, int(busy_timeout_ms))
+        self._conn: Optional[sqlite3.Connection] = None
+        self._lock = threading.Lock()
+
+    def connection(self) -> Optional[sqlite3.Connection]:
+        """The shared read connection, opening it on first call; ``None`` when it cannot be used."""
+        with self._lock:
+            if self._conn is not None:
+                return self._conn
+            if not self.path.is_file():
+                return None  # a reader never creates (or repairs) a database
+            try:
+                conn = sqlite3.connect(
+                    self.path,
+                    timeout=self.busy_timeout_ms / 1000,
+                    check_same_thread=False,
+                )
+            except sqlite3.Error as exc:
+                _log_read_connection_failure(self.db_label, str(self.path), exc)
+                return None
+            try:
+                conn.row_factory = sqlite3.Row
+                conn.execute(f"PRAGMA busy_timeout={self.busy_timeout_ms}")
+                # Refuse writes through a read handle instead of letting a stray statement compete
+                # with the writer. journal_mode/synchronous are left exactly as the header has them.
+                conn.execute("PRAGMA query_only=ON")
+            except sqlite3.Error as exc:
+                conn.close()
+                _log_read_connection_failure(self.db_label, str(self.path), exc)
+                return None
+            self._conn = conn
+            return conn
+
+    def close(self) -> None:
+        with self._lock:
+            conn, self._conn = self._conn, None
+        if conn is not None:
+            with contextlib.suppress(sqlite3.Error):
+                conn.close()
+
+
+def read_connection(
+    path: Path | str,
+    *,
+    db_label: str = "state.db",
+    busy_timeout_ms: int = 5000,
+) -> Optional[sqlite3.Connection]:
+    """Reusable query-only read connection for ``path``, or ``None`` when no split is configured.
+
+    Returns a connection only when ``storage.read_driver`` names an implemented read driver
+    (``sqlite3``); unset/empty/unknown means *follow storage.engine*, i.e. reads stay on the
+    ``open_db`` connection and this returns ``None`` (fail-open: an unreadable config, a missing
+    file or an open failure is also ``None``, never an exception). The handle is created lazily on
+    the first call for a path and reused afterwards; ``journal_mode``/``synchronous`` are untouched
+    so ``apply_wal_with_fallback`` remains their only owner. Close with
+    :func:`close_read_connections` (tests, shutdown).
+    """
+    target = str(path)
+    if target == ":memory:" or target.startswith("file:"):
+        return None  # URI/in-memory targets have their own opening rules; leave them to open_db
+    try:
+        from hermes_state_engine import read_driver_from_config
+
+        if read_driver_from_config() != "sqlite3":
+            return None
+    except Exception:
+        return None
+    key = _read_connection_key(path)
+    with _READ_CONNECTIONS_LOCK:
+        handle = _READ_CONNECTIONS.get(key)
+        if handle is None:
+            handle = _QueryOnlyReadConnection(path, db_label=db_label, busy_timeout_ms=busy_timeout_ms)
+            _READ_CONNECTIONS[key] = handle
+    return handle.connection()
+
+
+def close_read_connections(path: Path | str | None = None) -> int:
+    """Close the read handle for ``path`` (or every handle), returning how many were closed."""
+    if path is not None:
+        key = _read_connection_key(path)
+        with _READ_CONNECTIONS_LOCK:
+            handle = _READ_CONNECTIONS.pop(key, None)
+        if handle is None:
+            return 0
+        handle.close()
+        return 1
+    with _READ_CONNECTIONS_LOCK:
+        handles = list(_READ_CONNECTIONS.values())
+        _READ_CONNECTIONS.clear()
+    for handle in handles:
+        handle.close()
+    return len(handles)
 
 
 def add_column_if_missing(conn: sqlite3.Connection, table: str, column: str, ddl: str) -> bool:

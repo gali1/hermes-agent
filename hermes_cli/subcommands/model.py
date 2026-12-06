@@ -348,8 +348,10 @@ def build_model_parser(
         default=None,
         metavar="DIM=N,...",
         help=(
-            "Scoring weights for the automatic strategy, merged over the current "
-            "values (capability, cost, reliability, context, continuity)"
+            "Scoring weights, merged over the current values (capability, cost, "
+            "reliability, context, continuity); an authored table scales the active "
+            "strategy's profile, so it applies to automatic, cost, quality and "
+            "tool_calls_only"
         ),
     )
     _configure.add_argument(
@@ -468,6 +470,20 @@ def _render_routing(report) -> str:
     else:
         lines.append("selected models: all eligible from the provider catalog")
     lines.append(f"candidates: {report['eligible_count']} eligible from {report['candidate_source']}")
+    # The catalog can be dead while every candidate name still prints: say it here,
+    # next to the pool it silently degraded.  `explain_routing` does not carry the
+    # key yet, so fall back to the router's own live read — the state is a property
+    # of the process, not of the report that happens to be rendered.
+    catalog = report.get("catalog")
+    if not catalog:
+        try:
+            from agent.model_router import catalog_state
+            catalog = catalog_state()
+        except Exception:
+            catalog = {}
+    if catalog.get("state"):
+        detail = f" ({catalog['detail']})" if catalog.get("detail") else ""
+        lines.append(f"catalog: {catalog['state']}{detail}")
     lines.append(f"current: {report.get('current') or '(unset)'}")
     lines.append(f"{label}: {report['selected'] or '(none)'}")
     lines.append(f"skip_reason: {report['skip_reason'] or '(switches)'}")
@@ -499,10 +515,13 @@ def write_routing_config(changes: dict) -> dict:
 
     The single writer for every interface: CLI, setup wizard and gateway all call this, so
     there is exactly one read → merge → validate → atomic write → read-back path. Returns
-    ``{"ok": bool, "problems": [...], "saved": <block read back from disk>}``; on failure the
-    previous file is left intact and ``saved`` is the unchanged block.
+    ``{"ok": bool, "problems": [...], "warnings": [...], "saved": <block read back from
+    disk>}``; on failure the previous file is left intact and ``saved`` is the unchanged
+    block.  ``warnings`` are declarations that cannot bite (outside the pool, ambiguous
+    bare name, excluded/deprecated model) — reported, never fatal and never dropped.
     """
     from agent.model_routing import merge_routing_config, validate_routing_config
+    from agent.model_router import reliability_declaration_warnings, validate_routing_weights
     from hermes_cli.config import atomic_config_replace, get_config_path, read_user_config_raw
 
     path = get_config_path()
@@ -510,16 +529,22 @@ def write_routing_config(changes: dict) -> dict:
     old_raw = data.get("smart_model_routing")
     new_raw = merge_routing_config(old_raw, **changes)
 
+    # TWO validators, ONE weights schema.  `validate_routing_config` describes the sibling
+    # engine's keys and never inspects `weights`; `validate_routing_weights` is the schema
+    # `validate_routing` (the wizard) uses.  Running both is what makes this writer and the
+    # wizard agree — otherwise `configure --weights vibes=1` wrote a table the wizard rejects.
     problems = validate_routing_config(new_raw)
+    problems += [p for p in validate_routing_weights(new_raw) if p not in problems]
+    warnings = reliability_declaration_warnings(new_raw) if not problems else []
     if problems:
-        return {"ok": False, "problems": problems, "saved": old_raw, "before": old_raw,
-                "after": new_raw, "data": data}
+        return {"ok": False, "problems": problems, "warnings": warnings, "saved": old_raw,
+                "before": old_raw, "after": new_raw, "data": data}
 
     data["smart_model_routing"] = new_raw
     atomic_config_replace(path, data)
     saved = (read_user_config_raw(path) or {}).get("smart_model_routing")
-    return {"ok": True, "problems": [], "saved": saved, "before": old_raw,
-            "after": new_raw, "data": data}
+    return {"ok": True, "problems": [], "warnings": warnings, "saved": saved,
+            "before": old_raw, "after": new_raw, "data": data}
 
 
 def _routing_apply(*, changes: dict, assume_yes: bool) -> int:
@@ -570,6 +595,10 @@ def _routing_apply(*, changes: dict, assume_yes: bool) -> int:
 
     print("--- saved (read back from disk) ---")
     print(_render_routing(_routing_report(data, result["saved"])))
+    # A declaration nothing will read is printed with the model name (§17 items 1-3):
+    # the write succeeded, but the operator must know the rate is inert.
+    for warning in result.get("warnings") or []:
+        print(f"routing: warning: {warning}")
     print("\nverify: hermes model routing status")
     return 0
 

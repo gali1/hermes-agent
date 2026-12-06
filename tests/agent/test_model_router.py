@@ -198,7 +198,11 @@ def test_unknown_metadata_allowed_but_not_rewarded():
 def test_estimate_cost_math():
     p = mr.TaskProfile(est_input_tokens=1_000_000, est_output_tokens=1_000_000)
     c = cand("m", cost_in=3.0, cost_out=15.0)
-    assert mr.estimate_cost(c, p) == pytest.approx(18.0)
+    # A declared perfect rate prices exactly the two legacy terms.
+    assert mr.estimate_cost(c, p, reliability=1.0) == pytest.approx(18.0)
+    # An undeclared rate is a declared 0.5: one expected retry (contract C4a).
+    assert mr.estimate_cost(c, p) == pytest.approx(36.0)
+    assert mr.expected_retry_fraction(None) == pytest.approx(1.0)
 
 
 def test_estimate_cost_unknown_pricing():
@@ -912,8 +916,10 @@ def test_unpriced_model_is_never_treated_as_free():
     profile = mr.TaskProfile(est_input_tokens=1_000_000, est_output_tokens=1_000_000)
     unpriced = mr.ModelCandidate("test", "mystery", None)
     assert mr.estimate_cost(unpriced, profile) is None  # nothing to charge against
-    charged = mr.estimate_cost(unpriced, profile, charge=(2.0, 4.0))
+    charged = mr.estimate_cost(unpriced, profile, charge=(2.0, 4.0), reliability=1.0)
     assert charged == pytest.approx(6.0)
+    # Silence is charged as a declared 0.5 — one expected retry, never free.
+    assert mr.estimate_cost(unpriced, profile, charge=(2.0, 4.0)) == pytest.approx(12.0)
     assert charged > 0
 
 
@@ -1199,28 +1205,94 @@ def test_error_skip_reason_is_used_when_selection_blows_up(monkeypatch):
 def test_skip_reason_constants_match_the_shared_contract():
     # C10 names ``moa_active`` as a skip reason, so the vocabulary must carry it even
     # though no code path emits it yet (the MoA path does not consult the router).
+    # ``catalog_unavailable`` is Defect K's: nothing could be priced, so the order is
+    # a name sort and must not be reported as a scored decision.
     assert set(mr.SKIP_REASONS) == {
         "", "disabled", "no_candidates", "no_eligible_model", "already_current",
-        "within_stability_threshold", "moa_active", "error",
+        "within_stability_threshold", "catalog_unavailable", "moa_active", "error",
     }
+
+
+# -- Defect K: a dead catalog must be reported, never scored -----------------
+
+def test_catalog_import_failure_is_reported_not_scored(monkeypatch):
+    """Force the import failure (do not fake the data): with ``requests``
+    unimportable and no ``agent.models_dev`` in sys.modules, the catalog has no
+    registry to answer from.  Every candidate is metadata-free, every score is the
+    same constant, and the resulting order is provider/model alphabetical — the
+    report must say that instead of calling the winner a scored decision.
+    """
+    import sys
+
+    import agent
+
+    saved_module = sys.modules.get("agent.models_dev")
+    saved_attr = getattr(agent, "models_dev", None)
+    try:
+        for name in [m for m in sys.modules if m.startswith("agent.models_dev")]:
+            monkeypatch.delitem(sys.modules, name)
+        monkeypatch.delattr(agent, "models_dev", raising=False)
+        monkeypatch.setitem(sys.modules, "requests", None)  # ImportError on `import requests`
+        monkeypatch.setattr(mr, "_CATALOG_UNAVAILABLE_WARNED", False)
+
+        cfg = _models_config(["a-model", "b-model"], default="a-model")
+        report = mr.routing_report(cfg, "refactor this module")
+
+        assert report["catalog"]["state"] == "unavailable"
+        assert "requests" in report["catalog"]["detail"]
+        assert report["skip_reason"] == "catalog_unavailable"
+        assert "alphabetical" in report["reason"]
+        assert report["pricing"]["policy"] == "no prices available"
+        assert {c["priced"] for c in report["candidates"]} == {False}
+        # The failure mode this test exists to prevent: the incumbent "winning" on a
+        # tie is an artefact of the name sort, not a decision.
+        assert report["reason"] != "current model remains the best eligible choice"
+        # A model still serves the turn.
+        assert report["selected"] == "a-model"
+    finally:
+        # The fresh module replaced the package attribute; put the real one back so
+        # later tests do not inherit a catalog that "failed to import".
+        if saved_module is not None:
+            sys.modules["agent.models_dev"] = saved_module
+        if saved_attr is not None:
+            agent.__dict__["models_dev"] = saved_attr
+
+
+def test_catalog_state_is_not_reported_when_prices_exist(offline_catalog):
+    """Priced candidates are scored even with an empty catalog: the refusal is
+    about *unscored* orders, not a blanket "catalog down" banner."""
+    cfg = _models_config(
+        [
+            {"name": "current", "provider": "p1", "cost_in": 2.0, "cost_out": 2.0},
+            {"name": "rival", "provider": "p1", "cost_in": 1.0, "cost_out": 1.0},
+        ],
+        default="current",
+    )
+    report = mr.routing_report(cfg, "hello", current_model="current")
+    assert report["skip_reason"] != "catalog_unavailable"
+    assert "alphabetical" not in report["reason"]
+    assert report["pricing"]["policy"] == "unpriced_models_charged_the_median_known_price"
 
 
 # -- the JSON report -------------------------------------------------------
 
 REPORT_KEYS = {
-    "enabled", "settings", "candidate_source", "request", "pricing", "selected",
-    "selected_provider", "reason", "skip_reason", "current", "kept_current",
-    "eligible_count", "candidates",
+    "enabled", "settings", "catalog", "candidate_source", "request", "pricing",
+    "selected", "selected_provider", "reason", "skip_reason", "current",
+    "kept_current", "eligible_count", "candidates",
 }
 
 
 def test_report_has_exactly_the_contract_key_set(offline_catalog):
     report = mr.routing_report(_all_candidates_config(), "hello")
     assert set(report) == REPORT_KEYS
+    assert set(report["catalog"]) == {"state", "detail"}
+    assert report["catalog"]["state"] in {"ok", "unavailable", "empty"}
     assert set(report["settings"]) == {
         "strategy", "stability_threshold", "allow_unknown_metadata",
-        "cost_optimization", "preferred_models_only",
+        "cost_optimization", "preferred_models_only", "reliability",
     }
+    assert isinstance(report["settings"]["reliability"], dict)
     assert set(report["request"]) == {
         "tier", "est_input_tokens", "est_output_tokens", "needs_tools",
         "needs_vision", "needs_audio", "reasons",
@@ -1229,7 +1301,9 @@ def test_report_has_exactly_the_contract_key_set(offline_catalog):
     assert set(report["candidates"][0]) == {
         "model", "provider", "eligible", "score", "tier", "cost_in", "cost_out",
         "priced", "charged_as", "unknown_capabilities", "excluded_reason",
+        "reliability", "expected_retries",
     }
+    assert report["candidates"][0]["reliability"] == "unmeasured"
 
 
 def test_report_is_json_serialisable_and_stable(offline_catalog):
@@ -1820,3 +1894,214 @@ class TestLazyForwarderSignatureHonesty:
 
         assert _call_switch_model(Holder(), Decision(), runtime=None) is True
         assert seen["args"] == ("gpt-6-luna", "opencode-zen")
+
+
+# ---------------------------------------------------------------------------
+# Defect J — an authored weights table SHAPES an explicit strategy, it is not
+# discarded.  Scoring is one function, so a table that cannot move a score under
+# `cost`/`quality`/`tool_calls_only` is an advertised setting with no effect.
+# ---------------------------------------------------------------------------
+
+
+def test_weights_change_the_score_under_an_explicit_strategy():
+    profile = mr.classify_request("hello")
+    cand0 = spec_cand(spec("cheap", cost_in=0.1, cost_out=0.2, context_window=200_000))
+    base = mr.score_candidate(cand0, profile, mr.RoutingConfig(strategy="cost"))
+    tuned = mr.score_candidate(cand0, profile, mr.RoutingConfig.from_dict({
+        "strategy": "cost",
+        "weights": {"capability": 0.10, "cost": 0.55, "reliability": 0.05,
+                    "context": 0.25, "continuity": 0.05},
+    }))
+    assert tuned != base, "weights must shape the strategy profile, not be discarded"
+
+
+@pytest.mark.parametrize("strategy", ["cost", "quality", "tool_calls_only"])
+def test_an_authored_table_moves_every_explicit_strategy(strategy):
+    """Before the fix all three of these were byte-identical: `w` was overwritten."""
+    profile = mr.classify_request("hello")
+    cand0 = spec_cand(spec("cheap", cost_in=0.1, cost_out=0.2, context_window=200_000))
+    base = mr.score_candidate(cand0, profile, mr.RoutingConfig(strategy=strategy))
+    tuned = mr.score_candidate(cand0, profile, mr.RoutingConfig.from_dict({
+        "strategy": strategy,
+        "weights": {"capability": 0.75, "cost": 0.05, "reliability": 0.05,
+                    "context": 0.10, "continuity": 0.05},
+    }))
+    assert tuned != base, f"{strategy}: an authored table must move the score"
+    # and the score actually came from the scaled profile, not from cfg.weights
+    scaled = mr._weights_for(mr.RoutingConfig.from_dict({
+        "strategy": strategy,
+        "weights": {"capability": 0.75, "cost": 0.05, "reliability": 0.05,
+                    "context": 0.10, "continuity": 0.05},
+    }))
+    assert abs(sum(scaled.values()) - 1.0) < 1e-9
+    assert scaled["capability"] > mr._STRATEGY_WEIGHTS[strategy]["capability"]
+
+
+@pytest.mark.parametrize("strategy", ["cost", "quality", "tool_calls_only"])
+def test_an_unwritten_table_keeps_the_shipped_profile_byte_identical(strategy):
+    """`weights_explicit` is what keeps today's shipped behaviour: no key, no change."""
+    cfg = mr.RoutingConfig(strategy=strategy)
+    assert cfg.weights_explicit is False
+    assert mr._weights_for(cfg) == mr._STRATEGY_WEIGHTS[strategy]
+    # from_dict without the key is the same config
+    assert mr._weights_for(mr.RoutingConfig.from_dict({"strategy": strategy})) == \
+        mr._STRATEGY_WEIGHTS[strategy]
+
+
+@pytest.mark.parametrize("strategy", ["cost", "quality", "tool_calls_only"])
+def test_the_default_table_authored_explicitly_is_a_no_op(strategy):
+    """`--weights-default` writes exactly the default table; a reset must not move a score."""
+    profile = mr.classify_request("hello")
+    cand0 = spec_cand(spec("cheap", cost_in=0.1, cost_out=0.2, context_window=200_000))
+    base = mr.score_candidate(cand0, profile, mr.RoutingConfig(strategy=strategy))
+    reset = mr.score_candidate(cand0, profile, mr.RoutingConfig.from_dict(
+        {"strategy": strategy, "weights": dict(mr._DEFAULT_WEIGHTS)}))
+    assert reset == base
+
+
+def test_weights_explicit_is_set_only_by_the_config_reader():
+    assert mr.RoutingConfig(strategy="quality").weights_explicit is False
+    assert mr.RoutingConfig.from_dict(
+        {"strategy": "quality", "weights": {"cost": 1.0}}).weights_explicit is True
+    assert mr.RoutingConfig.from_dict({"strategy": "quality"}).weights_explicit is False
+
+
+def test_a_canonical_quality_block_with_weights_is_valid_and_takes_effect():
+    """`strategy: quality` + a weights table is canonical (test_model_routing_config),
+    so it must validate AND change the score instead of being validated then ignored."""
+    block = {"strategy": "quality", "weights": {"cost": 1.0}}
+    assert mr.validate_routing(block) == []
+    profile = mr.classify_request("hello")
+    cand0 = spec_cand(spec("dear", cost_in=20.0, cost_out=40.0, context_window=200_000))
+    plain = mr.score_candidate(cand0, profile, mr.RoutingConfig(strategy="quality"))
+    weighted = mr.score_candidate(
+        cand0, profile, mr.RoutingConfig.from_dict(block))
+    assert weighted != plain
+
+
+# ---------------------------------------------------------------------------
+# Defect H — how far the declared-reliability knob can actually move a decision.
+# Incumbent declares 0.0, every rival 1.0: the widest pair the format allows.
+# ---------------------------------------------------------------------------
+
+
+def _reliability_extremes_pool():
+    """Incumbent 0.0, rivals 1.0, identical metadata and prices.
+
+    Identical prices make the reliability term the only difference between the models
+    apart from the incumbent's continuity bonus, so the measured ``gain`` is the
+    reliability swing itself (0.10 automatic, 0.15 quality) minus that bonus (0.05).
+    """
+    names = ("incumbent", "rival-a", "rival-b")
+    pool = [spec_cand(spec(n, cost_in=0.15, cost_out=0.60, context_window=200_000))
+            for n in names]
+    reliability = {n: (0.0 if n == "incumbent" else 1.0) for n in names}
+    return pool, reliability
+
+
+def _run_extremes(strategy, threshold, *, switch_on_cost):
+    pool, reliability = _reliability_extremes_pool()
+    cfg = mr.RoutingConfig.from_dict({
+        "strategy": strategy,
+        "stability_threshold": threshold,
+        "switch_on_cost": switch_on_cost,
+        "reliability": reliability,
+    })
+    selection = mr.rank_candidates(
+        mr.classify_request("Refactor this 400-line module into layers, explain tradeoffs"),
+        pool, cfg, current_model="incumbent", current_provider="test",
+    )
+    scores = dict(selection.considered)
+    incumbent_score = scores["test/incumbent"]
+    best_score = selection.considered[0][1]
+    return selection, round(best_score - incumbent_score, 4)
+
+
+@pytest.mark.parametrize("threshold", [0.15, 0.10])
+def test_automatic_keeps_an_incumbent_that_declares_nothing(threshold):
+    """Measured gain is 0.050 at every price shape: the 0.10 reliability weight minus
+    the 0.05 continuity bonus.  It cannot cross 0.15 or 0.10 (doc §13 table: kept)."""
+    selection, gain = _run_extremes("automatic", threshold, switch_on_cost=False)
+    assert gain == pytest.approx(0.05)
+    assert selection.model == "incumbent"
+    assert selection.skip_reason == "within_stability_threshold"
+    assert f"led by only 0.050 < stability {threshold:.3f}" in selection.reason
+
+
+@pytest.mark.parametrize("threshold", [0.15, 0.10])
+def test_quality_keeps_at_015_and_at_exactly_010(threshold):
+    """Measured gain 0.100: the 0.15 reliability weight minus the 0.05 continuity bonus.
+
+    At 0.10 the gain EQUALS the threshold and the comparison is inclusive
+    (`gain <= stability_threshold`), so the incumbent is kept — the doc §13 table
+    says quality selects at 0.10 with `switch_on_cost: true`; that required its pool's
+    price term to add 0.005 on top.  The knob alone does not cross 0.10 (see the
+    boundary test below), which also makes the contract's "any threshold below 0.15
+    makes the 0.15 quality swing decisive on its own" too strong by the continuity bonus.
+    """
+    selection, gain = _run_extremes("quality", threshold, switch_on_cost=True)
+    assert gain == pytest.approx(0.10)
+    assert selection.model == "incumbent"
+    assert selection.skip_reason == "within_stability_threshold"
+    assert f"led by only 0.100 < stability {threshold:.3f}" in selection.reason
+
+
+def test_quality_crosses_just_below_the_continuity_offset():
+    """The knob is not inert: at 0.095 the same declarations move the model."""
+    selection, gain = _run_extremes("quality", 0.095, switch_on_cost=True)
+    assert gain == pytest.approx(0.10)
+    assert selection.model == "rival-a"
+    assert selection.skip_reason == ""
+
+
+def test_quality_does_not_switch_when_the_operator_forbids_cost_downgrades():
+    """Declaring the incumbent 0.0 also makes it the dearest model (one expected
+    retry), so the 0.095 win is a cost-only downgrade and `switch_on_cost: false` keeps it."""
+    selection, _gain = _run_extremes("quality", 0.095, switch_on_cost=False)
+    assert selection.model == "incumbent"
+    assert "cost-only downgrade" in selection.reason
+
+
+@pytest.mark.parametrize("threshold", [0.15, 0.10, 0.0])
+@pytest.mark.parametrize("switch_on_cost", [True, False])
+def test_tool_calls_only_keeps_an_eligible_incumbent_at_every_threshold(
+    threshold, switch_on_cost
+):
+    """Doc §13 table: unreachable from this knob at ANY threshold, including 0.0."""
+    selection, _gain = _run_extremes("tool_calls_only", threshold, switch_on_cost=switch_on_cost)
+    assert selection.model == "incumbent"
+    assert selection.skip_reason == "already_current"
+    assert "stays primary" in selection.reason
+
+
+def test_the_declared_map_is_readable_from_the_report(offline_catalog):
+    """Defect H, second half: a rate written by the wizard must be readable back."""
+    cfg = _models_config(["a", "b"], default="a", reliability={"p1/a": 0.0, "p1/b": 1.0})
+    report = mr.routing_report(cfg, "hello")
+    assert report["settings"]["reliability"] == {"p1/a": 0.0, "p1/b": 1.0}
+    rows = {row["model"]: row for row in report["candidates"]}
+    assert rows["a"]["reliability"] == 0.0
+    assert rows["a"]["expected_retries"] == 1.0     # 0.0 -> clamped retry charge
+    assert rows["b"]["reliability"] == 1.0
+    assert rows["b"]["expected_retries"] == 0.0
+
+
+def test_explain_names_the_rate_behind_the_price():
+    """A price that includes a retry term must say which rate produced it."""
+    pool, reliability = _reliability_extremes_pool()
+    cfg = mr.RoutingConfig.from_dict({"reliability": reliability})
+    selection = mr.rank_candidates(mr.classify_request("hello"), pool, cfg)
+    decision = selection.decision()
+    assert decision is not None
+    text = mr.explain(decision, selection.profile)
+    assert "reliability: declared 1.00" in text
+    assert "expected retries: 0.00" in text
+    # an undeclared pick says so rather than hiding a doubled price behind it
+    silent = mr.rank_candidates(
+        mr.classify_request("hello"),
+        [spec_cand(spec("mystery", cost_in=1.0, cost_out=2.0))],
+        mr.RoutingConfig(),
+    )
+    silent_decision = silent.decision()
+    assert silent_decision is not None
+    assert "unmeasured (charged as 0.5)" in mr.explain(silent_decision, silent.profile)

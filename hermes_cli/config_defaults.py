@@ -16,7 +16,7 @@ LEGACY_SANDBOX_IMAGES = ("nikolaik/python-nodejs:python3.11-nodejs20", "nikolaik
 LEGACY_SANDBOX_IMAGE = LEGACY_SANDBOX_IMAGES[0]
 DEFAULT_VERCEL_IMAGE = "vercel/sandbox/universal:latest"  # managed image; `runtime` presets retired Aug 2026
 LEGACY_VERCEL_RUNTIME = "node24"  # the seeded pre-49 default, never a user choice
-from hermes_cli.config_defaults_skills import SESSION_CLEANUP_DEFAULTS  # noqa: E402  (data leaf: import-after-constants)
+from hermes_cli.config_defaults_skills import SESSION_CLEANUP_DEFAULTS
 
 
 DEFAULT_CONFIG = {
@@ -1938,6 +1938,11 @@ DEFAULT_CONFIG = {
     # `database.driver` is accepted as a deprecated alias for storage.engine.
     "storage": {
         "engine": "sqlite3",          # sqlite3 | libsql (libsql needs its wheel; falls back)
+        # Read-only queries may be served from their own driver while writes stay on storage.engine.
+        # null/"" (default) = follow storage.engine, i.e. one connection and the pre-existing
+        # behaviour; "sqlite3" = a separate reusable query-only stdlib connection
+        # (sqlite_support.read_connection). Any other value is logged once and follows engine.
+        "read_driver": None,
         "group_commit": False,        # batch writes into one transaction per drain
         "slow_log": None,             # path to a JSONL slow/batch log, or null
         "shadow_read_pct": 0,         # % of reads also run on the other engine (0 = off)

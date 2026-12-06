@@ -49,22 +49,28 @@ from typing import Any, Iterable, Optional, Sequence
 logger = logging.getLogger("hermes.state_engine")
 
 __all__ = [
-    "connect",
-    "probe",
-    "backup_to",
-    "engine_from_config",
-    "GroupCommitWriter",
-    "EngineResolution",
-    "resolutions",
-    "last_resolution",
-    "KNOWN_ENGINES",
-    "PRAGMA_MODES",
     "COMPAT_CACHE_SIZE_KIB",
     "COMPAT_MMAP_SIZE_BYTES",
+    "KNOWN_ENGINES",
+    "PRAGMA_MODES",
+    "READ_DRIVERS",
+    "EngineResolution",
+    "GroupCommitWriter",
+    "backup_to",
+    "connect",
+    "engine_from_config",
+    "last_resolution",
+    "probe",
+    "read_driver_from_config",
+    "resolutions",
 ]
 
 # Engines a caller may ask for. Anything else is a typo, not a driver.
 KNOWN_ENGINES = ("sqlite3", "libsql")
+# Drivers that can serve a separate read-only connection (``storage.read_driver``). Only stdlib
+# sqlite3: a second libsql handle would need its own replica bookkeeping, which this build does not
+# implement, so any other value follows ``storage.engine`` instead of pretending.
+READ_DRIVERS = ("sqlite3",)
 # Accepted spellings, canonicalised on the way in.
 _ENGINE_ALIASES = {"sqlite": "sqlite3", "sqlite3": "sqlite3", "libsql": "libsql"}
 PRAGMA_MODES = ("compat", "wal", "none")
@@ -182,6 +188,64 @@ def engine_from_config(cfg: Optional[dict] = None) -> str:
         logger.warning("config: ignoring unknown %s=%r; using sqlite3", source, raw)
         return "sqlite3"
     return resolved
+
+
+# Values already reported as an unusable storage.read_driver, so the fallback is one line per process.
+_ignored_read_drivers: set[str] = set()
+_ignored_read_drivers_lock = threading.Lock()
+
+
+def _warn_ignored_read_driver(raw: Any) -> None:
+    """Log (once per process per value) that ``storage.read_driver`` is not an implemented read driver."""
+    key = repr(raw)
+    with _ignored_read_drivers_lock:
+        if key in _ignored_read_drivers:
+            return
+        _ignored_read_drivers.add(key)
+    logger.warning(
+        "config: ignoring storage.read_driver=%r (implemented read drivers: %s); following "
+        "storage.engine instead",
+        raw,
+        ", ".join(READ_DRIVERS),
+    )
+
+
+def read_driver_from_config(cfg: Optional[dict] = None) -> Optional[str]:
+    """Read driver named by ``storage.read_driver``, or ``None`` to follow ``storage.engine``.
+
+    ``None`` (the default), an empty string, a missing ``storage`` section and an unreadable config
+    all mean *follow*: no second connection is opened, so the pre-existing single-connection
+    behaviour is unchanged. ``"sqlite3"`` asks for a separate query-only stdlib connection
+    (``sqlite_support.read_connection``) while writes stay on the ``storage.engine`` connection.
+
+    Any other value — a typo, or a known engine this build has no read path for — is logged once and
+    treated as *follow*, matching :func:`engine_from_config`'s fail-open resolution. Never raises.
+    """
+    if cfg is None:
+        try:
+            from hermes_cli.config import load_config_readonly
+
+            cfg = load_config_readonly()
+        except Exception:  # health: allow BLE001 -- an unreadable config means "follow storage.engine"
+            logger.debug("read_driver_from_config: config unavailable; following storage.engine")
+            return None
+    if not isinstance(cfg, dict):
+        return None
+    storage = cfg.get("storage")
+    if not isinstance(storage, dict):
+        return None
+    raw = storage.get("read_driver")
+    if raw is None:
+        return None
+    if not isinstance(raw, str):
+        _warn_ignored_read_driver(raw)
+        return None
+    if not raw.strip():
+        return None
+    if _canonical_engine(raw) == "sqlite3":
+        return "sqlite3"
+    _warn_ignored_read_driver(raw)
+    return None
 
 
 # --------------------------------------------------------------------------------------------------
@@ -665,7 +729,7 @@ class GroupCommitWriter:
         with self._state_lock:
             return dict(self._stats)
 
-    def __enter__(self) -> "GroupCommitWriter":
+    def __enter__(self) -> GroupCommitWriter:
         return self
 
     def __exit__(self, exc_type, exc, tb) -> None:

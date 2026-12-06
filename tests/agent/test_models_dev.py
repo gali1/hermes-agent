@@ -1420,3 +1420,60 @@ class TestOpencodeRelayVisionMarker:
         with patch("agent.models_dev.fetch_models_dev", return_value=registry):
             caps = get_model_capabilities("opencode-go", "deepseek-v4-flash-vision-exp")
         assert caps.supports_vision is False and caps.context_window == 500000
+
+
+class TestCatalogState:
+    """Defect K: a missing transport must not make the whole registry unimportable.
+
+    The disk cache is plain JSON — a tree without ``requests`` can still serve it,
+    and the dependency failure has to be readable instead of collapsing into
+    ``get_model_info() is None`` for every model.
+    """
+
+    def test_missing_requests_serves_the_disk_cache_and_reports_state(self, monkeypatch, tmp_path):
+        import importlib
+        import json
+        import sys
+
+        import agent
+
+        cache = tmp_path / "models_dev_cache.json"
+        cache.write_text(json.dumps(SAMPLE_REGISTRY), encoding="utf-8")
+
+        saved_module = sys.modules.get("agent.models_dev")
+        saved_attr = getattr(agent, "models_dev", None)
+        try:
+            monkeypatch.setitem(sys.modules, "requests", None)  # ImportError on `import requests`
+            for name in [m for m in list(sys.modules) if m.startswith("agent.models_dev")]:
+                monkeypatch.delitem(sys.modules, name)
+            monkeypatch.delattr(agent, "models_dev", raising=False)
+            md = importlib.import_module("agent.models_dev")
+
+            assert md.requests is None
+            assert "requests" in md._REQUESTS_IMPORT_ERROR
+            # No cache reachable yet: the reason is expressible, not an import crash.
+            assert md.catalog_status() == "unavailable"
+            assert md.catalog_detail() == md._REQUESTS_IMPORT_ERROR
+
+            monkeypatch.setattr(md, "_get_cache_path", lambda: cache)
+            # The JSON cache needs no transport: the registry still answers.
+            info = md.get_model_info("anthropic", "claude-opus-4-6")
+            assert info is not None and info.context_window == 1000000
+            assert md.catalog_status() == "ok"
+            assert md.catalog_state()["state"] == "ok"
+            assert md.catalog_state()["detail"].endswith("providers in cache")
+        finally:
+            if saved_module is not None:
+                sys.modules["agent.models_dev"] = saved_module
+            if saved_attr is not None:
+                agent.__dict__["models_dev"] = saved_attr
+
+    def test_empty_is_distinct_from_unavailable(self, monkeypatch, tmp_path):
+        from agent import models_dev
+
+        monkeypatch.setattr(models_dev, "_REQUESTS_IMPORT_ERROR", "")
+        monkeypatch.setattr(models_dev, "_models_dev_cache", {})
+        monkeypatch.setattr(models_dev, "_get_cache_path", lambda: tmp_path / "missing.json")
+
+        assert models_dev.catalog_status() == "empty"
+        assert models_dev.catalog_detail() == "no models.dev cache on disk"

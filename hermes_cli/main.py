@@ -1722,14 +1722,33 @@ def _print_routing_status(config: dict, *, saved_note: bool | None = None) -> No
     if provider:
         models, source, _scope = router.declared_model_list(config, provider)
     print(f"  stability threshold:      {cfg.stability_threshold}")
+    # Defect H: a rate written by the wizard or `--reliability` must be readable back.
+    # `(none)` is printed explicitly, so "no declarations" is a fact, not a blank line.
+    print(f"  declared reliability:     {_routing_compact_map(cfg.reliability)}")
+    if cfg.weights_explicit:
+        # Only when authored: the shipped view stays compact, and a table that now
+        # scales the active strategy profile (Defect J) is visible where it is read.
+        print(f"  scoring weights:          {_routing_compact_map(cfg.weights)}")
     print(f"  provider:                 {provider or '(none configured)'}")
     if source:
         print(f"  candidate source:         {source}")
+    # A property of the PROCESS, not of this renderer: `status` never reads the
+    # catalog, so without this row a dead catalog is invisible exactly where an
+    # operator looks.
+    catalog = router.catalog_state()
+    catalog_detail = f" ({catalog['detail']})" if catalog.get("detail") else ""
+    print(f"  catalog:                  {catalog['state']}{catalog_detail}")
 
     if models:
         print(f"  candidates ({len(models)}):            {', '.join(models)}")
     else:
         print("  candidates (0):            none listed for this provider")
+
+    # A declaration that cannot bite is said out loud, with the model name: a bare key
+    # that spans providers, a key outside the pool, and a rate for an excluded or
+    # catalog-deprecated model (§17 items 1-3).  Never fatal, never silent.
+    for warning in router.reliability_declaration_warnings(section or {}, provider=provider):
+        print(f"  ⚠ {warning}")
 
     if provider and not cfg.preferred_models_only:
         pool = router.widen_pool(provider, models)
@@ -2281,7 +2300,8 @@ def _routing_configure_interactive(args, config) -> int:
         if idx == 4:
             raw = _routing_ask_text(
                 f"Scoring weights as dim=value ({', '.join(sorted(router.default_weights()))}); "
-                "'-' resets to the defaults, Enter keeps: "
+                "this scales the active strategy's own profile, so it shapes cost/quality/"
+                "tool_calls_only too; '-' resets to the defaults, Enter keeps: "
             )
             if raw is None:
                 return _routing_cancelled()
@@ -2295,8 +2315,10 @@ def _routing_configure_interactive(args, config) -> int:
             continue
         if idx == 5:
             raw = _routing_ask_text(
-                "Declared success rate per model as model=0.95 (comma-separated; "
-                "'-' clears, Enter keeps): "
+                "Declared success rate per model as model=0.95 or provider/model=0.95 "
+                "(bare names apply to that name on ANY provider in the pool; a model with "
+                "no rate is priced as 0.5, so declaring beats staying silent); "
+                "'-' clears, Enter keeps: "
             )
             if raw is None:
                 return _routing_cancelled()

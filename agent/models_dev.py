@@ -21,7 +21,18 @@ from utils import atomic_json_write, atomic_write_text
 
 from hermes_constants import openrouter_variant_base
 
-import requests
+# The catalog's only hard third-party dependency.  A trimmed install, an embedded
+# interpreter or a broken dependency closure must not make the whole registry —
+# disk cache included — unimportable: the disk cache is plain JSON and needs no
+# transport.  Capture WHY the import failed so callers can report it instead of
+# seeing every model as "unknown".
+try:
+    import requests
+except Exception as _exc:  # any import failure means "no network"
+    requests = None  # type: ignore[assignment]
+    _REQUESTS_IMPORT_ERROR = f"{type(_exc).__name__}: {_exc}"
+else:
+    _REQUESTS_IMPORT_ERROR = ""
 
 logger = logging.getLogger(__name__)
 MODELS_DEV_URL = "https://models.dev/api.json"
@@ -327,6 +338,42 @@ def _disk_cache_age_seconds() -> Optional[float]:
     return _quietly("stat models.dev disk cache", stat)
 
 
+def _servable_registry() -> dict[str, Any]:
+    """The registry this process could answer from right now: memory, else disk."""
+    return _models_dev_cache or _load_disk_cache()
+
+
+def catalog_status() -> str:
+    """``'ok' | 'unavailable' | 'empty'`` — why the registry can or cannot answer.
+
+    ``unavailable`` is a dependency failure with nothing cached to fall back on;
+    ``empty`` is a working import with no registry data yet.  ``get_model_info``
+    still returns ``None`` in both cases (callers depend on that); this function
+    is how the *state* travels separately.
+    """
+    registry = _servable_registry()
+    if _REQUESTS_IMPORT_ERROR and not registry:
+        return "unavailable"
+    return "ok" if registry else "empty"
+
+
+def catalog_detail() -> str:
+    """One-line explanation to print beside :func:`catalog_status`."""
+    state = catalog_status()
+    if state == "unavailable":
+        return _REQUESTS_IMPORT_ERROR
+    if state == "ok":
+        return f"{len(_servable_registry())} providers in cache"
+    return "no models.dev cache on disk" + (
+        f"; {_REQUESTS_IMPORT_ERROR}" if _REQUESTS_IMPORT_ERROR else ""
+    )
+
+
+def catalog_state() -> dict[str, str]:
+    """``{"state": ..., "detail": ...}`` — one read for every consumer."""
+    return {"state": catalog_status(), "detail": catalog_detail()}
+
+
 def _save_disk_cache(data: dict[str, Any], etag: str = "") -> None:
     """Save the registry atomically, plus the ETag sidecar when non-empty."""
     _quietly("save models.dev disk cache", lambda: atomic_json_write(_get_cache_path(), data, indent=None, separators=(",", ":")))
@@ -346,6 +393,12 @@ def _fetch_models_dev_from_network(*, conditional: bool = False) -> tuple[dict[s
     AND a servable registry, or a 304 leaves the process with no data."""
     from agent.deadline import DeadlineExpired, run_bounded_sync
 
+    if requests is None:
+        # Say why, once per attempt: an AttributeError from a None transport reads
+        # as a bug in the download path, not as a missing dependency.
+        raise RuntimeError(f"models.dev fetch unavailable: {_REQUESTS_IMPORT_ERROR}")
+    transport = requests  # narrows the optional module for the worker closure
+
     headers: dict[str, str] = {}
     if conditional and (etag := _load_etag()):
         headers["If-None-Match"] = etag
@@ -361,7 +414,7 @@ def _fetch_models_dev_from_network(*, conditional: bool = False) -> tuple[dict[s
         started.set()
         try:
             # (connect, read) bounds each socket op, not the download: a trickling body never trips it.
-            response = requests.get(url, headers=headers, timeout=(5, 10))
+            response = transport.get(url, headers=headers, timeout=(5, 10))
             if response.status_code == 304:
                 return 304, None, ""
             response.raise_for_status()

@@ -8,6 +8,7 @@ disabled config is a strict no-op.
 from __future__ import annotations
 
 import statistics
+from unittest.mock import MagicMock
 
 import pytest
 
@@ -21,6 +22,13 @@ from agent.model_routing import (
     _exclusion_reason, explain_routing, is_eligible, maybe_apply_model_routing,
     options_from_config, parse_settings, rank_candidates, score_model, select_model,
 )
+
+# Eager, before any test body runs: the turn prologue imports these lazily in production,
+# and a first import inside a test can be caught by tests/home_io_guard when this worktree
+# is nested under a live HERMES_HOME (it reads manifest.json).  Owning the import here keeps
+# the test about routing, not about import order.
+import agent.conversation_loop as conversation_loop
+from agent import turn_context
 
 CHEAP_WEAK = ModelOption(name="cheap", cost_in=0.1, cost_out=0.2, tier_rank=0)
 STRONG = ModelOption(name="strong", cost_in=5.0, cost_out=15.0, tier_rank=5)
@@ -307,6 +315,7 @@ class _Agent:
         self.provider = provider
         self.requested_provider = provider
         self.switched = None
+        self._routed_by = ""
 
 
 class TestMaybeApply:

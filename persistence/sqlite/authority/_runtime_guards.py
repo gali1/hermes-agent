@@ -4,14 +4,54 @@ gateway's history-mount check."""
 
 from persistence.core.errors import AuthorityRefusal
 
-from ..conversation._store.sql_common import _non_continuation_child_sql
+from ..conversation._store.sql_common import _id_chunks, _non_continuation_child_sql, _placeholders
 
 
 _ENDED_ROW_SQL = "SELECT ended_at, end_reason FROM sessions WHERE id = ?"
 
+# These guards run on every publish/admission request and walk the session's whole runtime lineage:
+# one statement per table for the lineage (chunked under SQLite's bound-variable ceiling) instead of
+# two point reads per id — the shape that costs one libSQL round trip per segment.
+_GUARD_IN_CHUNK = 500
+
+_ADMISSION_STATES_SQL = ("SELECT target_session_id, status FROM session_admissions"
+                         " WHERE target_session_id IN ({ids}) AND status IN ({states})")
+_WORKER_STATES_SQL = ("SELECT session_id, status FROM worker_executions"
+                      " WHERE session_id IN ({ids}) AND status IN ({states})")
+
 
 def _ended_by_compression(row) -> bool:
     return row is not None and row["ended_at"] is not None and row["end_reason"] == "compression"
+
+
+def _states_by_session(conn, session_ids, sql, states) -> dict:
+    """``{session_id: {status, ...}}`` for *session_ids*, one statement per 500-id chunk.
+
+    An id with no row is simply absent, as the per-id probe returned no row for it.
+    """
+    found: dict = {}
+    for chunk in _id_chunks(session_ids, _GUARD_IN_CHUNK):
+        for row in conn.execute(sql.format(ids=_placeholders(chunk), states=_placeholders(states)),
+                                (*chunk, *states)):
+            found.setdefault(row[0], set()).add(row[1])
+    return found
+
+
+def _execution_states(conn, session_ids, admission_states) -> dict:
+    """Both tables' live states per id, read in one statement each (chunked)."""
+    found = _states_by_session(conn, session_ids, _ADMISSION_STATES_SQL, admission_states)
+    workers = _states_by_session(conn, session_ids, _WORKER_STATES_SQL,
+                                 ('registered', 'running', 'unknown'))
+    for sid, states in workers.items():
+        found.setdefault(sid, set()).update(states)
+    return found
+
+
+def _refuse_executing(states) -> None:
+    if 'unknown' in states:
+        raise AuthorityRefusal('unknown_execution')
+    if states:
+        raise AuthorityRefusal('session_busy')
 
 
 def require_not_executing(conn, session_ids):
@@ -19,14 +59,12 @@ def require_not_executing(conn, session_ids):
     Queued admissions are allowed: a follower waits on the logical owner and simply runs
     against whatever physical target the mutation publishes. Workers have no queued state
     (registered/running/unknown are all live), so any non-terminal worker is executing."""
-    for sid in session_ids:
-        admissions = conn.execute("SELECT status FROM session_admissions WHERE target_session_id=? AND status IN ('started','unknown')", (sid,)).fetchall()
-        workers = conn.execute("SELECT status FROM worker_executions WHERE session_id=? AND status IN ('registered','running','unknown')", (sid,)).fetchall()
-        states = {row[0] for row in [*admissions, *workers]}
-        if 'unknown' in states:
-            raise AuthorityRefusal('unknown_execution')
-        if states:
-            raise AuthorityRefusal('session_busy')
+    ids = list(dict.fromkeys(session_ids))
+    states = _execution_states(conn, ids, ('started', 'unknown'))
+    # Same refusal order as the per-id probes: the first id in ``session_ids`` that is busy decides
+    # the reason, so a later id's ``unknown`` never overrides an earlier id's ``session_busy``.
+    for sid in ids:
+        _refuse_executing(states.get(sid) or ())
 
 
 def _require_transcript_unleased(holder, conn, sid):
@@ -49,14 +87,11 @@ def require_target_advanceable(holder, conn, session_ids):
 
 
 def require_idle(holder, conn, session_ids):
-    for sid in session_ids:
-        admissions = conn.execute("SELECT status FROM session_admissions WHERE target_session_id=? AND status IN ('queued','started','unknown')", (sid,)).fetchall()
-        workers = conn.execute("SELECT status FROM worker_executions WHERE session_id=? AND status IN ('registered','running','unknown')", (sid,)).fetchall()
-        states = {row[0] for row in [*admissions, *workers]}
-        if 'unknown' in states:
-            raise AuthorityRefusal('unknown_execution')
-        if states:
-            raise AuthorityRefusal('session_busy')
+    ids = list(dict.fromkeys(session_ids))
+    states = _execution_states(conn, ids, ('queued', 'started', 'unknown'))
+    # Per id, in order: the execution refusal then the transcript lease, as the per-id probes did.
+    for sid in ids:
+        _refuse_executing(states.get(sid) or ())
         _require_transcript_unleased(holder, conn, sid)
 
 

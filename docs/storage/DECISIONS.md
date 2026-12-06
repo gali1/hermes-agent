@@ -71,3 +71,101 @@ Baseline before any change (`sssm-remediation/storage-baseline.txt`):
 - `storage.engine: libsql` — wheel cannot be built; degrades to sqlite3, recorded.
 - `vault`, `vectors`, `sync` — need libsql or a primary; inert and documented.
 - A cross-process write broker — V6 shows no contention to remove.
+
+## Read split: `storage.read_driver` (read-split work order)
+
+Status: **implemented, gated, off by default**. The storage plumbing owns the key and the
+read handle; application call sites are a separate change (another agent) and are not wired
+to `sqlite_support.read_connection()` in this pass.
+
+### What changed
+
+| Piece | Where |
+|---|---|
+| `storage.read_driver` default (`None` = follow `storage.engine`) | `hermes_cli/config_defaults.py:1945` |
+| Key parsing, canonicalisation, one-line fallback for unknown values | `hermes_state_engine.read_driver_from_config()` — `hermes_state_engine.py:213` |
+| Lazy, reusable, process-wide query-only read handle | `sqlite_support.read_connection()` / `_QueryOnlyReadConnection` — `sqlite_support.py:971` / `:915` |
+| Read-handle shutdown (tests, process exit) | `sqlite_support.close_read_connections()` — `sqlite_support.py:1006` |
+| Tests | `tests/storage/test_read_driver.py` (23 cases) |
+
+Rules the implementation obeys:
+
+- **Default follows `storage.engine`, byte-for-byte.** Unset/empty/absent means no second
+  connection: `read_connection()` returns `None` and `open_db()` is untouched. Proven by
+  `test_read_driver_unset_opens_no_second_connection` (patches `sqlite_support.sqlite3.connect`
+  and asserts exactly one connection was opened) and
+  `test_read_driver_key_does_not_change_engine_resolution`.
+- **`sqlite3` is the only implemented read driver.** It opens one stdlib `sqlite3` connection
+  per file on first use (`check_same_thread=False`, `busy_timeout`), reuses it for the process,
+  sets `PRAGMA query_only=ON`, and never creates a missing file. Writes stay on the
+  `storage.engine` (libSQL) connection.
+- **No second authority for journal mode.** The read handle sets `busy_timeout` and
+  `query_only` only; `journal_mode` and `synchronous` remain owned by
+  `sqlite_support.apply_wal_with_fallback`.
+- **Unknown values fail open.** `read_driver: duckdb`, `read_driver: libsql` (no second replica
+  path in this build), a non-string, or an unreadable config all log one WARNING line per
+  process per value and behave as "follow `storage.engine`".
+
+### Gate evidence (run against a VACUUM INTO copy of `state.db`, 1,066,926,080 bytes)
+
+The copy and the gate script were scratch artefacts and are **not** retained: the copy was
+deleted once the gates passed, and the checks are reproducible from
+`tests/storage/test_read_driver.py` plus the recipe in `sqlite-store-operations` §6. The
+numbers below are the recorded output of that run.
+
+Original script location (removed): `cache/scratch/libsql-opt/read_split_gate.py`, raw log
+(previously `cache/scratch/libsql-opt/read_split_gate_output.txt`). The script patched
+`hermes_cli.config.load_config_readonly` in-process to
+`{"storage": {"read_driver": "sqlite3"}}` (so the real `read_driver_from_config` path runs
+without touching `config.yaml`) and the writer runs through `sqlite_support.open_db` on the
+real libSQL binding (`EngineResolution(requested='libsql', engine='libsql', fallback=False)`).
+
+| Gate | Result | Output line |
+|---|---|---|
+| a | PASS | `(a) stdlib sqlite 3.53.1 >= 3.45: True` / `(a) FTS5: True  trigram tokenizer: True  threadsafety=3` |
+| b | PASS | `(b) FTS MATCH 'the': writer rows=5000 count=33008 | reader rows=5000 count=33008` / `(b) identical row list (ordered by rowid): True | identical count: True` |
+| c | PASS | `(c) before write: rows=0; after libSQL commit, same stdlib read handle sees 1 row(s): True` / `(c) separate, newly opened stdlib connection sees: True` |
+| d | PASS | `(d) soak 45.0s: writes=33700 reads=1196 exceptions=0` / `(d) PRAGMA quick_check after soak: ok` |
+| e | PASS | `(e) messages pk=83626: writer cols=30 reader cols=30 identical values: True` |
+
+Reader identity in the same run: `reader: type=sqlite3.Connection sqlite_version=3.53.1
+query_only=1 journal_mode=wal` while the writer is `type=sqlite_libsql_compat.Connection`
+`sqlite_version=3.45.1` — two drivers, one file, reads through stdlib and writes through
+libSQL.
+
+Note: the copy was in `journal_mode=delete`; the writer's normal WAL policy
+(`apply_wal_with_fallback`, invoked by `open_db`) switched it to WAL before the co-reader test.
+That is the writer's policy, not the read handle's — the read handle never issues a
+journal-mode pragma.
+
+### Tests
+
+```
+python -m pytest tests/storage/test_read_driver.py tests/storage/test_state_engine.py \
+  tests/storage/test_libsql_compat.py -q
+71 passed in 3.18s
+
+python -m pytest tests/storage tests/persistence_sqlite/core/test_database_pragmas.py \
+  tests/persistence_sqlite/core/test_journal_mode_config.py \
+  tests/persistence_sqlite/core/test_sqlite_wal_reset_gate.py \
+  tests/persistence_sqlite/core/test_wal_fallback.py \
+  tests/persistence_sqlite/core/test_sqlite_support_network_fs.py \
+  tests/hermes_cli/test_sqlite_util_canonical.py -q
+244 passed in 26.09s
+```
+
+`tests/hermes_cli/test_config.py` run alongside: `2 failed, 180 passed`; both failures are
+`TestEnvWriteDenylist::test_non_exec_near_misses_still_writable[git_config_parameters|ld_preload]`
+raising `ValueError: Environment variable '<lowercase name>' is on the writer denylist` from
+`hermes_cli/config.py:154` — an unrelated lower-casing/denylist assertion in this tree, not a
+storage path; neither file is touched by this change.
+
+### Limits, stated plainly
+
+- Call sites are not wired in this pass: nothing calls `read_connection()` from
+  `persistence/` or `agent/` yet, so production traffic still reads on the writer connection.
+- A second libSQL read handle is not implemented; `read_driver: libsql` therefore logs and
+  follows `storage.engine`.
+- The gate ran on a copy that the writer switched to WAL; it did not exercise a
+  `journal_mode=delete` read through the split handle (the read handle never sets the mode, so
+  the file's mode is whatever the writer left).

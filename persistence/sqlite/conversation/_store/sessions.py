@@ -1508,9 +1508,15 @@ def delegate_descendant_ids(holder: StoreHolder, session_id: str) -> list[str]:
     subagent must never claim its parent's children. A delegate ``session_id`` itself has none.
     """
     seeds: list[str] = []
-    for sid in reversed(_session_lineage_root_to_tip(holder, session_id)):
-        row = holder._read_one("SELECT model_config FROM sessions WHERE id = ?", (sid,))
-        config = _parse_model_config(row[0]) if row is not None else {}
+    lineage = list(reversed(_session_lineage_root_to_tip(holder, session_id)))
+    # One statement for the lineage's configs, not a point read per segment.
+    configs: dict[str, dict] = {}
+    for chunk in _id_chunks(lineage, _SQL_IN_CHUNK):
+        for row in holder._read_all(
+                f"SELECT id, model_config FROM sessions WHERE id IN ({_session_ids_placeholders(chunk)})", chunk):
+            configs[row["id"]] = _parse_model_config(row["model_config"]) if row["model_config"] is not None else {}
+    for sid in lineage:
+        config = configs.get(sid, {})
         if config.get("_delegate_from"):
             break
         seeds.append(sid)
