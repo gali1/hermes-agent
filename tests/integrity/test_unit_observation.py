@@ -68,3 +68,21 @@ def test_read_observation_authorises_the_restart():
     after = evaluate_command(RESTART)
     assert after is None, f"restart still blocked after a read: {after}"
     reset_scope()
+
+
+def test_observation_survives_a_dict_wrapped_tool_result():
+    """Live tool results arrive as a dict repr, where newlines are escaped as '\\n'.
+
+    A line-anchored parse of LoadState= silently failed there, so the gate kept
+    reporting unit.exists unknown even though the observation existed.
+    """
+    observations.STORE.clear()
+    reset_scope()
+    set_turn_scope(USER_TURN)
+    wrapped = {"output": "MainPID=12599\nLoadState=loaded\nActiveState=active", "exit_code": 0}
+    record_result("terminal", {"command": READ}, wrapped)
+    facts = observations.STORE.facts({"unit": UNIT})
+    assert facts.get("unit.exists") is True, facts
+    after = evaluate_command(RESTART)
+    assert after is None, f"restart blocked with a dict-wrapped result: {after}"
+    reset_scope()

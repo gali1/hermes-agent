@@ -130,13 +130,14 @@ def parse_facts(text: str, *, kind: str = "") -> Dict[str, Any]:
     if re.search(r"could not be found|Unit \S+ not found|\bnot-found\b", body):
         facts["unit.exists"] = False
     # `systemctl show <unit>` is the cheapest observation a caller can run, so read the
-    # machine-readable form too: without this the only acceptable observation is
-    # `systemctl status`, and `show` would leave unit.exists unknown forever.
-    if re.search(r"^\s*LoadState=loaded\b", body, re.M):
+    # machine-readable form too. No leading \b: tool results arrive as a dict repr where a
+    # newline is escaped as "\n", leaving the literal 'n' glued to 'LoadState'/'ActiveState',
+    # so a leading word boundary never matches.
+    if re.search(r"LoadState=loaded\b", body):
         facts["unit.exists"] = True
-    if re.search(r"^\s*LoadState=(?:not-found|masked)\b", body, re.M):
+    if re.search(r"LoadState=(?:not-found|masked)\b", body):
         facts["unit.exists"] = False
-    m = re.search(r"^\s*ActiveState=(\w+)", body, re.M)
+    m = re.search(r"ActiveState=(\w+)", body)
     if m and "unit.active" not in facts:
         facts["unit.active"] = m.group(1) == "active"
 
