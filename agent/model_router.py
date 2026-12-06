@@ -915,6 +915,63 @@ _DEFAULT_WEIGHTS = {
     "continuity": 0.05,
 }
 
+#: The profile each explicit strategy scores with when the operator has not authored a
+#: weights table.  ``automatic`` has no entry: it reads ``RoutingConfig.weights`` itself.
+#:
+#: An authored table does **not** replace these vectors — it scales them (see
+#: :func:`_weights_for`).  The profile says which dimensions the strategy cares about;
+#: the operator's table says how much each of those matters *within* that strategy, so
+#: `cost: 0.55` under `strategy: cost` leans the cost strategy further towards price
+#: instead of being accepted, stored and silently discarded (Defect J).
+_STRATEGY_WEIGHTS = {
+    "cost": {"capability": 0.35, "cost": 0.55, "reliability": 0.05,
+             "context": 0.05, "continuity": 0.0},
+    "quality": {"capability": 0.65, "cost": 0.05, "reliability": 0.15,
+                "context": 0.10, "continuity": 0.05},
+    # Only reached when the default model cannot serve the turn, so the specialist is
+    # chosen to satisfy a requirement: capability leads, price breaks the tie.
+    "tool_calls_only": {"capability": 0.60, "cost": 0.25, "reliability": 0.10,
+                        "context": 0.05, "continuity": 0.0},
+}
+
+#: Tolerance for "the authored table IS the default table" (a no-op, by definition).
+_WEIGHTS_EPSILON = 1e-9
+
+
+def _weights_for(cfg: RoutingConfig) -> Dict[str, float]:
+    """The weight table :func:`score_candidate` multiplies by, for ``cfg``'s strategy.
+
+    Three cases, in order:
+
+    * ``automatic`` (no strategy profile): the configured table *is* the profile;
+    * an untouched config under an explicit strategy: the shipped profile, byte-identical
+      to the values the strategy has always used;
+    * an authored table under an explicit strategy: the profile scaled per dimension and
+      renormalised, so a dimension the operator doubled doubles its share of the profile
+      and a dimension zeroed is ignored.  An authored table that equals the default
+      table is treated as "no opinion" — ``--weights-default`` writes exactly that, and
+      a reset must not move a score.
+    """
+    profile = _STRATEGY_WEIGHTS.get(cfg.strategy)
+    if profile is None:
+        return dict(cfg.weights)
+    if not cfg.weights_explicit:
+        return dict(profile)
+    authored = dict(cfg.weights)
+    if all(
+        abs(authored.get(dimension, 0.0) - value) <= _WEIGHTS_EPSILON
+        for dimension, value in _DEFAULT_WEIGHTS.items()
+    ):
+        return dict(profile)
+    scaled = {
+        dimension: base * max(0.0, authored.get(dimension, 0.0))
+        for dimension, base in profile.items()
+    }
+    total = sum(scaled.values())
+    if total <= 0:
+        return dict(profile)
+    return {dimension: value / total for dimension, value in scaled.items()}
+
 
 @dataclass
 class RoutingConfig:
@@ -948,6 +1005,12 @@ class RoutingConfig:
     allow_unknown_metadata: bool = True
     llm_assisted_classification: bool = False
     weights: Dict[str, float] = field(default_factory=dict)
+    #: True when the operator authored ``smart_model_routing.weights``.  Set by
+    #: :meth:`from_dict` only, because the dataclass constructor cannot tell an authored
+    #: table from the default one — and the difference decides whether an explicit
+    #: strategy keeps its shipped profile (False) or scales it (True).
+    weights_explicit: bool = False
+
     #: model key ("provider/model") or bare model -> 0..1 success rate.
     reliability: Dict[str, float] = field(default_factory=dict)
     #: models the operator never wants auto-selected (still usable manually).
@@ -998,6 +1061,7 @@ class RoutingConfig:
             "llm_assisted_classification", cfg.llm_assisted_classification)
         weights = raw.get("weights")
         if isinstance(weights, dict):
+            cfg.weights_explicit = True
             for name, value in weights.items():
                 if name in cfg.weights:
                     try:
@@ -1020,13 +1084,19 @@ class RoutingConfig:
         return cfg
 
     def settings(self) -> Dict[str, Any]:
-        """The settings block of the shared JSON report (exact key set)."""
+        """The settings block of the shared JSON report (exact key set).
+
+        ``reliability`` is the declared map verbatim (``{}`` when nothing is declared):
+        a rate an operator wrote must be readable back from ``status --json``, not only
+        from the configure before/after summary (Defect H).
+        """
         return {
             "strategy": self.strategy,
             "stability_threshold": self.stability_threshold,
             "allow_unknown_metadata": self.allow_unknown_metadata,
             "cost_optimization": self.cost_optimization,
             "preferred_models_only": self.preferred_models_only,
+            "reliability": dict(self.reliability),
         }
 
 
@@ -1174,6 +1244,52 @@ def routing_settings(config: Any = None) -> Dict[str, Any]:
     }
 
 
+def validate_routing_weights(block: Any) -> List[str]:
+    """Every reason ``block["weights"]`` is not a usable scoring table (``[]`` = valid).
+
+    ONE weights schema for both validators: :func:`validate_routing` uses it, and the
+    shared writer (``hermes_cli.subcommands.model.write_routing_config``) applies it on
+    top of ``agent.model_routing.validate_routing_config``, which never inspects
+    ``weights``.  Without that, the wizard rejected a bogus dimension
+    (``weights.vibes``) that ``hermes model routing configure --weights vibes=1`` wrote
+    unchecked — the looser door was the CLI flag.
+
+    Any ``strategy`` is accepted with any table now: an authored table scales the
+    active strategy profile instead of being ignored (Defect J), so the combination the
+    suite already treats as canonical (``strategy: quality`` + ``weights``) is valid and
+    actually takes effect.
+    """
+    problems: List[str] = []
+    if not isinstance(block, dict) or "weights" not in block:
+        return problems
+    weights = block["weights"]
+    if not isinstance(weights, dict):
+        problems.append(
+            f"smart_model_routing.weights must be a mapping, got {type(weights).__name__}")
+        return problems
+    total = 0.0
+    for name, value in weights.items():
+        if str(name) not in _DEFAULT_WEIGHTS:
+            problems.append(
+                f"smart_model_routing.weights.{name} is not a scoring dimension "
+                f"(known: {', '.join(_DEFAULT_WEIGHTS)})")
+            continue
+        try:
+            number = float(value)
+        except (TypeError, ValueError):
+            problems.append(
+                f"smart_model_routing.weights.{name} must be a number, got {value!r}")
+            continue
+        if number < 0:
+            problems.append(
+                f"smart_model_routing.weights.{name} must not be negative, got {value!r}")
+            continue
+        total += number
+    if total <= 0:
+        problems.append("smart_model_routing.weights must have at least one positive value")
+    return problems
+
+
 def validate_routing(block: Any) -> List[str]:
     """Every reason *block* is not a usable ``smart_model_routing`` section.
 
@@ -1260,32 +1376,7 @@ def validate_routing(block: Any) -> List[str]:
                         f"smart_model_routing.{key}[{index}].{field_name} is not a declared "
                         f"model field (known: {', '.join(SPEC_FIELDS)})")
 
-    if "weights" in block:
-        weights = block["weights"]
-        if not isinstance(weights, dict):
-            problems.append(
-                f"smart_model_routing.weights must be a mapping, got {type(weights).__name__}")
-        else:
-            total = 0.0
-            for name, value in weights.items():
-                if str(name) not in _DEFAULT_WEIGHTS:
-                    problems.append(
-                        f"smart_model_routing.weights.{name} is not a scoring dimension "
-                        f"(known: {', '.join(_DEFAULT_WEIGHTS)})")
-                    continue
-                try:
-                    number = float(value)
-                except (TypeError, ValueError):
-                    problems.append(
-                        f"smart_model_routing.weights.{name} must be a number, got {value!r}")
-                    continue
-                if number < 0:
-                    problems.append(
-                        f"smart_model_routing.weights.{name} must not be negative, got {value!r}")
-                    continue
-                total += number
-            if total <= 0:
-                problems.append("smart_model_routing.weights must have at least one positive value")
+    problems.extend(validate_routing_weights(block))
 
     if "reliability" in block:
         reliability = block["reliability"]
@@ -1307,6 +1398,107 @@ def validate_routing(block: Any) -> List[str]:
                         f"smart_model_routing.reliability.{name} must be between 0 and 1, "
                         f"got {value!r}")
     return problems
+
+
+def reliability_declaration_warnings(block: Any, *, provider: str = "") -> List[str]:
+    """Config-hygiene warnings for ``smart_model_routing.reliability`` (§17, items 1-3).
+
+    Never fatal and never silent: a declaration that cannot bite is reported with the
+    model name rather than dropped, because "I set it and nothing changed" is exactly the
+    failure this engine has been fixing.  ``[]`` means every declaration is unambiguous,
+    inside the pool, and not dead.
+
+    * a **bare** key that matches more than one provider in the pool applies to all of
+      them (:func:`_reliability_of` falls back to the bare name), not to the one the
+      operator had in mind — say so and name the providers;
+    * a key that matches **no** model in the pool is never read (a typo, or a model that
+      was removed after it was rated);
+    * a key for a model the operator **excludes**, or one the catalog marks
+      **deprecated**, can never matter: eligibility drops it before scoring.
+    """
+    warnings: List[str] = []
+    if not isinstance(block, dict):
+        return warnings
+    declared = block.get("reliability")
+    if not isinstance(declared, dict) or not declared:
+        return warnings
+
+    pool: List[Tuple[str, str]] = []
+    for key in ("models", "candidates"):
+        entries = block.get(key)
+        if not isinstance(entries, (list, tuple)):
+            continue
+        for entry in entries:
+            if isinstance(entry, str):
+                name = entry.strip()
+                pool.append((str(provider or "").strip().lower(), name))
+            elif isinstance(entry, dict):
+                name = str(entry.get("name") or entry.get("model") or "").strip()
+                entry_provider = str(entry.get("provider") or provider or "").strip().lower()
+                pool.append((entry_provider, name))
+        if pool:
+            break
+
+    excluded = {
+        str(item).strip().lower()
+        for item in (block.get("exclude") or [])
+        if isinstance(item, str)
+    }
+
+    def _deprecated(model_provider: str, name: str) -> bool:
+        if not model_provider or not name:
+            return False
+        try:
+            from agent import models_dev
+
+            info = models_dev.get_model_info(model_provider, name)
+        except Exception:  # pragma: no cover - catalog optional in trimmed trees
+            return False
+        return str(getattr(info, "status", "") or "").strip().lower() == "deprecated"
+
+    for raw_key, _rate in declared.items():
+        key = str(raw_key).strip()
+        qualified = "/" in key
+        if qualified:
+            model_provider, _, name = key.partition("/")
+        else:
+            model_provider, name = "", key
+        if not name:
+            warnings.append(
+                f"smart_model_routing.reliability.{raw_key!r} names no model; nothing reads it")
+            continue
+
+        matches = [(prov, entry) for prov, entry in pool if entry == name]
+        if qualified:
+            matches = [pair for pair in matches if pair[0] == model_provider.lower()]
+
+        if pool and not matches:
+            hint = "" if qualified else " (or write provider/model)"
+            warnings.append(
+                f"smart_model_routing.reliability.{raw_key}: {name} is not in the routing "
+                f"pool, so nothing reads that rate{hint}")
+            continue
+
+        providers = sorted({prov for prov, _entry in matches if prov})
+        if not qualified and len(providers) > 1:
+            warnings.append(
+                f"smart_model_routing.reliability.{raw_key}: {name} is a bare name that "
+                f"matches {len(providers)} providers in the pool ({', '.join(providers)}); "
+                f"write provider/{name} to declare one")
+
+        if key.lower() in excluded or name.lower() in excluded:
+            warnings.append(
+                f"smart_model_routing.reliability.{raw_key}: {name} is in "
+                "smart_model_routing.exclude, so the rate can never apply")
+
+        for prov, entry in matches or [(model_provider.lower(), name)]:
+            if _deprecated(prov, entry):
+                provider_part = f"{prov}/{entry}" if prov else entry
+                warnings.append(
+                    f"smart_model_routing.reliability.{raw_key}: {provider_part} is marked "
+                    "deprecated in the catalog and is never scored, so the rate is dead")
+                break
+    return warnings
 
 
 def _jsonable(value: Any) -> Any:
@@ -1739,28 +1931,63 @@ _IMAGE_TOKEN_EQUIVALENT = 1600
 
 #: Most one retry can add to a request's cost.  A model that fails half the time
 #: expects one retry; past that the candidate is unreliable enough that price is
-#: not the interesting number.
+#: not the interesting number.  This is a RANKING clamp, not a measurement — the
+#: uncapped value travels in the breakdown's ``expected_retries_raw``.
 _MAX_RETRY_FRACTION = 1.0
 
+#: One convention for an undeclared reliability, used by BOTH halves of the score
+#: (spec §16.3, contract C4/C4a).  The ranking term has always treated silence as a
+#: coin flip; the price term must too, or declaring the truth is a tax on the only
+#: model that bothered (Defect I): an undeclared rival used to be priced as if it could
+#: never fail while an honestly declared 0.8 paid 25% more.
+_DEFAULT_RELIABILITY = 0.5
 
-def expected_retry_fraction(reliability: Optional[float]) -> float:
-    """Expected retries per successful request for a declaration, capped.
 
-    ``reliability`` is the operator-declared success rate (the only source the
-    engine has — nothing measures outcomes).  Unknown means ``0.0``: the cost
-    model does not invent a retry charge for a model nobody has characterised.
+def effective_reliability(candidate: ModelCandidate, cfg: RoutingConfig) -> float:
+    """The success rate the score and the price both charge this candidate at.
+
+    A declaration wins; silence reads as :data:`_DEFAULT_RELIABILITY`, never as 1.0.
+    Use this — not :func:`_reliability_of` — anywhere a *number* is needed, so the two
+    terms cannot disagree about what "unknown" means.
+    """
+    rel = _reliability_of(candidate, cfg)
+    return _DEFAULT_RELIABILITY if rel is None else max(0.0, min(1.0, rel))
+
+
+def _retry_fraction_raw(reliability: Optional[float]) -> Optional[float]:
+    """Expected retries per successful request, uncapped (``None`` = unbounded).
+
+    ``(1-p)/p``: the expected number of failures before one success.  ``None`` for an
+    undeclared *and* unparseable rate alike — both mean "we do not know", and both read
+    as :data:`_DEFAULT_RELIABILITY`.  ``None`` (not ``inf``) for ``p <= 0``: JSON has no
+    infinity, and the breakdown reports the cap separately.
     """
     if reliability is None:
-        return 0.0
-    try:
-        p = float(reliability)
-    except (TypeError, ValueError):
-        return 0.0
+        p = _DEFAULT_RELIABILITY
+    else:
+        try:
+            p = float(reliability)
+        except (TypeError, ValueError):
+            p = _DEFAULT_RELIABILITY
     if p >= 1.0:
         return 0.0
     if p <= 0.0:
-        return _MAX_RETRY_FRACTION
-    return min(_MAX_RETRY_FRACTION, (1.0 - p) / p)
+        return None
+    return (1.0 - p) / p
+
+
+def expected_retry_fraction(reliability: Optional[float]) -> float:
+    """Expected retries per successful request for a rate, clamped for ranking.
+
+    ``reliability`` is the operator-declared success rate (the only source the engine
+    has — nothing measures outcomes).  An unknown rate is a declared
+    :data:`_DEFAULT_RELIABILITY` (0.5), i.e. **one expected retry**, so silence costs
+    exactly what declaring 0.5 costs and a better declaration is rewarded on both the
+    score and the price.  The clamp at :data:`_MAX_RETRY_FRACTION` keeps the term
+    comparable; the uncapped value is what ``expected_retries_raw`` reports.
+    """
+    raw = _retry_fraction_raw(reliability)
+    return _MAX_RETRY_FRACTION if raw is None else min(_MAX_RETRY_FRACTION, raw)
 
 
 def estimate_cost_breakdown(
@@ -1783,8 +2010,9 @@ def estimate_cost_breakdown(
       that actually report reasoning support (a model that cannot reason does
       not get billed for reasoning it will not emit);
     - ``modality`` — image attachments as token equivalents at ``cost_in``;
-    - ``retries`` — the subtotal times the expected retry fraction derived from
-      a declared reliability.
+    - ``retries`` — the subtotal times the expected retry fraction derived from a
+      declared reliability; an undeclared rate is a declared ``0.5``
+      (:data:`_DEFAULT_RELIABILITY`), so silence is never priced as infallible.
 
     ``charge`` overrides the candidate's own ``(cost_in, cost_out)`` — the
     selection path passes the pool median there so an unpriced model is never
@@ -1830,6 +2058,7 @@ def estimate_cost_breakdown(
     modality_cost = (image_tokens / 1_000_000.0) * ci
 
     subtotal = input_cost + cached_cost + output_cost + reasoning_cost + modality_cost
+    retry_raw = _retry_fraction_raw(reliability)
     retry_fraction = expected_retry_fraction(reliability)
     retry_cost = subtotal * retry_fraction
 
@@ -1843,6 +2072,10 @@ def estimate_cost_breakdown(
         "subtotal": round(subtotal, 12),
         "retries": round(retry_cost, 12),
         "expected_retries": round(retry_fraction, 6),
+        # Uncapped, so a clamp is never presented as a measurement: a declared 0.05
+        # reports 19.0 here and the 1.0 ceiling in ``expected_retries``.  ``None``
+        # (unbounded) when the rate is 0.0 — JSON has no infinity.
+        "expected_retries_raw": None if retry_raw is None else round(retry_raw, 6),
         "total": round(subtotal + retry_cost, 12),
         "tokens": {
             "billable_input": billable_input,
@@ -1854,7 +2087,9 @@ def estimate_cost_breakdown(
         "charged": {"cost_in": ci, "cost_out": co, "cost_cache_read": cache_rate},
         "policy": (
             "reasoning_at_output_rate; images_as_input_token_equivalents; "
-            "cache_read_falls_back_to_input; retries_from_declared_reliability"
+            "cache_read_falls_back_to_input; "
+            "retries_from_declared_reliability (undeclared reads as 0.5); "
+            "retry_charge_capped_at_1.0 (expected_retries_raw is uncapped)"
         ),
     }
 
@@ -1931,11 +2166,18 @@ def pricing_for(
         estimate_cost(
             c, profile,
             charge=charge_for(c, median_pair),
-            reliability=_reliability_of(c, cfg),
+            reliability=effective_reliability(c, cfg),
         )
         for c in candidates
     ]
     known = [c for c in costs if c is not None]
+    # No model could be priced at all — there is no median, so the "never zero"
+    # claim would be a policy the report is not honouring.
+    policy = (
+        "unpriced_models_charged_the_median_known_price"
+        if known
+        else "no prices available"
+    )
     return {
         "cheapest_eligible": round(min(known), 9) if known else None,
         "median_fallback": (
@@ -1943,7 +2185,7 @@ def pricing_for(
             if median_pair is not None
             else None
         ),
-        "policy": "unpriced_models_charged_the_median_known_price",
+        "policy": policy,
     }
 
 
@@ -2008,11 +2250,11 @@ def score_candidate(
     candidate) so the term is stable across requests.
     """
     cfg = config or RoutingConfig()
-    w = cfg.weights
+    w = _weights_for(cfg)
 
     capability = _capability_fit(candidate, profile)
 
-    rel = _reliability_of(candidate, cfg)
+    rel = effective_reliability(candidate, cfg)
     cost = estimate_cost(candidate, profile, charge=charge, reliability=rel)
     if cost is None:
         cost_score = 0.35  # no price anywhere: conservative, never a free lunch
@@ -2032,23 +2274,16 @@ def score_candidate(
         # otherwise hand it the whole cost term.
         cost_score = 0.0
 
-    # Cold start: unknown reliability is 0.5, never 1.0 (spec §16.3).
-    rel_score = 0.5 if rel is None else max(0.0, min(1.0, rel))
+    # Undeclared reliability is a declared 0.5, in the score AND in the price above
+    # (spec §16.3 / contract C4+C4a).  One convention: a better declaration is rewarded
+    # on both terms, a worse one is punished on both, so silence wins nothing.
+    rel_score = rel
 
     context = _context_fit(candidate, profile)
 
     continuity = 1.0 if (current_model and candidate.model == current_model
                          and (not current_provider
                               or candidate.provider.strip().lower() == current_provider.strip().lower())) else 0.0
-
-    if cfg.strategy == "cost":
-        w = {"capability": 0.35, "cost": 0.55, "reliability": 0.05, "context": 0.05, "continuity": 0.0}
-    elif cfg.strategy == "quality":
-        w = {"capability": 0.65, "cost": 0.05, "reliability": 0.15, "context": 0.10, "continuity": 0.05}
-    elif cfg.strategy == "tool_calls_only":
-        # Only reached when the default model cannot serve the turn, so the specialist is
-        # chosen to satisfy a requirement: capability leads, price breaks the tie.
-        w = {"capability": 0.60, "cost": 0.25, "reliability": 0.10, "context": 0.05, "continuity": 0.0}
 
     return (
         w.get("capability", 0) * capability
@@ -2071,6 +2306,9 @@ SKIP_REASONS = (
     "no_eligible_model",
     "already_current",
     "within_stability_threshold",
+    # Nothing could be priced and the catalog is not serving: the order is a name
+    # sort, so whatever won did not win on a score.
+    "catalog_unavailable",
     # Contract C10 lists this reason; nothing emits it yet (the MoA path does not
     # consult the router), but the vocabulary must accept it or a future emitter
     # would be rejected for a reason the contract already promises.
@@ -2100,6 +2338,11 @@ class Decision:
     #: say) has no way to know what the previous decision actually promised.
     input_modalities: Tuple[str, ...] = ("text",)
     output_modalities: Tuple[str, ...] = ("text",)
+    #: Declared rate for the chosen model (``None`` = unmeasured) and the retry fraction
+    #: its price was charged at — so ``explain`` never prints a price whose retry term
+    #: the reader cannot audit (Defect I).
+    reliability: Optional[float] = None
+    expected_retries: Optional[float] = None
 
     @property
     def key(self) -> str:
@@ -2121,6 +2364,12 @@ class CandidateReport:
     charged_as: str
     unknown_capabilities: Tuple[str, ...]
     excluded_reason: str
+    #: The operator-declared rate for this model, or ``None`` when it declares nothing.
+    #: ``None`` is rendered as ``"unmeasured"`` in :meth:`as_dict` — the report must not
+    #: show a charge without saying whose rate produced it (Defect I).
+    reliability: Optional[float] = None
+    #: The retry fraction this row's price was charged (clamped for ranking).
+    expected_retries: Optional[float] = None
 
     def as_dict(self) -> Dict[str, Any]:
         return {
@@ -2135,6 +2384,14 @@ class CandidateReport:
             "charged_as": self.charged_as,
             "unknown_capabilities": list(self.unknown_capabilities),
             "excluded_reason": self.excluded_reason,
+            # ``"unmeasured"`` (a string) or the declared rate (a number): a reader can
+            # tell an honest declaration from silence without consulting config.yaml.
+            "reliability": (
+                "unmeasured" if self.reliability is None else round(self.reliability, 3)
+            ),
+            "expected_retries": (
+                None if self.expected_retries is None else round(self.expected_retries, 3)
+            ),
         }
 
 
@@ -2157,6 +2414,9 @@ class Selection:
     pinned: bool = False
     considered: List[Tuple[str, float]] = field(default_factory=list)
     pricing: Dict[str, Any] = field(default_factory=dict)
+    #: Carried to :meth:`decision` so the ``Decision`` can explain its price.
+    reliability: Optional[float] = None
+    expected_retries: Optional[float] = None
 
     def decision(self) -> Optional[Decision]:
         """The :class:`Decision` for this pass (``None`` when nothing was chosen)."""
@@ -2177,6 +2437,8 @@ class Selection:
             kept_current=self.kept_current,
             input_modalities=tuple(self.profile.input_modalities),
             output_modalities=tuple(self.profile.output_modalities),
+            reliability=self.reliability,
+            expected_retries=self.expected_retries,
         )
 
 
@@ -2249,8 +2511,9 @@ def rank_candidates(
             selection.model, selection.provider = cand.model, cand.provider
             selection.score, selection.pinned = 1.0, True
             selection.est_cost = estimate_cost(
-                cand, profile, reliability=_reliability_of(cand, cfg)
+                cand, profile, reliability=effective_reliability(cand, cfg)
             )
+            _note_reliability(selection, cand, cfg)
             selection.reason = "user pinned model"
             selection.eligible_count = 1
             selection.considered = [(cand.key, 1.0)]
@@ -2297,13 +2560,29 @@ def rank_candidates(
         ]
         return selection
 
+    # Nothing priced + the catalog is not serving = every candidate sits on the
+    # "no metadata" baseline, so the tie-break below (provider/model) is the whole
+    # ranking.  Keep the selection (a model must serve the turn) but never let that
+    # order be reported as a scored decision.  A single-candidate pool is not a
+    # sort at all, so it stays ``already_current``.
+    priced = [c for c in eligible if c.costs() != (None, None)]
+    unscored_reason = ""
+    if len(eligible) > 1 and not priced:
+        catalog = catalog_state()
+        if catalog["state"] != "ok":
+            unscored_reason = (
+                "catalog unavailable: no candidate could be priced, so the order "
+                "below is alphabetical, not scored"
+            )
+            selection.pricing["catalog"] = catalog["state"]
+
     costs = [
         cost
         for cost in (
             estimate_cost(
                 c, profile,
                 charge=charge_for(c, median_pair),
-                reliability=_reliability_of(c, cfg),
+                reliability=effective_reliability(c, cfg),
             )
             for c in eligible
         )
@@ -2364,10 +2643,13 @@ def rank_candidates(
         selection.est_cost = estimate_cost(
             cand, profile,
             charge=charge_for(cand, median_pair),
-            reliability=_reliability_of(cand, cfg),
+            reliability=effective_reliability(cand, cfg),
         )
-        selection.reason = reason
-        selection.skip_reason = skip_reason
+        _note_reliability(selection, cand, cfg)
+        # An unscored order can never be reported as a scored verdict, whichever
+        # branch produced it (incumbent kept, hysteresis, strategy override).
+        selection.reason = unscored_reason or reason
+        selection.skip_reason = "catalog_unavailable" if unscored_reason else skip_reason
         selection.kept_current = True
         return selection
 
@@ -2396,12 +2678,12 @@ def rank_candidates(
         best_cost = estimate_cost(
             best, profile,
             charge=charge_for(best, median_pair),
-            reliability=_reliability_of(best, cfg),
+            reliability=effective_reliability(best, cfg),
         )
         inc_cost = estimate_cost(
             incumbent, profile,
             charge=charge_for(incumbent, median_pair),
-            reliability=_reliability_of(incumbent, cfg),
+            reliability=effective_reliability(incumbent, cfg),
         )
         downgrade = best_cost is not None and inc_cost is not None and best_cost < inc_cost
 
@@ -2445,15 +2727,31 @@ def rank_candidates(
     selection.est_cost = estimate_cost(
         best, profile,
         charge=charge_for(best, median_pair),
-        reliability=_reliability_of(best, cfg),
+        reliability=effective_reliability(best, cfg),
     )
-    selection.reason = (
+    selection.reason = unscored_reason or (
         f"selected over {len(eligible) - 1} other eligible model(s) for "
         f"{profile.complexity.label} task"
     )
-    selection.skip_reason = ""
+    selection.skip_reason = "catalog_unavailable" if unscored_reason else ""
     selection.kept_current = False
+    _note_reliability(selection, best, cfg)
     return selection
+
+
+def _note_reliability(
+    selection: "Selection", candidate: ModelCandidate, cfg: RoutingConfig
+) -> None:
+    """Record what the chosen model's rate and retry charge actually were.
+
+    ``Selection.decision()`` carries these to :func:`explain`, so a printed price is
+    always accompanied by the rate that produced it — the report half of Defect I.
+    """
+    rel = _reliability_of(candidate, cfg)
+    selection.reliability = rel
+    selection.expected_retries = expected_retry_fraction(
+        _DEFAULT_RELIABILITY if rel is None else rel
+    )
 
 
 def _record(
@@ -2468,6 +2766,10 @@ def _record(
     own_in, own_out = candidate.costs()
     charged = charge_for(candidate, median_pair)
     priced = own_in is not None or own_out is not None
+    raw_rel = _reliability_of(candidate, cfg)
+    # The same convention the score and the price used: silence is a declared 0.5, and
+    # the row says so (``"unmeasured"``) instead of hiding the rate behind a price.
+    effective = _DEFAULT_RELIABILITY if raw_rel is None else max(0.0, min(1.0, raw_rel))
     return CandidateReport(
         model=candidate.model,
         provider=candidate.provider,
@@ -2480,6 +2782,8 @@ def _record(
         charged_as="own" if priced else ("median" if charged else "unknown"),
         unknown_capabilities=unknown_required_capabilities(candidate, profile),
         excluded_reason=excluded_reason,
+        reliability=raw_rel,
+        expected_retries=expected_retry_fraction(effective),
     )
 
 
@@ -2524,8 +2828,17 @@ def explain(decision: Optional[Decision], profile: Optional[TaskProfile] = None)
         f"model: {decision.key}",
         f"complexity: {decision.complexity} | eligible: {decision.eligible_count} | score: {decision.score:.3f}",
         f"est. cost: {'unknown' if decision.est_cost is None else f'${decision.est_cost:.6f}'}",
-        f"reason: {decision.reason}",
     ]
+    if decision.expected_retries is not None:
+        # The price above includes the retry term; name the rate that produced it, so a
+        # price that doubles for an unmeasured model is never mistaken for a measurement.
+        rate = ("unmeasured (charged as 0.5)" if decision.reliability is None
+                else f"declared {decision.reliability:.2f}")
+        lines.append(
+            f"reliability: {rate} | expected retries: {decision.expected_retries:.2f} "
+            "(charge capped at 1.00)"
+        )
+    lines.append(f"reason: {decision.reason}")
     if decision.considered:
         top = ", ".join(f"{k}={s:.3f}" for k, s in decision.considered)
         lines.append(f"top candidates: {top}")
@@ -2544,6 +2857,37 @@ def explain(decision: Optional[Decision], profile: Optional[TaskProfile] = None)
 # Convenience: build candidates from the existing catalog
 # ---------------------------------------------------------------------------
 
+_CATALOG_UNAVAILABLE_WARNED = False
+
+
+def _warn_catalog_unavailable(detail: str) -> None:
+    """One WARNING per process — silence is what made the defect invisible."""
+    global _CATALOG_UNAVAILABLE_WARNED
+    if _CATALOG_UNAVAILABLE_WARNED:
+        return
+    _CATALOG_UNAVAILABLE_WARNED = True
+    logging.getLogger("hermes.model_router").warning(
+        "models.dev catalog unavailable (%s); candidates carry no metadata and "
+        "ranking cannot price them", detail,
+    )
+
+
+def catalog_state() -> dict[str, str]:
+    """``{"state", "detail"}`` for the models.dev catalog, read live.
+
+    ``state`` is ``"ok"`` (a registry is servable), ``"empty"`` (import works, no
+    registry data yet) or ``"unavailable"`` (the dependency failed and nothing is
+    cached).  ``get_model_info`` returns ``None`` in the last two cases alike, so
+    this is how the difference travels to a report.  ``agent.model_routing`` can
+    read the same answer straight from :func:`agent.models_dev.catalog_state`.
+    """
+    try:
+        from agent import models_dev
+        return models_dev.catalog_state()
+    except Exception as exc:  # pragma: no cover - the module itself is unimportable
+        return {"state": "unavailable", "detail": f"{type(exc).__name__}: {exc}"}
+
+
 def candidates_for(
     provider: str,
     models: Iterable[str],
@@ -2553,13 +2897,20 @@ def candidates_for(
     """Wrap model IDs in candidates using cached models.dev metadata.
 
     Never raises and never fetches per model beyond the catalog's own cache;
-    an unknown model simply carries ``info=None`` (UNKNOWN metadata).
+    an unknown model simply carries ``info=None`` (UNKNOWN metadata).  The
+    catalog's own state (missing dependency, empty cache, ok) is reported once,
+    here at the single import site, instead of collapsing into ``info=None``.
     """
     out: List[ModelCandidate] = []
     try:
         from agent import models_dev
-    except Exception:  # pragma: no cover - defensive
+    except Exception as exc:  # trimmed tree: no module at all
         models_dev = None  # type: ignore[assignment]
+        _warn_catalog_unavailable(f"{type(exc).__name__}: {exc}")
+    else:
+        state = models_dev.catalog_state()
+        if state["state"] == "unavailable":
+            _warn_catalog_unavailable(state["detail"])
 
     for model in models:
         model = str(model).strip()
@@ -2594,6 +2945,10 @@ def candidates_for(
 _ROUTER_TURN_ATTR = "_model_router_turn"
 _ROUTER_PIN_ATTR = "_model_routing_pinned"
 _ROUTER_LAST_ATTR = "_last_routing_decision"
+# Stamped on the agent when this engine produced the turn's decision. ``turn_context``
+# refuses to let the second engine re-decide a turn that already carries a stamp, so the
+# model that serves the turn is the one a named engine chose — not whichever ran last.
+_ROUTER_NAME = "model_router"
 
 _log = logging.getLogger("hermes.model_router")
 
@@ -3333,6 +3688,7 @@ def route_turn(
                 decision.key, decision.reason, decision.complexity,
             )
             setattr(agent, _ROUTER_LAST_ATTR, decision)
+            agent._routed_by = _ROUTER_NAME  # this engine owns the turn; turn_context skips the other
             return decision
 
         if decision.provider and decision.provider.strip().lower() != provider.strip().lower():
@@ -3361,6 +3717,7 @@ def route_turn(
                 decision.complexity, decision.provider,
             )
             setattr(agent, _ROUTER_LAST_ATTR, decision)
+            agent._routed_by = _ROUTER_NAME  # this engine owns the turn; turn_context skips the other
             return decision
 
         if not _call_switch_model(agent, decision):
@@ -3372,6 +3729,7 @@ def route_turn(
             current or "(unset)", decision.key, decision.reason, decision.complexity,
         )
         setattr(agent, _ROUTER_LAST_ATTR, decision)
+        agent._routed_by = _ROUTER_NAME  # this engine owns the turn; turn_context skips the other
         return decision
     except Exception as err:  # pragma: no cover - routing must never break a turn
         _log.warning("routing: disabled for this turn after error: %s", err)
@@ -3508,20 +3866,22 @@ def routing_report(
 
     Exactly the shared key set::
 
-        enabled, settings, candidate_source, request, pricing, selected,
+        enabled, settings, catalog, candidate_source, request, pricing, selected,
         selected_provider, reason, skip_reason, current, kept_current,
         eligible_count, candidates[]
 
-    Read-only and total: every failure inside selection becomes
-    ``skip_reason: "error"`` with the reason attached, so the CLI can still
-    exit 0 (only an unreadable config is a non-zero exit, and that is decided
-    by the caller).  A disabled section computes the hypothetical selection and
-    reports ``skip_reason: "disabled"``.
+    ``catalog`` is ``{"state", "detail"}`` for the models.dev registry — the one
+    fact ``get_model_info``'s ``None`` cannot carry.  Read-only and total: every
+    failure inside selection becomes ``skip_reason: "error"`` with the reason
+    attached, so the CLI can still exit 0 (only an unreadable config is a
+    non-zero exit, and that is decided by the caller).  A disabled section
+    computes the hypothetical selection and reports ``skip_reason: "disabled"``.
     """
     cfg = RoutingConfig.from_dict(
         config.get("smart_model_routing") if isinstance(config, dict) else None
     )
     enabled = is_enabled(config)
+    catalog = catalog_state()
 
     try:
         selection, _models = _preview_selection(
@@ -3581,6 +3941,7 @@ def routing_report(
     return {
         "enabled": enabled,
         "settings": cfg.settings(),
+        "catalog": catalog,
         "candidate_source": source,
         "request": {
             "tier": profile.complexity.label,

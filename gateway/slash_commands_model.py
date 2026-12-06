@@ -1157,12 +1157,20 @@ class GatewayModelCommandsMixin:
             return None  # Picker sent — adapter handles the response
         return t("gateway.fast.status", mode=status)
 
-    # --------------------------------------------------- /model-routing buttons
+    # ------------------------------------------ /model-routing buttons (LEGACY)
 
+    # DEAD CODE, kept deliberately: ``GatewayBusySessionMixin._handle_model_routing_command``
+    # (gateway/run_busy.py) is the live handler and wins the MRO because
+    # ``GatewaySlashCommandsMixin`` precedes ``GatewayBusySessionMixin`` in GatewayRunner's base
+    # list. This older, pool-less pair was shadowed by it without any error, warning or test;
+    # it is renamed ``_legacy`` so exactly one *reachable* handler exists and the winner can be
+    # pinned (tests/gateway/test_model_routing_dispatch.py). Do not re-add a plain
+    # ``_handle_model_routing_command`` here — that silently re-shadows the paged flow.
+    #
     # Entry-view actions. The callback payload stays the shared choice-picker form ``cp:<index>``
     # (4 bytes for <10 actions), so no action can approach Telegram's 64-byte callback cap and no
     # model name ever rides in a payload. Labels are the message text; the wire carries the index.
-    _ROUTING_ACTIONS = (
+    _ROUTING_ACTIONS_LEGACY = (
         ("enable", "Enable routing"),
         ("disable", "Disable routing"),
         ("change_models", "Change models"),
@@ -1170,9 +1178,9 @@ class GatewayModelCommandsMixin:
     )
 
     # Second step for enabling: a tap here is the only thing that writes ``enabled: true``.
-    _ROUTING_CONFIRM_ACTIONS = (("confirm", "Confirm enable", False), ("cancel", "Cancel", False))
+    _ROUTING_CONFIRM_ACTIONS_LEGACY = (("confirm", "Confirm enable", False), ("cancel", "Cancel", False))
 
-    def _routing_authorized(self, event: MessageEvent) -> bool:
+    def _routing_authorized_legacy(self, event: MessageEvent) -> bool:
         """The command's own gate, re-checked by every button callback (fail closed)."""
         try:
             return bool(self._is_user_authorized_for_source(event.source))
@@ -1180,7 +1188,7 @@ class GatewayModelCommandsMixin:
             return False
 
     @staticmethod
-    def _routing_snapshot() -> tuple:
+    def _routing_snapshot_legacy() -> tuple:
         """``(full_config, routing_block)`` read fresh: a tap can land long after the view."""
         from hermes_cli.config import get_config_path, read_user_config_raw
 
@@ -1189,15 +1197,15 @@ class GatewayModelCommandsMixin:
         return data, (raw if isinstance(raw, dict) else {})
 
     @staticmethod
-    def _routing_snapshot_checked() -> tuple:
+    def _routing_snapshot_checked_legacy() -> tuple:
         """``(data, block, error)`` for button callbacks — an unreadable config writes nothing."""
         try:
-            data, block = GatewayModelCommandsMixin._routing_snapshot()
+            data, block = GatewayModelCommandsMixin._routing_snapshot_legacy()
         except Exception as exc:
             return {}, {}, f"routing: config unreadable ({exc.__class__.__name__}: {exc})"
         return data, block, ""
 
-    def _routing_picker_adapter(self, event: MessageEvent):
+    def _routing_picker_adapter_legacy(self, event: MessageEvent):
         """The delivery adapter when its *type* exposes the /model picker's button API, else None."""
         try:
             adapter = self._delivery_adapter_for(event.source)
@@ -1207,9 +1215,9 @@ class GatewayModelCommandsMixin:
             return None
         return adapter
 
-    async def _send_routing_picker(self, event, chat_id, title, choices, on_selected) -> bool:
+    async def _send_routing_picker_legacy(self, event, chat_id, title, choices, on_selected) -> bool:
         """Send the routing view as inline buttons; False means "keep the text reply"."""
-        adapter = self._routing_picker_adapter(event)
+        adapter = self._routing_picker_adapter_legacy(event)
         if adapter is None:
             return False
         chat_id = chat_id if chat_id is not None else getattr(event.source, "chat_id", None)
@@ -1227,7 +1235,7 @@ class GatewayModelCommandsMixin:
             return False
 
     @staticmethod
-    def _routing_enable_now(data: dict) -> str:
+    def _routing_enable_now_legacy(data: dict) -> str:
         """Apply ``enabled: true`` through the shared writer and render what landed."""
         from hermes_cli.subcommands.model import _render_routing, _routing_report, write_routing_config
 
@@ -1237,7 +1245,7 @@ class GatewayModelCommandsMixin:
         return "Routing enabled.\n\n" + _render_routing(_routing_report(data, result["saved"]))
 
     @staticmethod
-    def _routing_disable_now(data: dict) -> str:
+    def _routing_disable_now_legacy(data: dict) -> str:
         """Apply ``enabled: false`` — the safe direction, so it needs no confirmation."""
         from hermes_cli.subcommands.model import _render_routing, _routing_report, write_routing_config
 
@@ -1247,24 +1255,29 @@ class GatewayModelCommandsMixin:
         return ("Routing disabled — single-model behaviour restored.\n\n"
                 + _render_routing(_routing_report(data, result["saved"])))
 
-    async def _send_routing_confirm_picker(self, event, chat_id, preview_text: str) -> bool:
+    async def _send_routing_confirm_picker_legacy(self, event, chat_id, preview_text: str) -> bool:
         """Enabling's second step: the preview *is* the message, the buttons only apply it."""
 
         async def _on_confirm(_chat_id: str, value: str) -> str:
-            if not self._routing_authorized(event):
+            if not self._routing_authorized_legacy(event):
                 return "routing: not authorized."
             if value != "confirm":
                 return "Cancelled — nothing changed."
-            data_now, _block, error = self._routing_snapshot_checked()
+            data_now, _block, error = self._routing_snapshot_checked_legacy()
             if error:
                 return error
-            return self._routing_enable_now(data_now)
+            return self._routing_enable_now_legacy(data_now)
 
-        return await self._send_routing_picker(
-            event, chat_id, preview_text, list(self._ROUTING_CONFIRM_ACTIONS), _on_confirm)
+        return await self._send_routing_picker_legacy(
+            event, chat_id, preview_text, list(self._ROUTING_CONFIRM_ACTIONS_LEGACY), _on_confirm)
 
-    async def _handle_model_routing_command(self, event: MessageEvent) -> Optional[str]:
-        """Handle ``/model-routing`` — view, enable, or disable smart model routing.
+    async def _handle_model_routing_command_legacy(self, event: MessageEvent) -> Optional[str]:
+        """LEGACY, unreachable: kept only as a reference copy (see the block comment above).
+
+        The live handler is ``GatewayBusySessionMixin._handle_model_routing_command``
+        (gateway/run_busy.py) — renamed so this one can never shadow it again.
+
+        Handle ``/model-routing`` — view, enable, or disable smart model routing.
 
         Stateless on purpose: enabling always needs an explicit confirmation *after* the preview,
         so no per-chat pending state can go stale or be answered by a different user. Typed
@@ -1278,7 +1291,7 @@ class GatewayModelCommandsMixin:
         # Config-changing command: fail closed. The dispatch path already drops unauthorized
         # senders, but this handler writes the user's config, so it re-checks rather than
         # trusting that the caller did.
-        if not self._routing_authorized(event):
+        if not self._routing_authorized_legacy(event):
             return "routing: not authorized."
 
         try:
@@ -1287,7 +1300,7 @@ class GatewayModelCommandsMixin:
             args = []
 
         try:
-            data, block = self._routing_snapshot()
+            data, block = self._routing_snapshot_legacy()
         except Exception as exc:
             return f"routing: config unreadable ({exc.__class__.__name__}: {exc})"
 
@@ -1295,23 +1308,23 @@ class GatewayModelCommandsMixin:
 
         async def _on_action(chat_id: str, value: str) -> str:
             """One tap per entry action. ``enable`` only opens the confirm step — it never writes."""
-            if not self._routing_authorized(event):
+            if not self._routing_authorized_legacy(event):
                 return "routing: not authorized."
             if value == "enable":
-                data_now, block_now, error = self._routing_snapshot_checked()
+                data_now, block_now, error = self._routing_snapshot_checked_legacy()
                 if error:
                     return error
                 preview_text = (
                     "Enabling routing changes the model on every turn.\n\n"
                     + _render_routing(_routing_report(data_now, {**block_now, "enabled": True})))
-                if await self._send_routing_confirm_picker(event, chat_id, preview_text + "\n\nApply?"):
+                if await self._send_routing_confirm_picker_legacy(event, chat_id, preview_text + "\n\nApply?"):
                     return "Preview sent above — confirm there to apply. Nothing has changed yet."
                 return preview_text + "\n\nReply `/model-routing on confirm` to apply."
             if value == "disable":
-                data_now, _block_now, error = self._routing_snapshot_checked()
+                data_now, _block_now, error = self._routing_snapshot_checked_legacy()
                 if error:
                     return error
-                return self._routing_disable_now(data_now)
+                return self._routing_disable_now_legacy(data_now)
             if value == "change_models":
                 return ("Routing chooses between the models in your config. Change the session model "
                         "with `/model`, the configured default with `hermes model`; per-route "
@@ -1320,10 +1333,10 @@ class GatewayModelCommandsMixin:
 
         if not args or args[0] == "status":
             enabled = bool(current["enabled"])
-            if await self._send_routing_picker(
+            if await self._send_routing_picker_legacy(
                     event, None, _render_routing(current) + "\n\nChoose an action:",
                     [(v, label, (v == "enable" and enabled) or (v == "disable" and not enabled))
-                     for v, label in self._ROUTING_ACTIONS],
+                     for v, label in self._ROUTING_ACTIONS_legacy],
                     _on_action):
                 return None
             return (_render_routing(current) + "\n\n"
@@ -1334,16 +1347,16 @@ class GatewayModelCommandsMixin:
 
         action = args[0]
         if action in ("off", "disable", "single"):
-            return self._routing_disable_now(data)
+            return self._routing_disable_now_legacy(data)
 
         if action in ("on", "enable"):
             preview = _routing_report(data, {**block, "enabled": True})
             if "confirm" not in args[1:]:
                 preview_text = ("Enabling routing changes the model on every turn.\n\n"
                                 + _render_routing(preview))
-                if await self._send_routing_confirm_picker(event, None, preview_text + "\n\nApply?"):
+                if await self._send_routing_confirm_picker_legacy(event, None, preview_text + "\n\nApply?"):
                     return None
                 return preview_text + "\n\nReply `/model-routing on confirm` to apply."
-            return self._routing_enable_now(data)
+            return self._routing_enable_now_legacy(data)
 
         return "Unknown option. Use `/model-routing [status|on [confirm]|off]`."

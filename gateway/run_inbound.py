@@ -1124,7 +1124,10 @@ class GatewayInboundMixin(
         from gateway.run import _check_unavailable_skill
         from hermes_cli.commands import GATEWAY_KNOWN_COMMANDS
         # Known: no unavailable-skill hint (a cold scan). Re-normalized: an alias target can leave the def stale.
-        if command.replace("_", "-") in GATEWAY_KNOWN_COMMANDS:
+        # Lowercased so a case-preserving adapter's ``/MODEL-ROUTING`` still reaches its handler
+        # instead of the unknown-command notice. Only the membership test is case-folded; a genuinely
+        # unknown command's notice still echoes it exactly as typed.
+        if command.replace("_", "-").lower() in GATEWAY_KNOWN_COMMANDS:
             return None
         # Known-but-disabled or uninstalled skill → actionable guidance.
         _unavail_msg = _check_unavailable_skill(command)

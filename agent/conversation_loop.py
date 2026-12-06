@@ -1704,6 +1704,14 @@ def _run_conversation_turn(
     # this turn.  With ``smart_model_routing.enabled`` false (the default) this
     # is one cached config read plus a dict lookup and returns; a single-model
     # config returns after one list build.  See ``agent/model_router.route_turn``.
+    #
+    # TWO engines can route a turn: ``route_turn`` here and
+    # ``agent.model_routing.maybe_apply_model_routing`` inside
+    # ``build_turn_context``.  They do not share a scoring model, so the last
+    # writer used to silently overwrite the first.  The stamp is reset here and
+    # set by whichever engine decides; the secondary hook refuses to re-decide
+    # (agent/turn_context.py:apply_secondary_model_routing).
+    agent._routed_by = ""
     if getattr(agent, "api_mode", "") != "codex_app_server":
         try:
             from agent.model_router import message_text_and_attachments, route_turn

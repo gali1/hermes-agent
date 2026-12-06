@@ -491,3 +491,150 @@ def test_preview_is_read_only(home, two_models):
     before = _read(home)
     mr.routing_preview("anything")
     assert _read(home) == before
+
+
+# ---------------------------------------------------------------------------
+# Defect J — ONE weights schema, enforced by both validators and both writers
+# ---------------------------------------------------------------------------
+
+_ACCEPTED_WEIGHTS = [
+    {"cost": 1.0},
+    {"capability": 0.10, "cost": 0.55, "reliability": 0.05, "context": 0.25,
+     "continuity": 0.05},
+    {"cost": 0.0, "capability": 2.0},          # zero and ratio values are fine
+    {"cost": "0.5"},                            # numeric strings parse
+]
+_REJECTED_WEIGHTS = [
+    {"vibes": 1.0},
+    {"cost": -1.0},
+    {"cost": 0.0},
+    {"cost": "lots"},
+    ("cost", 1.0),        # not a mapping at all
+]
+
+
+@pytest.mark.parametrize("weights", _ACCEPTED_WEIGHTS)
+def test_both_validators_accept_the_same_weights_shapes(weights):
+    block = {"strategy": "quality", "weights": weights}
+    assert mr.validate_routing(block) == []
+    assert mr.validate_routing_weights(block) == []
+
+
+@pytest.mark.parametrize("weights", _REJECTED_WEIGHTS)
+def test_both_validators_reject_the_same_weights_shapes(weights):
+    block = {"strategy": "cost", "weights": weights}
+    assert mr.validate_routing(block)
+    assert mr.validate_routing_weights(block)
+    # the wizard's schema and the flag's schema name the same key
+    assert any(
+        "weights" in problem for problem in mr.validate_routing_weights(block)
+    )
+
+
+def test_the_shared_writer_rejects_a_weights_table_the_wizard_rejects(home):
+    """`configure --weights vibes=1` used to write what `validate_routing` refuses."""
+    from hermes_cli.subcommands.model import write_routing_config
+
+    result = write_routing_config({"weights": {"vibes": 1.0}})
+    assert result["ok"] is False
+    assert any("vibes" in problem for problem in result["problems"])
+    assert _read(home) == _CONFIG, "a rejected block must leave config.yaml untouched"
+
+
+def test_the_shared_writer_accepts_a_canonical_weights_table(home):
+    from hermes_cli.subcommands.model import write_routing_config
+
+    result = write_routing_config({"strategy": "quality", "weights": {"cost": 1.0}})
+    assert result["ok"] is True, result["problems"]
+    assert result["saved"]["weights"] == {"cost": 1.0}
+
+
+# ---------------------------------------------------------------------------
+# §17 — a declaration that cannot bite is reported, never silently dropped
+# ---------------------------------------------------------------------------
+
+
+def test_a_bare_rate_that_spans_providers_is_reported_with_the_providers():
+    block = {
+        "models": [{"name": "glm", "provider": "p1"}, {"name": "glm", "provider": "p2"}],
+        "reliability": {"glm": 0.2},
+    }
+    warnings = mr.reliability_declaration_warnings(block)
+    assert any("bare name" in w and "p1" in w and "p2" in w for w in warnings), warnings
+    assert any("glm" in w for w in warnings)
+
+
+def test_a_qualified_rate_is_not_ambiguous():
+    block = {
+        "models": [{"name": "glm", "provider": "p1"}, {"name": "glm", "provider": "p2"}],
+        "reliability": {"p1/glm": 0.2},
+    }
+    assert mr.reliability_declaration_warnings(block) == []
+
+
+def test_a_rate_outside_the_pool_is_reported_with_the_model_name():
+    block = {"models": ["model-a", "model-b"], "reliability": {"ghost-model": 0.9}}
+    warnings = mr.reliability_declaration_warnings(block)
+    assert any("ghost-model" in w and "not in the routing pool" in w for w in warnings)
+
+
+def test_a_rate_for_an_excluded_model_is_reported():
+    block = {"models": ["model-a"], "exclude": ["model-a"],
+             "reliability": {"model-a": 0.1}}
+    warnings = mr.reliability_declaration_warnings(block)
+    assert any("model-a" in w and "exclude" in w for w in warnings)
+
+
+def test_a_rate_for_a_catalog_deprecated_model_is_reported(monkeypatch):
+    from types import SimpleNamespace
+
+    from agent import models_dev
+
+    monkeypatch.setattr(
+        models_dev, "get_model_info",
+        lambda provider, name, **kw: SimpleNamespace(status="deprecated"),
+    )
+    block = {"models": ["old-model"], "reliability": {"old-model": 0.1}}
+    warnings = mr.reliability_declaration_warnings(block, provider="prov")
+    assert any("old-model" in w and "deprecated" in w for w in warnings)
+
+
+def test_a_declaration_is_never_silently_dropped():
+    """Even an unreadable-in-practice rate is carried in the settings block."""
+    settings = mr.routing_settings(
+        {"smart_model_routing": {"reliability": {"ghost-model": 0.9}}})
+    assert settings["reliability"] == {"ghost-model": 0.9}
+    assert mr.RoutingConfig.from_dict(
+        {"reliability": {"ghost-model": 0.9}}).settings()["reliability"] == {
+            "ghost-model": 0.9}
+
+
+def test_status_prints_the_declared_map_or_says_none(home, capsys, monkeypatch):
+    # `hermes_cli.main` imports `hermes_bootstrap` first, whose import activates the host's
+    # PM dependencies and reads the REAL home's manifest.json.  The printer under test needs
+    # nothing from it, so stub the module out instead of touching the live install.
+    import sys
+    import types
+
+    monkeypatch.setitem(sys.modules, "hermes_bootstrap", types.ModuleType("hermes_bootstrap"))
+    from hermes_cli import main
+
+    main._print_routing_status({
+        "model": {"provider": "prov"},
+        "smart_model_routing": {
+            "enabled": True,
+            "models": ["model-a", "model-b"],
+            "reliability": {"model-a": 0.9, "ghost-model": 0.5},
+        },
+    })
+    out = capsys.readouterr().out
+    assert "declared reliability:" in out
+    assert "model-a=0.9" in out
+    # the inert declaration is named, not dropped
+    assert "ghost-model" in out and "not in the routing pool" in out
+
+    main._print_routing_status({
+        "model": {"provider": "prov"},
+        "smart_model_routing": {"enabled": False},
+    })
+    assert "declared reliability:     (none)" in capsys.readouterr().out

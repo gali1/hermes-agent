@@ -16,7 +16,15 @@ def unknown_command_lines(typed: str, known: Iterable[str]) -> tuple[str, str]:
     before this, so only fuzzy matches are considered here.
     """
     base = typed.split()[0] if typed.split() else typed
-    close = difflib.get_close_matches(base, list(known), n=1, cutoff=0.6)
+    names = list(known)
+    # The token the user typed is itself in ``known`` whenever a registered command has no handler
+    # on this surface (``/model-routing`` before the CLI grew one), so difflib returned it as the
+    # closest match and the "Did you mean" line suggested exactly what was just rejected. A token
+    # that IS registered did not arrive here by being mistyped — its nearest neighbour is a prefix
+    # of its own name (``/model-routing`` -> ``/model``), not a correction — so offer no guess and
+    # let the missing handler be the message. This fixes every handler-less declaration at once.
+    candidates = [] if base in names else [c for c in names if c != base]
+    close = difflib.get_close_matches(base, candidates, n=1, cutoff=0.6) if candidates else []
     hint = " " + t("cli.command.did_you_mean_one", suggestion=close[0]) if close else ""
     return (t("cli.command.unknown_nothing_sent", command=base, hint=hint), t("cli.command.type_help"))
 

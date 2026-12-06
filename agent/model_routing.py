@@ -140,6 +140,11 @@ SKIP_ERROR = "error"                              # routing raised and the curre
 # would be describing the wrong cause.
 SKIP_MOA_ACTIVE = "moa_active"
 
+#: Stamped on ``agent._routed_by`` when this engine makes the turn's routing decision.
+#: Engine 1 stamps "model_router"; the turn-context hook refuses to re-decide a stamped
+#: turn, so the stamp is the single record of which engine the applied model came from.
+ROUTED_BY_ENGINE = "model_routing"
+
 
 
 @dataclass(frozen=True)
@@ -821,14 +826,50 @@ def _tri_flag(entry: Dict[str, Any], key: str) -> Optional[bool]:
     return bool(entry[key])
 
 
+def catalog_state() -> dict[str, str]:
+    """``{"state": ..., "detail": ...}`` for the models.dev catalog; never raises.
+
+    ``get_model_info`` returns ``None`` for an unknown provider, an unknown model and an
+    unloadable catalog alike, so a report built only from it cannot say whether ranking was
+    blind or a model was genuinely unlisted.  The state travels separately (models.dev
+    exposes ``catalog_status``/``catalog_detail``); fail-open to ``unavailable`` when even
+    that cannot answer, because routing must never break a turn.
+    """
+    try:
+        from agent import models_dev
+        state = str(models_dev.catalog_status() or "").strip() or "unknown"
+        detail = str(models_dev.catalog_detail() or "")
+        return {"state": state, "detail": detail}
+    except Exception as exc:  # pragma: no cover - catalog optional in trimmed trees
+        return {"state": "unavailable", "detail": f"{type(exc).__name__}: {exc}"}
+
+
+#: Last catalog state observed by a lookup, so a caller that already paid for the read can
+#: report it without a second one.  A plain dict (not a dataclass) because tests patch it.
+_CATALOG_STATE: dict[str, str] = {"state": "unknown", "detail": "catalog not consulted yet"}
+
+
 def _catalog_info(provider: str, name: str) -> Any:
-    """Cache-only catalog metadata for one model; ``None`` when the catalog is silent."""
+    """Cache-only catalog metadata for one model; ``None`` when the catalog is silent.
+
+    Also records ``catalog_state()`` on every lookup: a dead catalog and a model the catalog
+    does not list both return ``None`` here, and the recorded state is what lets a report say
+    which of the two happened.
+    """
     if not provider or not name:
         return None
     try:
         from agent import models_dev
-        return models_dev.get_model_info(provider, name, allow_network=False)
+        info = models_dev.get_model_info(provider, name, allow_network=False)
+        # Recorded after the lookup so a cold process pays one catalog load, not one per
+        # model.  `get_model_info` returns None for "no such model" and "no catalog" alike.
+        _CATALOG_STATE.clear()
+        _CATALOG_STATE.update(catalog_state())
+        return info
     except Exception:  # pragma: no cover - catalog optional in trimmed trees
+        _CATALOG_STATE.clear()
+        _CATALOG_STATE.update({"state": "unavailable",
+                               "detail": "agent.models_dev unavailable"})
         logger.debug("model routing: catalog lookup failed for %s/%s", provider, name,
                      exc_info=True)
         return None
@@ -1028,6 +1069,14 @@ def moa_active(agent: Any) -> bool:
     return False
 
 
+def _stamp_routed_by(agent: Any) -> None:
+    """Record that this engine produced the turn's routing decision; never raises."""
+    try:
+        agent._routed_by = ROUTED_BY_ENGINE
+    except Exception:  # pragma: no cover - defensive
+        pass
+
+
 def maybe_apply_model_routing(agent: Any, text: Any, *,
                               needs_tools: bool = False) -> Optional[RoutingDecision]:
     """Apply routing for one turn when enabled. Returns the decision, or None if inert.
@@ -1109,14 +1158,19 @@ def maybe_apply_model_routing(agent: Any, text: Any, *,
             and (not current_provider or not decision.provider
                  or decision.provider == current_provider))
         if not decision.model or same_identity:
+            # A keep is still this engine's decision for the turn; a skip or an exception is
+            # not, and must leave the stamp clear so a failure cannot look like a decision.
+            _stamp_routed_by(agent)
             if decision.skip_reason:
-                logger.debug("model routing: keeping %s (%s)", getattr(agent, "model", None),
-                             decision.skip_reason)
+                logger.debug("model routing [engine=%s]: keeping %s (%s)", ROUTED_BY_ENGINE,
+                             getattr(agent, "model", None), decision.skip_reason)
             return decision
         from agent.agent_runtime_helpers import switch_model
         previous = getattr(agent, "model", None)
         switch_model(agent, decision.model, decision.provider or agent.provider)
-        logger.info("model routing: %s -> %s (%s)", previous, decision.model, decision.reason)
+        _stamp_routed_by(agent)
+        logger.info("model routing [engine=%s]: %s -> %s (%s)", ROUTED_BY_ENGINE, previous,
+                    decision.model, decision.reason)
         return decision
     except Exception:
         logger.warning("model routing failed; keeping the current model", exc_info=True)
@@ -1230,6 +1284,10 @@ def explain_routing(
             "allow_tool_fallback": st.allow_tool_fallback,
         },
         "candidate_source": source,
+        # Whether the metadata layer could answer at all.  With a dead catalog every
+        # candidate scores identically and the order becomes alphabetical (Defect K);
+        # `hermes model routing explain` renders this row, so the state is never silent.
+        "catalog": catalog_state(),
         # True when §7.7 widened the pool past a preferred list that held no tool-capable model.
         "widened_for_tools": widened,
         "request": {

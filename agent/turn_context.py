@@ -1242,6 +1242,31 @@ def _persist_turn_start(
     )
 
 
+def apply_secondary_model_routing(agent: Any, original_user_message: Any) -> None:
+    """Engine 2's per-turn hook: never re-decide a turn another engine already routed.
+
+    ``agent/conversation_loop._run_conversation_turn`` resets ``agent._routed_by`` at the
+    start of each turn and engine 1 (``agent.model_router.route_turn``) stamps it when it
+    returns a decision.  Two engines scoring the same turn do not share a scoring model
+    (engine 1 reads ``reliability``/``switch_on_cost``/``mid_session``; this one cannot), so
+    the last writer silently overrode the first.  The stamp makes the winner explicit: one
+    routing decision per turn, and the log names the engine that made it.
+
+    A failed engine 1 leaves the stamp empty, so this engine still runs — a crash in one
+    engine must never leave routing dead.  Never raises.
+    """
+    try:
+        routed_by = _str_attr(agent, "_routed_by")
+        if routed_by:
+            logger.info("routing: turn already routed by %s; secondary engine skipped",
+                        routed_by)
+            return
+        from agent.model_routing import maybe_apply_model_routing
+        maybe_apply_model_routing(agent, original_user_message)
+    except Exception:  # pragma: no cover - routing must never break a turn
+        logger.debug("model routing hook failed", exc_info=True)
+
+
 def build_turn_context(
     agent, user_message: Any, system_message: Optional[str],
     conversation_history: Optional[list[dict[str, Any]]], task_id: Optional[str], stream_callback,
@@ -1355,14 +1380,10 @@ def build_turn_context(
 
     # Preserve the original user message (no nudge injection).
     original_user_message = persist_user_message if persist_user_message is not None else user_message
-    # Opt-in dynamic model selection (smart_model_routing.enabled). Runs once per turn, before
-    # any request is assembled, so a switch can never land mid-stream. Returns immediately
-    # when the setting is absent or false — the disabled path touches nothing.
-    try:
-        from agent.model_routing import maybe_apply_model_routing
-        maybe_apply_model_routing(agent, original_user_message)
-    except Exception:  # pragma: no cover - routing must never break a turn
-        logger.debug("model routing hook failed", exc_info=True)
+    # Opt-in dynamic model selection (smart_model_routing.enabled). Two engines can score this
+    # turn (engine 1 in the loop above, engine 2 here); the loop resets the stamp and the
+    # helper refuses to re-decide a turn engine 1 already routed, so exactly one decides.
+    apply_secondary_model_routing(agent, original_user_message)
     should_review_memory = _tick_memory_nudge(agent)
     _emit_reaction(agent, original_user_message, persist_user_display_kind)
 

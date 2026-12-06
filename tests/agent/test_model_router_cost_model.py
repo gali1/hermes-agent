@@ -60,7 +60,14 @@ def _profile(**kw):
 
 
 def _bd(candidate, profile, **kw):
-    """A non-``None`` breakdown (the assertion doubles as the unpriced check)."""
+    """A non-``None`` breakdown (the assertion doubles as the unpriced check).
+
+    Every term test declares a perfect rate unless it says otherwise: the retry term is
+    its own subject (see "Retries" below), and an *undeclared* rate is now charged as a
+    declared 0.5 — one expected retry — so a term test that stayed silent would be
+    asserting against the retry convention instead of the term it names.
+    """
+    kw.setdefault("reliability", 1.0)
     breakdown = mr.estimate_cost_breakdown(candidate, profile, **kw)
     assert breakdown is not None
     return breakdown
@@ -71,14 +78,31 @@ def _bd(candidate, profile, **kw):
 # ---------------------------------------------------------------------------
 
 
-def test_legacy_two_term_total_is_unchanged():
+def test_legacy_two_term_total_is_unchanged_for_a_declared_perfect_rate():
     p = _profile(est_input_tokens=1_000_000, est_output_tokens=1_000_000)
     c = _cand("m", cost_in=3.0, cost_out=15.0)
-    assert mr.estimate_cost(c, p) == pytest.approx(18.0)
+    assert mr.estimate_cost(c, p, reliability=1.0) == pytest.approx(18.0)
     b = _bd(c, p)
     assert b["total"] == pytest.approx(18.0)
     assert b["cached_input"] == b["reasoning"] == b["modality"] == b["retries"] == 0.0
     assert b["policy"].startswith("reasoning_at_output_rate")
+
+
+def test_an_undeclared_rate_is_priced_as_a_declared_half():
+    """One convention (contract C4 + C4a): silence costs what declaring 0.5 costs.
+
+    The price term used to treat "nobody characterised this model" as "it never
+    fails" while the score term charged it a 0.5 — so an honest 0.8 declaration was the
+    only model penalised (Defect I).
+    """
+    p = _profile(est_input_tokens=1_000_000, est_output_tokens=1_000_000)
+    c = _cand("m", cost_in=3.0, cost_out=15.0)
+    silent = mr.estimate_cost_breakdown(c, p)
+    declared = mr.estimate_cost_breakdown(c, p, reliability=0.5)
+    assert silent is not None and declared is not None
+    assert silent["expected_retries"] == declared["expected_retries"] == 1.0
+    assert silent["total"] == declared["total"] == pytest.approx(36.0)
+    assert silent["expected_retries_raw"] == declared["expected_retries_raw"] == 1.0
 
 
 def test_breakdown_terms_sum_to_the_total():
@@ -203,17 +227,83 @@ def test_retry_term_uses_the_declared_reliability():
     assert b["total"] == pytest.approx(20.0)
 
 
-def test_unknown_or_perfect_reliability_adds_no_retry_cost():
+def test_unknown_reliability_is_charged_as_a_declared_half():
+    """The defect this replaces: undeclared used to be priced as if it never failed.
+
+    ``expected_retry_fraction(None)`` is 1.0 (one retry, a coin flip), the same as a
+    declared 0.5 — so silence cannot undercut an honest declaration (Defect I).
+    """
     p = _profile(est_input_tokens=1_000_000)
     c = _cand("m", cost_in=10.0, cost_out=0.0)
-    for value in (None, 1.0, 1.5):
+    assert mr.expected_retry_fraction(None) == 1.0
+    b = _bd(c, p, reliability=None)
+    assert b["expected_retries"] == 1.0
+    assert b["retries"] == pytest.approx(10.0)
+    assert b["total"] == pytest.approx(20.0)
+
+
+def test_a_perfect_rate_adds_no_retry_cost_and_above_one_is_a_perfect_rate():
+    p = _profile(est_input_tokens=1_000_000)
+    c = _cand("m", cost_in=10.0, cost_out=0.0)
+    for value in (1.0, 1.5):
         b = _bd(c, p, reliability=value)
         assert b["retries"] == 0.0
+        assert b["expected_retries"] == 0.0
 
 
-def test_retry_fraction_is_capped():
+def test_an_honest_declaration_is_cheaper_than_silence():
+    """Declaring 0.8 buys 0.25 retries where silence pays 1.0 — the incentive is
+    measurement, not omission."""
+    p = _profile(est_input_tokens=1_000_000)
+    c = _cand("m", cost_in=10.0, cost_out=0.0)
+    declared = _bd(c, p, reliability=0.8)
+    silent = _bd(c, p, reliability=None)
+    assert declared["expected_retries"] == pytest.approx(0.25)
+    assert declared["total"] == pytest.approx(12.5)
+    assert declared["total"] < silent["total"] == pytest.approx(20.0)
+
+
+def test_retry_fraction_is_capped_but_the_raw_value_is_reported():
+    """The 1.0 clamp is a ranking decision, never presented as a measurement."""
     assert mr.expected_retry_fraction(0.0) == mr._MAX_RETRY_FRACTION
     assert mr.expected_retry_fraction(-1.0) == mr._MAX_RETRY_FRACTION
+    assert mr.expected_retry_fraction(0.05) == mr._MAX_RETRY_FRACTION
+    # 0.5 and 0.05 are indistinguishable in the charge (both clamp to 2x) ...
+    assert mr.expected_retry_fraction(0.5) == mr.expected_retry_fraction(0.05)
+    # ... but the raw expectation tells them apart: 19.0 vs 1.0.
+    assert mr._retry_fraction_raw(0.05) == pytest.approx(19.0)
+    assert mr._retry_fraction_raw(0.5) == pytest.approx(1.0)
+    assert mr._retry_fraction_raw(0.0) is None  # unbounded, and JSON has no infinity
+    p = _profile(est_input_tokens=1_000_000)
+    b = _bd(_cand("m", cost_in=10.0, cost_out=0.0), p, reliability=0.05)
+    assert b["expected_retries"] == 1.0
+    assert b["expected_retries_raw"] == pytest.approx(19.0)
+    assert "capped" in b["policy"]
+
+
+def test_declaring_0_8_outranks_an_otherwise_identical_undeclared_model():
+    """The inversion that made ``--reliability`` pointless, gone.
+
+    Before the convention change the declarer lost the ranking: her price rose 25% and
+    the silent rival was priced as infallible.  Same metadata, same prices, one
+    declaration: the declared model must win.
+    """
+    profile = mr.classify_request("hello")
+    cfg = mr.RoutingConfig.from_dict({"reliability": {"test/alice": 0.8}})
+    alice = _cand("alice")
+    bob = _cand("bob")
+    selection = mr.rank_candidates(profile, [alice, bob], cfg)
+    scores = {r.model: r.score for r in selection.records}
+    assert selection.model == "alice"
+    alice_score, bob_score = scores["alice"], scores["bob"]
+    assert alice_score is not None and bob_score is not None
+    assert alice_score > bob_score
+    # and the report says which rate produced which price
+    rows = {r.model: r.as_dict() for r in selection.records}
+    assert rows["alice"]["reliability"] == pytest.approx(0.8)
+    assert rows["bob"]["reliability"] == "unmeasured"
+    assert rows["alice"]["expected_retries"] == pytest.approx(0.25)
+    assert rows["bob"]["expected_retries"] == pytest.approx(1.0)
 
 
 # ---------------------------------------------------------------------------
@@ -279,7 +369,7 @@ def test_cache_discount_survives_the_ranking_charge_path():
 
 
 def test_report_pricing_uses_the_same_retry_term_as_ranking():
-    cfg = mr.RoutingConfig(reliability={"test/flaky": 0.5})
+    cfg = mr.RoutingConfig(reliability={"test/flaky": 0.5, "test/steady": 1.0})
     p = _profile(est_input_tokens=1_000_000)
     flaky = _cand("flaky", cost_in=10.0, cost_out=0.0)
     steady = _cand("steady", cost_in=10.0, cost_out=0.0)
@@ -287,6 +377,7 @@ def test_report_pricing_uses_the_same_retry_term_as_ranking():
     own = mr.estimate_cost(flaky, p, reliability=0.5)
     assert selection.pricing["cheapest_eligible"] is not None
     # The flaky model's retry term makes it dearer than the steady one, and the
-    # report agrees with the ranking path's own number.
+    # report agrees with the ranking path's own number.  (Silence would NOT be
+    # cheaper any more: an undeclared rate is charged as a declared 0.5.)
     assert own == pytest.approx(20.0)
     assert selection.pricing["cheapest_eligible"] == pytest.approx(10.0)

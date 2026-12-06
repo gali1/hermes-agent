@@ -8,6 +8,7 @@ disabled config is a strict no-op.
 from __future__ import annotations
 
 import statistics
+from unittest.mock import MagicMock
 
 import pytest
 
@@ -19,6 +20,13 @@ from agent.model_routing import (
     _exclusion_reason, explain_routing, is_eligible, maybe_apply_model_routing,
     options_from_config, parse_settings, rank_candidates, score_model, select_model,
 )
+
+# Eager, before any test body runs: the turn prologue imports these lazily in production,
+# and a first import inside a test can be caught by tests/home_io_guard when this worktree
+# is nested under a live HERMES_HOME (it reads manifest.json).  Owning the import here keeps
+# the test about routing, not about import order.
+import agent.conversation_loop as conversation_loop
+from agent import turn_context
 
 CHEAP_WEAK = ModelOption(name="cheap", cost_in=0.1, cost_out=0.2, tier_rank=0)
 STRONG = ModelOption(name="strong", cost_in=5.0, cost_out=15.0, tier_rank=5)
@@ -305,6 +313,7 @@ class _Agent:
         self.provider = provider
         self.requested_provider = provider
         self.switched = None
+        self._routed_by = ""
 
 
 class TestMaybeApply:
@@ -1014,3 +1023,154 @@ class TestToolFallback:
         assert report["selected"] == "tool-cheap"
         assert report["settings"]["allow_tool_fallback"] is True
         assert "tool-cheap" in {c["model"] for c in report["candidates"]}
+
+
+class _StopTurn(Exception):
+    """Sentinel: the turn prologue reached the point where build_turn_context runs."""
+
+
+class TestSingleRoutingEngine:
+    """Defect G: two engines must not decide the same turn; the winner is recorded.
+
+    Engine 1 is ``agent.model_router.route_turn`` in the loop; engine 2 is
+    ``agent.model_routing.maybe_apply_model_routing`` inside ``build_turn_context``.
+    They score with different knobs, so letting both run meant the second silently
+    overrode the first.  The loop resets ``agent._routed_by`` per turn and the
+    turn-context hook skips when it is already set.
+    """
+
+    @staticmethod
+    def _agent():
+        agent = MagicMock()
+        agent.model = "default"
+        agent.provider = "test-provider"
+        agent.api_mode = "chat_completions"
+        return agent
+
+    @staticmethod
+    def _drive(monkeypatch):
+        """Run the real loop prologue and the real turn-context hook, then stop."""
+        def _ctx(agent_obj, message, *_a, **_k):
+            turn_context.apply_secondary_model_routing(agent_obj, message)
+            raise _StopTurn
+
+        monkeypatch.setattr(conversation_loop, "build_turn_context", _ctx)
+
+    def test_engine_one_routing_is_not_redecided_by_engine_two(self, monkeypatch, caplog):
+        import agent.model_router as model_router
+
+        decisions = []
+
+        def engine_one(agent, *_a, **_k):
+            decisions.append("model_router")
+            agent.model = "big"
+            agent._routed_by = "model_router"
+
+        def engine_two(agent, *_a, **_k):
+            decisions.append("model_routing")
+            agent.model = "cheap"
+            agent._routed_by = "model_routing"
+
+        monkeypatch.setattr(model_router, "route_turn", engine_one)
+        monkeypatch.setattr("agent.model_routing.maybe_apply_model_routing", engine_two)
+        self._drive(monkeypatch)
+
+        agent = self._agent()
+        with caplog.at_level("INFO", logger="agent.turn_context"):
+            with pytest.raises(_StopTurn):
+                conversation_loop._run_conversation_turn(agent, "hello")
+
+        # Exactly one engine decided, and it is the one whose model is applied.
+        assert decisions == ["model_router"]
+        assert agent.model == "big"
+        assert agent._routed_by == "model_router"
+        assert "already routed by model_router" in caplog.text
+
+    def test_engine_two_still_runs_when_engine_one_fails(self, monkeypatch):
+        """A crash in engine 1 must not leave routing dead.
+
+        The stamp is reset at the start of the turn, so a leftover value from the
+        previous turn cannot mask engine 1's failure either.
+        """
+        import agent.model_router as model_router
+
+        seen = []
+
+        def engine_one(*_a, **_k):
+            raise RuntimeError("engine 1 exploded")
+
+        def engine_two(agent, *_a, **_k):
+            seen.append("model_routing")
+            agent.model = "cheap"
+            agent._routed_by = "model_routing"
+
+        monkeypatch.setattr(model_router, "route_turn", engine_one)
+        monkeypatch.setattr("agent.model_routing.maybe_apply_model_routing", engine_two)
+        self._drive(monkeypatch)
+
+        agent = self._agent()
+        agent._routed_by = "model_router"  # the previous turn's winner
+        with pytest.raises(_StopTurn):
+            conversation_loop._run_conversation_turn(agent, "hello")
+
+        assert seen == ["model_routing"]
+        assert agent.model == "cheap"
+        assert agent._routed_by == "model_routing"
+
+    def test_engine_two_records_itself_when_it_decides(self, monkeypatch):
+        """The production hook stamps the engine name, not only the test doubles."""
+        switched = []
+        monkeypatch.setattr("agent.agent_runtime_helpers.switch_model",
+                            lambda a, m, p: switched.append(m))
+        agent = _Agent({"smart_model_routing": {"enabled": True, "preferred_models_only": False,
+                                              "models": [
+            {"name": "cheap", "cost_in": 0.1, "cost_out": 0.2, "tier_rank": 3}]}},
+            model="strong", provider="p")
+
+        maybe_apply_model_routing(agent, "hello")
+
+        assert switched == ["cheap"]
+        assert agent._routed_by == model_routing.ROUTED_BY_ENGINE == "model_routing"
+
+
+class TestCatalogStateReport:
+    """Defect K follow-up: a dead catalog must be nameable, not merely silent."""
+
+    CFG = {"enabled": True, "models": [
+        {"name": "m", "provider": "p", "cost_in": 1.0, "cost_out": 2.0}]}
+
+    def test_explain_routing_carries_the_catalog_state(self, monkeypatch):
+        from agent import models_dev
+        monkeypatch.setattr(models_dev, "catalog_status", lambda: "unavailable")
+        monkeypatch.setattr(models_dev, "catalog_detail",
+                            lambda: "ImportError: No module named 'requests'")
+
+        report = explain_routing(self.CFG, "hello", provider="p")
+
+        assert report["catalog"] == {
+            "state": "unavailable",
+            "detail": "ImportError: No module named 'requests'",
+        }
+
+    def test_catalog_info_records_what_it_read(self, monkeypatch):
+        from agent import models_dev
+        monkeypatch.setattr(models_dev, "catalog_status", lambda: "empty")
+        monkeypatch.setattr(models_dev, "catalog_detail",
+                            lambda: "no models.dev cache on disk")
+        monkeypatch.setattr(models_dev, "get_model_info", lambda *a, **k: None)
+
+        assert model_routing._catalog_info("p", "m") is None
+        assert model_routing._CATALOG_STATE == {
+            "state": "empty", "detail": "no models.dev cache on disk"}
+
+    def test_catalog_state_is_fail_open(self, monkeypatch):
+        from agent import models_dev
+
+        def _boom():
+            raise RuntimeError("registry broken")
+
+        monkeypatch.setattr(models_dev, "catalog_status", _boom)
+        state = model_routing.catalog_state()
+        assert state["state"] == "unavailable"
+        assert "registry broken" in state["detail"]
+

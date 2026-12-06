@@ -2159,6 +2159,49 @@ display:
   skin: default
 
 # =============================================================================
+# Smart model routing — per-turn dynamic model selection
+# =============================================================================
+# Opt-in. An absent block is the OFF state; `hermes model routing` (or
+# `/model-routing`) is the supported way to edit it, and every surface validates
+# through the same schema.
+#
+# smart_model_routing:
+#   enabled: true
+#   strategy: automatic            # automatic | cost | quality | tool_calls_only
+#   stability_threshold: 0.15      # a rival must beat the incumbent by MORE than this
+#   models:                        # the pool; bare names or provider/model
+#     - opencode-zen/deepseek-v4.1-flash
+#     - opencode-zen/gpt-6-luna
+#   switch_on_cost: false          # allow a mid-session switch to a CHEAPER model
+#   weights:                       # optional; see "weights" below
+#     capability: 0.45
+#     cost: 0.30
+#     reliability: 0.10
+#     context: 0.10
+#     continuity: 0.05
+#   reliability:                   # operator-declared success rates, 0..1
+#     opencode-zen/deepseek-v4.1-flash: 0.98
+#     gpt-6-luna: 0.95
+#
+# `reliability` map shape: keys are model names as written in `models`. Both forms
+# are accepted — `model` and `provider/model`:
+#   * `provider/model` rates exactly that model;
+#   * a bare `model` key applies to that name on ANY provider in the pool, so if the
+#     pool carries the same name on two providers, write the qualified form —
+#     `hermes model routing status` warns, naming the providers, when it is ambiguous.
+# A model with no declared rate is not free: it is priced and scored as a declared
+# 0.5 (one expected retry), so declaring a better rate is rewarded and silence can
+# never undercut an honest declaration. Declarations for models outside the pool,
+# for excluded models, or for catalog-deprecated models are reported as warnings —
+# never silently dropped.
+#
+# `weights` is a ratio table (normalised to sum to 1), not a share. Under
+# `strategy: automatic` it IS the scoring table; under `cost`, `quality` and
+# `tool_calls_only` it SCALES that strategy's own profile (so `cost: 0.55` leans the
+# cost strategy further towards price instead of being ignored). Writing exactly the
+# default table is a no-op, which keeps `--weights-default` a true reset.
+
+# =============================================================================
 # Model Aliases — short names for /model command
 # =============================================================================
 # Map short aliases to exact (model, provider, base_url) tuples.

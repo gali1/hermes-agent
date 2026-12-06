@@ -99,3 +99,11 @@ def test_unknown_command_without_close_match_has_no_suggestion():
     lead, pointer = unknown_command_lines("/zzzzzz", {"/model", "/help"})
     assert "Did you mean" not in lead
     assert "/help" in pointer
+
+
+def test_unknown_command_never_suggests_the_token_itself():
+    """A registered command with no handler on this surface is in its own candidate set, so
+    difflib offered ``Did you mean /model-routing?`` for ``/model-routing`` — the error message
+    agreed with itself and hid the real defect (a missing CLI handler)."""
+    lead, _ = unknown_command_lines("/model-routing", {"/model-routing", "/model", "/help"})
+    assert "Did you mean" not in lead

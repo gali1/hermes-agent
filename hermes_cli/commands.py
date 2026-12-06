@@ -195,10 +195,16 @@ COMMAND_REGISTRY: list[CommandDef] = [
     # Registered under both spellings: Telegram's menu accepts only [a-z0-9_] so it shows
     # ``model_routing``, while users type ``/model-routing``. Hyphens are NOT folded by
     # ``get_command``, so both spellings must resolve to this one CommandDef — and
-    # ``_command_handler_table`` maps ``-`` -> ``_``, so both reach one handler.
+    # ``_command_handler_table`` maps ``-`` -> ``_``, so both reach one handler on the gateway.
+    # The CLI satisfies the same contract differently: it resolves an alias to this def's
+    # ``name`` first and then dispatches ``model-routing`` through ``HermesCLI._SLASH_DISPATCH``
+    # (``tests/hermes_cli/test_routing_command_registry.py`` pins that a declared command has a
+    # handler, so the spelling cannot drift ahead of the surface again).
     CommandDef("model-routing", "Inspect, enable, disable or configure smart model routing",
                "Configuration",
-               aliases=("model_routing",), args_hint="[status|on [confirm]|off]",
+               aliases=("model_routing",), args_hint="[status|on [confirm]|off|enable|disable]",
+               # Hidden from the desktop popover on purpose: the desktop build has no routing
+               # surface yet. The command still runs there; only discovery is withheld.
                busy_policy="dispatch", desktop="hidden"),
     CommandDef("codex-runtime", "Toggle codex app-server runtime for OpenAI/Codex models",
                "Configuration", aliases=("codex_runtime",), args_hint="[auto|codex_app_server]",
