@@ -26,6 +26,12 @@ def test_stage_tools_copies_verified_closure_without_acquiring_or_live_state(tmp
     from pm.registry import _packages
     from pm.store import current_target, tree_digest
 
+    # A checkout that lives *inside* the hermes home (a self-hosted dev tree) makes
+    # pm.runtime probe <home>/manifest.json, which the home guard refuses to see touched
+    # even when the file is absent. Nothing here is about that probe: pin the process to
+    # "not the resident payload", as on CI where the checkout sits outside the home.
+    monkeypatch.setattr("pm.runtime._resident_runtime", lambda: None)
+
     target = current_target()
     source = tmp_path / "canonical"
     source.mkdir()
@@ -196,6 +202,55 @@ def locked_source(tmp_path, build_tools):
     lock_project(source, python=Path(sys.executable), cache=tmp_path / "cache",
                  env=build_tools, offline=True, explicit=True)
     return source
+
+
+def test_a_no_op_relock_leaves_the_checkout_untouched(locked_source, tmp_path, monkeypatch):
+    """The probe runs on a copy, so an identical rewrite proves the lock current without
+    moving the checkout's uv.lock (the activation stamps compare its mtime for equality)."""
+    from pm.environment import PythonEnvironment
+
+    source = locked_source
+    lock = source / "uv.lock"
+    stamp = 1_600_000_000_000_000_000
+    os.utime(lock, ns=(stamp, stamp))
+    before = lock.read_bytes()
+    environment = PythonEnvironment(
+        uv=Path("uv"), python=Path(sys.executable), destination=tmp_path / ".venv",
+        cache=tmp_path / "cache", env={},
+    )
+
+    def rewrite_identically(self, source_path, *, upgrade=False, upgrade_packages=(), timeout=1800):
+        probe = source_path / "uv.lock"
+        assert probe != lock, "the probe must not relock the checkout"
+        probe.write_bytes(probe.read_bytes())
+
+    monkeypatch.setattr(PythonEnvironment, "lock", rewrite_identically)
+    assert environment._relock_is_a_no_op(source) is True
+    assert lock.read_bytes() == before
+    assert lock.stat().st_mtime_ns == stamp
+
+
+def test_a_stale_lock_is_reported_and_the_checkout_is_untouched(locked_source, tmp_path, monkeypatch):
+    from pm.environment import PythonEnvironment
+
+    source = locked_source
+    lock = source / "uv.lock"
+    stamp = 1_600_000_000_000_000_000
+    os.utime(lock, ns=(stamp, stamp))
+    before = lock.read_bytes()
+    environment = PythonEnvironment(
+        uv=Path("uv"), python=Path(sys.executable), destination=tmp_path / ".venv",
+        cache=tmp_path / "cache", env={},
+    )
+
+    def rewrite_differently(self, source_path, *, upgrade=False, upgrade_packages=(), timeout=1800):
+        probe = source_path / "uv.lock"
+        probe.write_bytes(probe.read_bytes() + b"\n")
+
+    monkeypatch.setattr(PythonEnvironment, "lock", rewrite_differently)
+    assert environment._relock_is_a_no_op(source) is False
+    assert lock.read_bytes() == before
+    assert lock.stat().st_mtime_ns == stamp
 
 
 @pytest.mark.parametrize("lock_state", ["current", "stale", "missing"])

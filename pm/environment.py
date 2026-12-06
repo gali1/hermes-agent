@@ -560,20 +560,37 @@ class PythonEnvironment:
             raise classify_uv_failure("lock", result.returncode, result.stderr or result.stdout)
 
     def _relock_is_a_no_op(self, source: Path) -> bool:
-        """True when ``uv lock`` rewrites nothing, i.e. the lock is already current."""
+        """True when ``uv lock`` rewrites nothing, i.e. the lock is already current.
+
+        The probe runs on a copy, never the checkout: ``check_lock`` promises not to
+        rewrite the source, and an in-place relock also moved ``uv.lock``'s mtime even
+        when the bytes came back identical. The activation stamps compare that mtime
+        for equality, so the rewrite made every later run read the checkout as stale,
+        re-sync and fail with "run-in-hermes-env did not produce a current environment".
+        A manifest whose resolution depends on files outside the copy (path sources, a
+        uv workspace) is not probed: a copy would resolve differently.
+        """
+        manifest = source / "pyproject.toml"
         lock = source / "uv.lock"
         try:
+            manifest_bytes = manifest.read_bytes()
             before = lock.read_bytes()
         except OSError:
             return False
-        try:
-            self.lock(source, timeout=1800)
-        except (InstallError, OSError):
+        if b"[tool.uv.sources]" in manifest_bytes or b"[tool.uv.workspace]" in manifest_bytes:
             return False
-        try:
-            return lock.read_bytes() == before
-        except OSError:
-            return False
+        with tempfile.TemporaryDirectory(prefix="hermes-lock-probe-") as probe_dir:
+            probe = Path(probe_dir)
+            (probe / "pyproject.toml").write_bytes(manifest_bytes)
+            (probe / "uv.lock").write_bytes(before)
+            try:
+                self.lock(probe, timeout=1800)
+            except (InstallError, OSError):
+                return False
+            try:
+                return (probe / "uv.lock").read_bytes() == before
+            except OSError:
+                return False
 
     def sync(self, source: Path, *, extras: Sequence[str] = (), groups: Sequence[str] = (),
              timeout: int = 1800, frozen: bool = True, all_extras: bool = False,
