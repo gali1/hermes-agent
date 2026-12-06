@@ -250,6 +250,22 @@ def test_a_destructive_reply_cannot_widen_the_item_set():
     assert [item["id"] for item in items] == ["stash@{0}"]
 
 
+def test_stash_item_carries_the_sha_when_the_message_names_it(tmp_path):
+    engine = _engine(tmp_path)
+    engine.on_turn_complete(
+        [
+            {
+                "role": "assistant",
+                "content": "stash@{0} (sha 4f21ab9) is untouched. Say the word and I'll drop it.",
+            }
+        ]
+    )
+    item = engine._state.pending_proposal["items"][0]
+    assert item["id"] == "stash@{0}"
+    assert item["detail"] == "sha 4f21ab9"
+    assert "sha 4f21ab9" in engine.render_state_block()
+
+
 def test_verbatim_message_keeps_its_lines(tmp_path):
     engine = _engine(tmp_path)
     engine.on_turn_complete(

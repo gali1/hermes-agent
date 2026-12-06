@@ -102,9 +102,10 @@ _PROPOSAL_ITEM_RULE = (
 )
 _LAST_MESSAGE_LABEL = "LAST ASSISTANT MESSAGE (verbatim — the referent for a short reply):"
 _PROPOSAL_RULES = (
-    "  destructive reply that does not match these items → ask ONE question listing them; the\n"
-    "  reply \"both\"/\"them\" against one named item means that item and its obvious dependents\n"
-    "  (e.g. a stash and the branch it was taken from), not an invented second target."
+    "  a destructive reply that does not match these items → ask ONE question listing them.\n"
+    "  \"both\"/\"them\" against one named item means that item and its stated dependents (e.g. a\n"
+    "  stash and the branch it was taken from), never an invented second target. At most one\n"
+    "  lookup (the message above); if that does not settle it, ask."
 )
 _COMMIT_GRANULARITIES = ("per_action", "per_turn")
 _SECTION_ORDER = (
@@ -452,6 +453,16 @@ _DESTRUCTIVE_RE = re.compile(
 )
 
 
+def _sha_near(body: str, start: int, end: int, span: int = 140) -> str:
+    """A commit/stash hash written next to the item, so the item can be acted on by value."""
+    window = body[max(0, start - span) : min(len(body), end + span)]
+    for match in re.finditer(r"\b([0-9a-f]{7,40})\b", window, re.IGNORECASE):
+        token = match.group(1)
+        if any(ch.isdigit() for ch in token) and re.search(r"[a-f]", token, re.IGNORECASE):
+            return f"sha {token}"
+    return ""
+
+
 def _proposal_items(text: str) -> list[dict[str, str]]:
     """The identifiers the closing reply actually named, deduplicated and capped.
 
@@ -473,7 +484,7 @@ def _proposal_items(text: str) -> list[dict[str, str]]:
 
     body = str(text or "")
     for match in _STASH_RE.finditer(body):
-        _add("stash", match.group(0))
+        _add("stash", match.group(0), _sha_near(body, match.start(), match.end()))
     for match in _BRANCH_CUE_RE.finditer(body):
         token = match.group(1)
         if not _STASH_RE.fullmatch(token):

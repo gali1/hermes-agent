@@ -143,6 +143,9 @@ per variant and a name → variant table (`tools/environments/`, its table still
 - **A new config key or slash command ships with its docs** (`tests/ci/test_docs_drift.py`).
 - **Commits and PRs:** rebase onto `main` before merging (a squash from a stale branch silently
   reverts newer fixes); 1–2 invariant tests per fix, proven red on the base.
+- **Target a repo with `git -C <path>` from the first attempt.** The integrity guard classifies a
+  command by the repo it resolves; `cd <path> && git …` leaves the target unknown, so the command
+  is refused as an unverified repo operation and the work is retried blind.
 - **Tests:** always `scripts/run_tests.sh`, never bare `pytest`; behaviour contracts, never
   change-detectors or source-reading tests; host-specific behaviour is tested on that host with
   `@pytest.mark.platforms(...)`, never by faking `sys.platform`; tests never write to `~/.hermes/`.
