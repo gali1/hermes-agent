@@ -462,10 +462,21 @@ def self_test() -> Dict[str, Any]:
         results.append({"command": command, "expected": expected, "allowed": allowed,
                         "passed": passed, "label": label})
     elapsed_ms = (time.perf_counter() - started) * 1000.0
+    registry = procedures.registry()
+    # A card that failed to parse is a guard hole, not a warning: the card carries the scope and
+    # preconditions that authorize a consequential action, so losing one silently widens what is
+    # allowed. Fail the self-test (and therefore lockdown) when a shipped card is missing.
+    shipped_failures = [f for f in registry.failed if str(procedures.CARD_DIR) in f.get("path", "")]
+    cards_ok = not shipped_failures and len(registry) > 0
+    ok = ok and cards_ok
+    if not cards_ok:
+        results.append({"command": "", "expected": "cards", "allowed": False,
+                        "passed": False, "label": "shipped procedure cards loaded"})
     if not ok:
         lockdown("startup self-test failed")
     return {"ok": ok, "elapsed_ms": round(elapsed_ms, 2), "results": results,
-            "cards": len(procedures.registry()), "lockdown": in_lockdown()}
+            "cards": len(registry), "card_failures": shipped_failures[:5],
+            "lockdown": in_lockdown()}
 
 
 _BOOTSTRAPPED = False
