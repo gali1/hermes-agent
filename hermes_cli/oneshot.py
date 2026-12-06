@@ -613,6 +613,17 @@ def _run_agent(
         agent.stream_delta_callback = None
         agent.tool_gen_callback = None
 
+        # Oneshot bypasses ``HermesCLI._init_agent()``, so the agent has no context engine at
+        # all — no compression and no SSSM state bridge, which is why one-shot runs never wrote
+        # a task to ``sssm.db``. Build the same engine init_agent builds; fail-open so a
+        # metadata lookup can never turn a working one-shot run into a failure.
+        try:
+            from agent.agent_init import attach_context_engine
+
+            attach_context_engine(agent, cfg, session_db)
+        except Exception as exc:  # persistence must never break the run
+            logging.debug("Context engine not attached in oneshot mode: %s", exc)
+
         aux_before = _auxiliary_usage(session_db, resume_sid) if ledger else {}
         # Relay keys the root conversation to the id at turn entry; compression may rotate
         # agent.session_id mid-turn without opening a second root, so keep the entry id.

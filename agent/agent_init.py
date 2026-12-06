@@ -2209,4 +2209,34 @@ def init_agent(
     _snapshot_primary_runtime(agent)
 
 
-__all__ = ["init_agent"]
+def attach_context_engine(agent, agent_cfg=None, session_db=None, persistence=None):
+    """Build the context engine (and its SSSM decoration) for an agent that never ran ``init_agent``.
+
+    The one-shot CLI (``hermes -z`` / ``hermes chat -q``) constructs ``AIAgent`` directly to keep
+    startup cheap, so the agent arrives with no ``context_compressor``: no compression, no SSSM
+    state bridge, and therefore nothing persisted to ``sssm.db`` no matter how many turns run.
+    This runs the same engine build ``init_agent`` runs so every entry point persists identically.
+
+    Fail-open by contract: callers wrap it, and any exception leaves the agent exactly as built.
+    """
+    try:
+        from hermes_cli.config import load_config_readonly
+
+        _agent_cfg = agent_cfg if agent_cfg is not None else load_config_readonly()
+    except Exception:
+        _agent_cfg = {}
+    cs = _parse_compression_config(agent, _agent_cfg)
+    _config_context_length, _custom_providers, _effective_context_length, _model_cfg = _resolve_context_length(
+        agent, _agent_cfg, getattr(agent, "base_url", "") or ""
+    )
+    _build_context_engine(
+        agent, _agent_cfg, cs, _custom_providers, _effective_context_length, session_db,
+        persistence=persistence,
+    )
+    _configure_ollama_num_ctx(agent, _model_cfg, _config_context_length)
+    _enforce_minimum_context(agent)
+    _inject_context_engine_tools(agent)
+    return getattr(agent, "context_compressor", None)
+
+
+__all__ = ["attach_context_engine", "init_agent"]

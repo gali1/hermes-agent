@@ -505,7 +505,8 @@ class EngineStateBridge:
             self._version = int(getattr(self._task, "version", 0) or 0)
         return self._task
 
-    def _commit_state(self, payload: Mapping[str, Any], *, kind: str, reason: str) -> dict[str, Any]:
+    def _commit_state(self, payload: Mapping[str, Any], *, kind: str, reason: str,
+                      _retry: bool = True) -> dict[str, Any]:
         task = self._ensure_task(payload)
         # The store's task id is authoritative: the engine derives its own id
         # from the session, and a mismatch would make every later commit look
@@ -514,14 +515,47 @@ class EngineStateBridge:
         if committed_id and str(payload.get("task_id") or "") != committed_id:
             payload = {**payload, "task_id": committed_id}
         state = engine_dict_to_task_state(payload, version=self._version + 1, prior=task)
-        return self._save_candidate(
+        result = self._save_candidate(
             state,
             kind=kind,
             reason=reason,
             transition=None,
         )
+        if _retry and self._should_retry(result):
+            return self._commit_state(payload, kind=kind, reason=reason, _retry=False)
+        return result
 
-    def _commit_action(self, boundary: str, payload: Mapping[str, Any]) -> dict[str, Any]:
+    def _should_retry(self, result: Mapping[str, Any]) -> bool:
+        """A refused CAS commit is retried once at the store's head version.
+
+        Validation refusals carry ``error`` and are never retried. A version conflict happens
+        when another writer advanced the task (a resumed session, a second surface); the
+        bridge's cached head is then stale and every later commit conflicts forever unless it
+        re-reads the authoritative row first.
+        """
+        if result.get("committed") or result.get("error"):
+            return False
+        return self._resync_task()
+
+    def _resync_task(self) -> bool:
+        task_id = str(getattr(self._task, "task_id", "") or "")
+        if not task_id:
+            return False
+        try:
+            fresh = self._manager.load(task_id)
+        except Exception:  # a failed reload is reported, not raised
+            self.errors += 1
+            logger.warning("sssm: could not reload the task after a refused commit", exc_info=True)
+            return False
+        if fresh is None:
+            return False
+        self._task = fresh
+        self._version = int(getattr(fresh, "version", 0) or 0)
+        logger.debug("sssm: re-derived the commit at store version %s", self._version)
+        return True
+
+    def _commit_action(self, boundary: str, payload: Mapping[str, Any],
+                       _retry: bool = True) -> dict[str, Any]:
         """One tool call: ``action_start`` at intent, ``action_observe`` at result."""
         task = self._ensure_task(payload)
         committed_id = str(getattr(task, "task_id", "") or "")
@@ -569,12 +603,15 @@ class EngineStateBridge:
             actor="agent",
             reason=f"tool boundary: {action.get('tool_name') or action_id}",
         )
-        return self._save_candidate(
+        result = self._save_candidate(
             candidate,
             kind=boundary,
             reason=f"tool boundary: {action.get('tool_name') or action_id}",
             transition=transition,
         )
+        if _retry and self._should_retry(result):
+            return self._commit_action(boundary, payload, _retry=False)
+        return result
 
     def _save_candidate(
         self,

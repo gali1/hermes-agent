@@ -284,3 +284,45 @@ def test_provider_on_empty_store_returns_none(tmp_path):
     store.apply_schema()
     bridge = EngineStateBridge(SemanticStateManager(store), session_id="z")
     assert bridge.provider() is None
+
+
+# --- 7. a refused CAS commit re-derives at the store head ------------------
+def test_refused_commit_resyncs_and_retries_once_at_the_store_head(scenario, monkeypatch):
+    """Another writer (a resumed session, a second surface) advances the task between this
+    bridge's read and its save. The refusal must not wedge the bridge: it reloads the
+    authoritative row and re-issues the same commit once at the new base version. Without
+    that, ``manager.current()`` keeps returning the stale in-memory head and every later
+    commit conflicts forever (observed as repeated ``was not persisted (not committed)``)."""
+    from agent.sssm.manager import CommitOutcome
+
+    engine, store = scenario["engine"], scenario["store"]
+    bridge = engine._bridge
+    manager = bridge._manager
+    task_id = scenario["task_id"]
+    head_before = int(store.read_state(task_id)["version"])
+    assert bridge._version == head_before  # precondition: bridge is in sync
+
+    expected_versions: list = []
+    real_save = manager.save
+
+    def flaky_save(**kwargs):
+        expected_versions.append(int(kwargs.get("expected_version") or 0))
+        if len(expected_versions) == 1:
+            # Simulate the store refusing the stale base version.
+            return CommitOutcome(False, int(kwargs.get("expected_version") or 0), kwargs.get("state"), True, False,
+                                 ["version_conflict"])
+        return real_save(**kwargs)
+
+    monkeypatch.setattr(manager, "save", flaky_save)
+
+    payload = engine.state.to_dict()
+    result = bridge.sink(payload)
+
+    assert result.get("committed") is True, f"commit lost after the conflict: {result}"
+    assert len(expected_versions) == 2, f"retry did not happen: {expected_versions}"
+    assert expected_versions[0] == head_before
+    assert expected_versions[1] == head_before  # reloaded head, then re-issued
+    head_after = int(store.read_state(task_id)["version"])
+    assert head_after == head_before + 1, f"commit lost: {head_before} -> {head_after}"
+    assert bridge._version == head_after
+
