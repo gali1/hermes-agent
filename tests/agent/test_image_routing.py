@@ -379,6 +379,44 @@ class TestExtractImageRefs:
         assert urls == []
 
 
+    def test_finds_path_containing_spaces(self, tmp_path: Path):
+        """Windows profile dirs routinely contain spaces ("Gadafi Ali"); the path
+        must still be recognised and resolved, not silently dropped."""
+        d = tmp_path / "my screenshots"
+        d.mkdir()
+        img = d / "shot.png"
+        img.write_bytes(_png_bytes())
+        paths, urls = extract_image_refs(f"what is wrong in {img}?")
+        assert paths == [str(img)]
+        assert urls == []
+
+    def test_matches_8dot3_short_names_and_spaced_segments(self):
+        """The segment class must accept ``~`` (8.3 short names) and spaces —
+        otherwise an attachment referenced by the TEMP spelling
+        ``C:\\Users\\GADAFI~1\\...`` never reaches ``_existing_file``."""
+        from agent import image_routing as _ir
+
+        for text in (
+            r"C:\Users\GADAFI~1\AppData\Local\Temp\p\shot.png",
+            r"C:\Users\Gadafi Ali\Desktop\shot.png",
+            "C:/Users/Gadafi Ali/Desktop/shot.png",
+            "/home/gadafi/my screenshots/shot.png",
+        ):
+            assert _ir._LOCAL_IMAGE_PATH_RE.search(text), text
+
+    def test_prose_after_a_path_does_not_swallow_it(self, tmp_path: Path):
+        """Trailing prose must not be absorbed into the final segment.
+
+        Allowing spaces widened the last segment, so a greedy match could run
+        from the real path across `` " better or is other.png" `` and produce a
+        single non-existent candidate — dropping a valid attachment.
+        """
+        img = tmp_path / "shot.png"
+        img.write_bytes(_png_bytes())
+        paths, urls = extract_image_refs(f"is {img} better or is other.png the pick")
+        assert paths == [str(img)]
+        assert urls == []
+
     def test_finds_http_image_url(self):
         body = "Check out https://example.com/photos/cat.png — cute right?"
         paths, urls = extract_image_refs(body)

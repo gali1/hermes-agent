@@ -30,10 +30,17 @@ import pytest
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
 
 from agent import model_router as mr  # noqa: E402
+from hermes_cli.config_defaults import DEFAULT_CONFIG
 
-_CONFIG = """\
+# The fixture must sit on the *current* ladder rung, not a hardcoded one: the
+# migration tests assert byte-identity for a canonical file, and migrate_config()
+# legitimately re-stamps an outdated `_config_version` — which would be read as
+# "the routing block was rewritten".
+_CONFIG_VERSION = DEFAULT_CONFIG["_config_version"]
+
+_CONFIG = f"""\
 # Hermes config (test fixture) — comments must survive a routing write.
-_config_version: 51
+_config_version: {_CONFIG_VERSION}
 model:
   default: model-a
   provider: prov

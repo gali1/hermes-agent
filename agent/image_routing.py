@@ -36,8 +36,12 @@ _IMAGE_EXT_PATTERN = "|".join(e.lstrip(".") for e in _IMAGE_EXTS)
 # extract_local_files() uses: anchors to ``~/``, ``/``, or a Windows drive
 # (``C:\``), ignores matches inside URLs (the ``(?<![/:\w.])`` lookbehind), and
 # case-insensitive on the extension.
+# Segments admit spaces and ``~`` because real Windows profiles do
+# (``C:\Users\Gadafi Ali\…``) and 8.3 short names do (``GADAFI~1``). The final
+# segment is non-greedy so prose after a path cannot be swallowed into it:
+# ``…\shot.png better or is other.png`` must yield the first, existing path.
 _LOCAL_IMAGE_PATH_RE = re.compile(
-    r"(?<![/:\w.])(?:~/|/|[A-Za-z]:[\\/])(?:[\w.\-]+[\\/])*[\w.\-]+\.(?:"
+    r"(?<![/:\w.])(?:~/|/|[A-Za-z]:[\\/])(?:[\w.\-~ ]+[\\/])*[\w.\-~ ]+?\.(?:"
     + _IMAGE_EXT_PATTERN
     + r")\b",
     re.IGNORECASE,
