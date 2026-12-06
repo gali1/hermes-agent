@@ -344,13 +344,22 @@ def test_frozen_export_preserves_git_commit_pin(locked_source, tmp_path, build_t
           "commit", "--quiet", "-m", "fixture"], cwd=dependency, env=build_tools)
     revision = _run(["git", "rev-parse", "HEAD"], cwd=dependency, env=build_tools)
     url = f"git+{dependency.as_uri()}@{revision}"
+    # Git for Windows reads a three-slash file:///C:/... URI as the POSIX path /C:/... and
+    # refuses the clone, which would fail this export contract on the platform for a
+    # transport reason and not a PM one. A local insteadOf mapping sends the same URI to the
+    # plain path this git can clone; the requirement URL under assertion is unchanged.
+    git_config = tmp_path / "gitconfig"
+    git_config.write_text(
+        f'[url "{dependency.as_posix()}"]\n\tinsteadOf = {dependency.as_uri()}\n', encoding="utf-8",
+    )
+    clone_env = dict(build_tools, GIT_CONFIG_GLOBAL=str(git_config), GIT_CONFIG_NOSYSTEM="1")
     manifest = locked_source / "pyproject.toml"
     manifest.write_text(manifest.read_text().replace('"base-dep==1.0"', json.dumps(f"git-dep @ {url}")),
                         encoding="utf-8")
-    lock_project(locked_source, python=Path(sys.executable), cache=tmp_path / "cache", env=build_tools, explicit=True)
+    lock_project(locked_source, python=Path(sys.executable), cache=tmp_path / "cache", env=clone_env, explicit=True)
     before = (locked_source / "uv.lock").read_bytes()
     out = tmp_path / "git-requirements.txt"
-    export_requirements(locked_source, out, cache=tmp_path / "cache", env=build_tools, explicit=True)
+    export_requirements(locked_source, out, cache=tmp_path / "cache", env=clone_env, explicit=True)
     requirement = Requirement(out.read_text(encoding="utf-8").strip())
     assert requirement.name == "git-dep"
     assert requirement.url == url
