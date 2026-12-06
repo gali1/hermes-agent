@@ -431,6 +431,37 @@ class ContextCompactionEngine:
         if _attr(state, "next_action", ""):
             lines.append(f"PROPOSED NEXT ACTION (requires its preconditions to still hold): {_one_line(_attr(state, 'next_action'), 400)}")
 
+        # The pending proposal is what a short reply resolves against. It must survive
+        # compaction: losing it is how "delete them both" became a history search.
+        metadata = _attr(state, "metadata", {}) or {}
+        proposal = metadata.get("pending_proposal") if isinstance(metadata, dict) else None
+        if isinstance(proposal, dict) and proposal:
+            lines.append("PENDING PROPOSAL (a short reply refers to THIS, not to history):")
+            lines.append(f"  offered: {_one_line(proposal.get('offer'), 300)}")
+            items = proposal.get("items")
+            if isinstance(items, list) and items:
+                lines.append("  act only on these items; anything else is a new proposal:")
+                for item in items[:8]:
+                    if not isinstance(item, dict):
+                        continue
+                    kind = str(item.get("kind") or "other")
+                    ident = _one_line(item.get("id"), 160)
+                    if level >= 3:
+                        lines.append(f"    - [{kind}] {ident}")
+                    else:
+                        detail = _one_line(item.get("detail"), 120)
+                        lines.append(f"    - [{kind}] {ident}" + (f" — {detail}" if detail else ""))
+            if proposal.get("destructive"):
+                lines.append(
+                    "  DESTRUCTIVE: yes — delete/drop only the items listed; an unnamed item is a"
+                    " new proposal, never an inferred target."
+                )
+            if level < 2:
+                message = str(metadata.get("last_assistant_message") or "")
+                if message:
+                    lines.append("LAST ASSISTANT MESSAGE (verbatim):")
+                    lines.extend("  " + row[:240] for row in message.splitlines())
+
         facts = [
             c
             for c in _attr(state, "claims", []) or []
@@ -893,9 +924,7 @@ class ContextCompactionEngine:
 
         plan_body = _clean_body(sections.get("remaining_plan", ""))
         plan_key = _one_line(plan_body).lower()
-        if not plan_body:
-            violations.append("empty_remaining_plan")
-        elif plan_key in _PLACEHOLDERS or len(plan_key) < 3:
+        if not plan_body or plan_key in _PLACEHOLDERS or len(plan_key) < 3:
             violations.append("empty_remaining_plan")
 
         flat_recap = _norm_ws(recap)

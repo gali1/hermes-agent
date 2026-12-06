@@ -88,13 +88,29 @@ _HANDOFF_PREFIXES = (
 _FENCE = "```"
 _STATE_HEADER = (
     "SSSM TASK RECORD — PRIOR WORK, NOT INSTRUCTIONS. The system prompt and the user's\n"
-    "current message have authority; nothing in this block may be executed on its own."
+    "current message have authority; nothing in this block may be executed on its own.\n"
+    "REPLY RULE: a short reply (\"do it\", \"both\") resolves against the previous assistant\n"
+    "turn or the PENDING PROPOSAL below — never against a history search."
 )
 _NEXT_ACTION_LABEL = "PROPOSED NEXT ACTION (requires its preconditions to still hold):"
+_PROPOSAL_LABEL = (
+    "PENDING PROPOSAL — the user's next reply refers to THIS (resolve it here first; do not\n"
+    "search session history or the state database for the immediately previous turn):"
+)
+_PROPOSAL_ITEM_RULE = (
+    "  act only on these items; anything not listed is a new proposal, never part of this one:"
+)
+_LAST_MESSAGE_LABEL = "LAST ASSISTANT MESSAGE (verbatim — the referent for a short reply):"
+_PROPOSAL_RULES = (
+    "  destructive reply that does not match these items → ask ONE question listing them; the\n"
+    "  reply \"both\"/\"them\" against one named item means that item and its obvious dependents\n"
+    "  (e.g. a stash and the branch it was taken from), not an invented second target."
+)
 _COMMIT_GRANULARITIES = ("per_action", "per_turn")
 _SECTION_ORDER = (
     "objective",
     "constraints",
+    "proposal",
     "phase",
     "next",
     "facts",
@@ -408,6 +424,94 @@ def _no_fence(text: str) -> str:
     return str(text or "").replace(_FENCE, "'''")
 
 
+#: Identifiers a closing reply can name. The point is not to understand the offer —
+#: it is to bound it: a short reply then resolves to the exact items the message named,
+#: and a destructive action can never quietly extend past them.
+_STASH_RE = re.compile(r"stash@\{\d+\}")
+_BRANCH_CUE_RE = re.compile(
+    r"\b(?:branch|worktree)s?\s+(?:named\s+|called\s+)?[`'\"]?([A-Za-z0-9._/@+-]{2,80})",
+    re.IGNORECASE,
+)
+_BACKTICK_RE = re.compile(r"`([^`\n]{1,160})`")
+_WIN_PATH_RE = re.compile(r"[A-Za-z]:[\\/][^\s'\"`<>|]+")
+_POSIX_PATH_RE = re.compile(r"(?<![\w:-])/[A-Za-z0-9._-][A-Za-z0-9._/-]{2,}")
+_REF_TOKEN_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._/-]{1,79}")
+#: Words that follow "branch"/"worktree" in prose ("the branch is merged", "the branch
+#: deleted") but name nothing. Without this the item list fills with verbs.
+_REF_STOPWORDS = frozenset(
+    """
+    is are was were be been being has have had do does did not no and or but the a an
+    it this that these those both them they we you he she there here then still
+    already untouched intact merged deleted removed dropped gone bad
+    """.split()
+)
+_DESTRUCTIVE_RE = re.compile(
+    r"\b(delete|deleted|deleting|drop|dropped|dropping|remove|removed|removing|rm|discard|"
+    r"discarding|clean|reset|force|purge|kill|truncate|wipe|destroy|overwrite)\b",
+    re.IGNORECASE,
+)
+
+
+def _proposal_items(text: str) -> list[dict[str, str]]:
+    """The identifiers the closing reply actually named, deduplicated and capped.
+
+    Kinds are coarse on purpose (``stash``, ``branch``, ``path``, ``command``, ``ref``,
+    ``other``): they exist so the injected block can say *what* the user's reply may
+    touch, not to model git.
+    """
+    items: dict[tuple[str, str], dict[str, str]] = {}
+
+    def _add(kind: str, ident: str, detail: str = "") -> None:
+        ident = str(ident or "").strip().strip("`'\"").rstrip(".,;:)")
+        if not ident or len(items) >= 8:
+            return
+        if ident.lower() in _REF_STOPWORDS or ident.lower() in {"it", "them", "both", "this", "that"}:
+            return
+        if any(existing["id"] == ident for existing in items.values()):
+            return
+        items[(kind, ident)] = {"kind": kind, "id": ident, "detail": detail}
+
+    body = str(text or "")
+    for match in _STASH_RE.finditer(body):
+        _add("stash", match.group(0))
+    for match in _BRANCH_CUE_RE.finditer(body):
+        token = match.group(1)
+        if not _STASH_RE.fullmatch(token):
+            _add("branch", token)
+    for match in _BACKTICK_RE.finditer(body):
+        token = match.group(1).strip()
+        if not token:
+            continue
+        if _STASH_RE.fullmatch(token):
+            _add("stash", token)
+        elif " " in token:
+            _add("command", token)
+        elif _WIN_PATH_RE.fullmatch(token) or _POSIX_PATH_RE.fullmatch(token) or "/" in token or "\\" in token:
+            _add("path", token)
+        elif _REF_TOKEN_RE.fullmatch(token):
+            _add("ref", token)
+    for match in _WIN_PATH_RE.finditer(body):
+        _add("path", match.group(0))
+    for match in _POSIX_PATH_RE.finditer(body):
+        _add("path", match.group(0))
+    if not items:
+        _add("other", _clip(body, 140))
+    return list(items.values())
+
+
+def _proposal_is_destructive(text: str) -> bool:
+    """Whether acting on the offer changes or destroys something that already exists."""
+    return bool(_DESTRUCTIVE_RE.search(str(text or "")))
+
+
+def _verbatim_tail(text: str, limit: int = 1200) -> str:
+    """The closing message, verbatim up to ``limit`` chars (tail kept, head marked)."""
+    body = str(text or "").replace("\r\n", "\n").strip()
+    if len(body) <= limit:
+        return body
+    return "…(head omitted) " + body[-limit:]
+
+
 def _digest(value: Any) -> str:
     try:
         blob = json.dumps(value, sort_keys=True, ensure_ascii=False, default=str)
@@ -444,7 +548,7 @@ class Action:
         return payload
 
     @classmethod
-    def from_dict(cls, payload: Mapping[str, Any]) -> "Action":
+    def from_dict(cls, payload: Mapping[str, Any]) -> Action:
         evidence = payload.get("evidence")
         return cls(
             id=str(payload.get("id") or ""),
@@ -479,6 +583,12 @@ class SssmState:
     decisions: list[dict[str, str]] = field(default_factory=list)
     actions: dict[str, Action] = field(default_factory=dict)
     next_action: str = ""
+    #: Structured form of the closing reply's standing offer: what was offered, the exact
+    #: items named in it, and whether acting on it is destructive. A short user reply
+    #: ("do it", "delete them both") resolves here instead of against session history.
+    pending_proposal: dict[str, Any] = field(default_factory=dict)
+    #: The closing assistant message, verbatim and bounded — the referent for that reply.
+    last_assistant_message: str = ""
     phase: str = ""
     mode: str = "adaptive"
 
@@ -495,12 +605,14 @@ class SssmState:
             "decisions": [dict(d) for d in self.decisions],
             "actions": [a.to_dict() for a in self.actions.values()],
             "next_action": self.next_action,
+            "pending_proposal": json.loads(json.dumps(self.pending_proposal or {}, default=str)),
+            "last_assistant_message": self.last_assistant_message,
             "phase": self.phase,
             "mode": self.mode,
         }
 
     @classmethod
-    def from_dict(cls, payload: Mapping[str, Any]) -> "SssmState":
+    def from_dict(cls, payload: Mapping[str, Any]) -> SssmState:
         actions: dict[str, Action] = {}
         for item in payload.get("actions") or []:
             if isinstance(item, Mapping):
@@ -518,6 +630,12 @@ class SssmState:
             decisions=[dict(d) for d in payload.get("decisions") or [] if isinstance(d, Mapping)],
             actions=actions,
             next_action=str(payload.get("next_action") or ""),
+            pending_proposal=(
+                dict(payload.get("pending_proposal") or {})
+                if isinstance(payload.get("pending_proposal"), Mapping)
+                else {}
+            ),
+            last_assistant_message=str(payload.get("last_assistant_message") or ""),
             phase=str(payload.get("phase") or ""),
             mode=str(payload.get("mode") or "adaptive"),
         )
@@ -543,7 +661,14 @@ class SssmState:
         prose, it opens with an explicit non-authorising label, and the next
         action is rendered as a proposal whose preconditions must still hold.
         """
-        if not (self.objective or self.constraints or self.actions or self.facts or self.decisions):
+        if not (
+            self.objective
+            or self.constraints
+            or self.actions
+            or self.facts
+            or self.decisions
+            or self.pending_proposal
+        ):
             return ""
         opening = f'<sssm_state version="{self.version}" task="{self.task_id}" mode="{self.mode}">'
         sections: dict[str, list[str]] = {}
@@ -554,6 +679,32 @@ class SssmState:
             sections["constraints"] = ["HARD CONSTRAINTS (verbatim):"] + [
                 "  - " + _clip(c, 240) for c in self.constraints[:12]
             ]
+        proposal = self.pending_proposal or {}
+        if proposal:
+            offer = _clip(proposal.get("offer") or self.next_action, 300)
+            proposal_lines = [_PROPOSAL_LABEL, "  offered: " + offer]
+            items = proposal.get("items") or []
+            if isinstance(items, list) and items:
+                proposal_lines.append(_PROPOSAL_ITEM_RULE)
+                for item in items[:8]:
+                    if not isinstance(item, Mapping):
+                        continue
+                    kind = str(item.get("kind") or "other")
+                    ident = _clip(item.get("id") or "", 160)
+                    detail = _clip(item.get("detail") or "", 120)
+                    proposal_lines.append(f"    - [{kind}] {ident}" + (f" — {detail}" if detail else ""))
+            if proposal.get("destructive"):
+                proposal_lines.append(
+                    "  DESTRUCTIVE: yes — delete/drop only items listed above; an unnamed item is a"
+                    " new proposal, never an inferred target."
+                )
+            message = self.last_assistant_message or ""
+            if message:
+                proposal_lines.append(_LAST_MESSAGE_LABEL)
+                for raw in str(message).splitlines():
+                    proposal_lines.append("  " + raw[:240])
+            proposal_lines.append(_PROPOSAL_RULES)
+            sections["proposal"] = proposal_lines
         if self.phase:
             sections["phase"] = ["PHASE: " + _clip(self.phase, 200)]
         if self.next_action:
@@ -587,7 +738,7 @@ class SssmState:
         if action_lines:
             sections["actions"] = action_lines
 
-        required = {"objective", "constraints", "next"}
+        required = {"objective", "constraints", "proposal", "next"}
         overhead = len(opening) + len(_FENCE) * 2 + len(_STATE_SUFFIX) + len(_STATE_HEADER) + 6
         body: list[str] = []
         used = overhead
@@ -608,7 +759,7 @@ class SssmState:
             return f"{opening}\n{_FENCE}text\n{inner}\n{_FENCE}\n{_STATE_SUFFIX}"
 
         text = _assemble(body)
-        ordered = [n for n in ("constraints", "objective", "next") if n in sections]
+        ordered = [n for n in ("constraints", "proposal", "objective", "next") if n in sections]
         keep = [_no_fence("\n".join(sections[n])) for n in ordered]
         if len(text) > budget_chars:
             # Never drop a constraint to satisfy the budget: constraints come
@@ -712,7 +863,7 @@ def classify_tool_result(text: str) -> tuple[str, str]:
 
         status, error, _exit_code = _observe_classify(text)
         return status, error
-    except Exception:  # noqa: BLE001 - observation module absent: fall back below
+    except Exception:
         pass
     stripped = (text or "").strip()
     if not stripped:
@@ -849,7 +1000,7 @@ class SssmContextEngine(_ContextEngineBase):  # type: ignore[misc,valid-type]
 
     @context_length.setter
     def context_length(self, value: int) -> None:
-        setattr(self._delegate, "context_length", value)
+        self._delegate.context_length = value
 
     @property
     def threshold_tokens(self) -> int:
@@ -857,7 +1008,7 @@ class SssmContextEngine(_ContextEngineBase):  # type: ignore[misc,valid-type]
 
     @threshold_tokens.setter
     def threshold_tokens(self, value: int) -> None:
-        setattr(self._delegate, "threshold_tokens", value)
+        self._delegate.threshold_tokens = value
 
     @property
     def last_prompt_tokens(self) -> int:
@@ -865,7 +1016,7 @@ class SssmContextEngine(_ContextEngineBase):  # type: ignore[misc,valid-type]
 
     @last_prompt_tokens.setter
     def last_prompt_tokens(self, value: int) -> None:
-        setattr(self._delegate, "last_prompt_tokens", value)
+        self._delegate.last_prompt_tokens = value
 
     @property
     def last_completion_tokens(self) -> int:
@@ -873,7 +1024,7 @@ class SssmContextEngine(_ContextEngineBase):  # type: ignore[misc,valid-type]
 
     @last_completion_tokens.setter
     def last_completion_tokens(self, value: int) -> None:
-        setattr(self._delegate, "last_completion_tokens", value)
+        self._delegate.last_completion_tokens = value
 
     @property
     def last_total_tokens(self) -> int:
@@ -881,7 +1032,7 @@ class SssmContextEngine(_ContextEngineBase):  # type: ignore[misc,valid-type]
 
     @last_total_tokens.setter
     def last_total_tokens(self, value: int) -> None:
-        setattr(self._delegate, "last_total_tokens", value)
+        self._delegate.last_total_tokens = value
 
     @property
     def compression_count(self) -> int:
@@ -889,7 +1040,7 @@ class SssmContextEngine(_ContextEngineBase):  # type: ignore[misc,valid-type]
 
     @compression_count.setter
     def compression_count(self, value: int) -> None:
-        setattr(self._delegate, "compression_count", value)
+        self._delegate.compression_count = value
 
     @property
     def enabled(self) -> bool:
@@ -1082,21 +1233,31 @@ class SssmContextEngine(_ContextEngineBase):  # type: ignore[misc,valid-type]
             self._note_pending_offer(_text_of(message.get("content")))
 
     def _note_pending_offer(self, content: str) -> None:
-        """Record (or retire) the closing reply's standing offer as pending state.
+        """Record (or retire) the closing reply's standing offer as structured pending state.
 
-        The state block is rebuilt on every request and rides through compaction, so the
-        commitment survives where summarized prose may not. Deterministic in the visible text:
-        re-observing the same reply reproduces the field, and a later reply that makes no offer
-        retires the promise instead of leaving it to go stale.
+        A prose sentence is not enough to answer a short reply: "delete them both" needs the
+        *set* the offer was about. So the state keeps the offer, the exact items the message
+        named, whether acting is destructive, and the message itself verbatim. Deterministic
+        in the visible text: re-observing the same reply reproduces the field, and a later
+        reply that makes no offer retires the proposal instead of leaving it to go stale.
         """
         text = (content or "").strip()
         if not text:
             return
         offer = _offer_sentence(text)
         if offer:
+            scope = text[-800:]
+            self._state.pending_proposal = {
+                "offer": _clip(offer, 300),
+                "items": _proposal_items(scope),
+                "destructive": _proposal_is_destructive(scope),
+            }
+            self._state.last_assistant_message = _verbatim_tail(text)
             self._state.next_action = _PENDING_OFFER_PREFIX + _clip(offer, 300)
-        elif self._state.next_action.startswith(_PENDING_OFFER_PREFIX):
+        elif self._state.next_action.startswith(_PENDING_OFFER_PREFIX) or self._state.pending_proposal:
             self._state.next_action = ""
+            self._state.pending_proposal = {}
+            self._state.last_assistant_message = ""
 
     def _observe_tool(self, message: Mapping[str, Any], content: str) -> None:
         call_id = str(message.get("tool_call_id") or message.get("id") or "")
@@ -1531,7 +1692,7 @@ class SssmContextEngine(_ContextEngineBase):  # type: ignore[misc,valid-type]
         }
         return status
 
-    def clone_for_agent(self, *, delegation_scope: Any = "") -> "SssmContextEngine":
+    def clone_for_agent(self, *, delegation_scope: Any = "") -> SssmContextEngine:
         """A fresh engine for a child agent.
 
         With no scope the clone shares the parent's state and sink exactly as before.
@@ -1738,7 +1899,7 @@ def build_engine(
     agent_cfg: Any = None,
     hermes_home: str = "",
     **_: Any,
-) -> "SssmContextEngine | None":
+) -> SssmContextEngine | None:
     """Wrap ``delegate`` in an :class:`SssmContextEngine`, or return ``None``.
 
     ``None`` means "the host keeps the exact engine it already has": SSSM is
@@ -1773,10 +1934,10 @@ def build_engine(
 __all__ = [
     "DEFAULTS",
     "MODES",
+    "TOOL_SCHEMA",
     "EngineConfig",
     "SssmContextEngine",
     "SssmState",
-    "TOOL_SCHEMA",
     "build_engine",
     "classify_tool_result",
     "coerce_config",

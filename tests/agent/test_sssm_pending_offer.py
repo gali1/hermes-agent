@@ -153,3 +153,115 @@ def test_plain_questions_are_not_offers(tmp_path):
         [{"role": "assistant", "content": "Which of the two files should I inspect first?"}]
     )
     assert not engine._state.next_action.startswith(_PENDING_OFFER_PREFIX)
+
+
+# --------------------------------------------------------------------------- #
+# Structured proposal: the offer's *items* survive, so "delete them both" is bounded
+# --------------------------------------------------------------------------- #
+
+
+def test_proposal_records_the_items_the_message_named(tmp_path):
+    engine = _engine(tmp_path)
+    engine.on_turn_complete(
+        [
+            {"role": "user", "content": "clean up the leftovers"},
+            {
+                "role": "assistant",
+                "content": (
+                    "The stash stash@{0} is untouched and the branch `ragna-work-snapshot` is "
+                    "merged. Say the word and I'll drop both."
+                ),
+            },
+        ]
+    )
+    proposal = engine._state.pending_proposal
+    assert proposal, "a closing offer must record a structured proposal"
+    kinds = {(item["kind"], item["id"]) for item in proposal["items"]}
+    assert ("stash", "stash@{0}") in kinds
+    assert ("branch", "ragna-work-snapshot") in kinds
+    assert proposal["destructive"] is True
+    assert proposal["offer"]
+
+
+def test_proposal_never_invents_an_item_the_message_did_not_name(tmp_path):
+    engine = _engine(tmp_path)
+    engine.on_turn_complete(
+        [
+            {
+                "role": "assistant",
+                "content": "stash@{0} is untouched. Say the word if you want it dropped.",
+            }
+        ]
+    )
+    identifiers = {item["id"] for item in engine._state.pending_proposal["items"]}
+    assert identifiers == {"stash@{0}"}
+    assert "ragna-work-snapshot" not in engine.render_state_block()
+
+
+def test_state_block_states_the_scope_rule_and_the_operative_message(tmp_path):
+    engine = _engine(tmp_path)
+    engine.on_turn_complete(
+        [
+            {
+                "role": "assistant",
+                "content": (
+                    "One observation, untouched: stash@{0} (sha abc1234).\n"
+                    "Say the word if you want it inspected or dropped."
+                ),
+            }
+        ]
+    )
+    block = engine.render_state_block()
+    assert "PENDING PROPOSAL" in block
+    assert "stash@{0}" in block
+    assert "act only on these items" in block
+    assert "LAST ASSISTANT MESSAGE (verbatim" in block
+    # The reply rule is in the header, so it rides on every turn, not just this one.
+    assert "REPLY RULE" in block
+    assert "history search" in block
+
+
+def test_pending_proposal_survives_the_store_round_trip(tmp_path):
+    engine = _engine(tmp_path)
+    engine.on_turn_complete(
+        [
+            {
+                "role": "assistant",
+                "content": "The stash stash@{0} is untouched. Say the word and I'll drop it.",
+            }
+        ]
+    )
+    dbs = sorted(tmp_path.rglob("sssm.db"))
+    assert dbs
+    reloaded = SemanticStateManager(SSSMStore(str(dbs[0]))).load(engine._state.task_id)
+    assert reloaded is not None
+    proposal = (reloaded.metadata or {}).get("pending_proposal")
+    assert isinstance(proposal, dict) and proposal
+    assert {"kind": "stash", "id": "stash@{0}", "detail": ""} in proposal["items"]
+    assert proposal["destructive"] is True
+    assert "stash@{0}" in (reloaded.metadata or {}).get("last_assistant_message", "")
+
+
+def test_a_destructive_reply_cannot_widen_the_item_set():
+    """The acceptance test: one named item, a plural reply, no invented second target."""
+    from agent.sssm.engine import _proposal_items
+
+    items = _proposal_items("stash@{0} is untouched, say the word if you want it dropped.")
+    assert [item["id"] for item in items] == ["stash@{0}"]
+
+
+def test_verbatim_message_keeps_its_lines(tmp_path):
+    engine = _engine(tmp_path)
+    engine.on_turn_complete(
+        [
+            {
+                "role": "assistant",
+                "content": "Line one: stash@{0}.\nLine two: nothing else.\nSay the word and I'll drop it.",
+            }
+        ]
+    )
+    message = engine._state.last_assistant_message
+    assert "Line one: stash@{0}.\nLine two: nothing else." in message
+    block = engine.render_state_block()
+    assert "  Line one: stash@{0}." in block
+    assert "  Line two: nothing else." in block

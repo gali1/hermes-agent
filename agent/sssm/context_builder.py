@@ -41,8 +41,8 @@ DEFAULT_STATE_BLOCK_CHARS = 2600
 DEFAULT_MAX_TURNS = 40
 
 __all__ = [
-    "ContextAssembly",
     "ELISION_MARKER_PREFIX",
+    "ContextAssembly",
     "active_messages",
     "build_active_context",
     "estimate_message_tokens",
@@ -241,6 +241,30 @@ def render_state_block_fallback(
     next_action = _attr(state, "next_action", "") or ""
     if next_action:
         lines.append(f"NEXT ACTION: {next_action}")
+
+    metadata = _attr(state, "metadata", {}) or {}
+    proposal = metadata.get("pending_proposal") if isinstance(metadata, dict) else None
+    if isinstance(proposal, dict) and proposal:
+        lines.append("PENDING PROPOSAL (a short reply refers to THIS, not to history):")
+        lines.append(f"  offered: {_first_sentence(str(proposal.get('offer') or ''))}")
+        items = proposal.get("items")
+        if isinstance(items, list) and items:
+            lines.append("  act only on these items; anything else is a new proposal:")
+            for item in items[:8]:
+                if not isinstance(item, dict):
+                    continue
+                lines.append(
+                    f"    - [{item.get('kind') or 'other'}] {_attr(item, 'id', '') or ''}"
+                )
+        if proposal.get("destructive"):
+            lines.append(
+                "  DESTRUCTIVE: yes — delete/drop only the items listed; an unnamed item is a"
+                " new proposal, never an inferred target."
+            )
+        message = str(metadata.get("last_assistant_message") or "")
+        if message:
+            lines.append("LAST ASSISTANT MESSAGE (verbatim):")
+            lines.extend("  " + row[:240] for row in message.splitlines())
 
     facts = _relevant_claims(state, "fact")
     if facts:
@@ -678,8 +702,7 @@ def build_active_context(
     # Reserve the marker itself so it never pushes the result over budget.
     marker_reserve = estimate_tokens(_elision_marker_text(9999, turns=999))
     available = cap - fixed_tokens - marker_reserve
-    if available < 0:
-        available = 0
+    available = max(available, 0)
 
     head_limit = min(protect_count, len(rest))
     turn_limit = max(budget.max_turns, 1)

@@ -42,10 +42,10 @@ from agent.sssm.transition import (
 logger = logging.getLogger(__name__)
 
 __all__ = [
+    "ACTION_BOUNDARIES",
+    "EngineStateBridge",
     "engine_dict_to_task_state",
     "task_state_to_engine_dict",
-    "EngineStateBridge",
-    "ACTION_BOUNDARIES",
 ]
 
 #: Payload keys that mark an action boundary instead of a whole turn.
@@ -200,7 +200,16 @@ def engine_dict_to_task_state(
         )
 
     open_questions = [str(q) for q in (payload.get("questions") or []) if str(q).strip()]
-    metadata = {"mode": str(payload.get("mode") or "adaptive"), "source": "context_engine"}
+    metadata: dict[str, Any] = {"mode": str(payload.get("mode") or "adaptive"), "source": "context_engine"}
+    # The pending proposal + the message it refers to are what make a short reply resolvable
+    # after compaction/restart. They ride in metadata because TaskState has no slot for them
+    # and a schema change would invalidate every stored version.
+    proposal = payload.get("pending_proposal")
+    if isinstance(proposal, Mapping) and proposal:
+        metadata["pending_proposal"] = dict(proposal)
+    last_message = str(payload.get("last_assistant_message") or "")
+    if last_message:
+        metadata["last_assistant_message"] = last_message
     if prior is not None and isinstance(getattr(prior, "metadata", None), dict):
         metadata = {**prior.metadata, **metadata}
 
@@ -289,6 +298,12 @@ def task_state_to_engine_dict(state: Any) -> dict[str, Any]:
         "decisions": decisions,
         "actions": actions,
         "next_action": str(get("next_action") or ""),
+        "pending_proposal": (
+            dict((metadata or {}).get("pending_proposal"))
+            if isinstance((metadata or {}).get("pending_proposal"), Mapping)
+            else {}
+        ),
+        "last_assistant_message": str((metadata or {}).get("last_assistant_message") or ""),
         "phase": str(get("phase") or ""),
         "mode": str((metadata or {}).get("mode") or "adaptive"),
     }
@@ -409,7 +424,7 @@ class EngineStateBridge:
                 recovered = None
                 try:
                     recovered = self._manager.load(status["task_id"] or task_id)
-                except Exception:  # noqa: BLE001 - reported by the status above
+                except Exception:
                     recovered = None
                 if recovered is not None:
                     self._task = recovered
@@ -421,7 +436,7 @@ class EngineStateBridge:
                     status["task_id"],
                     ",".join(str(n) for n in status["notes"]) or "no notes",
                 )
-        except Exception as exc:  # noqa: BLE001 - never break session start
+        except Exception as exc:
             status["action"] = "error"
             status["ok"] = False
             status["error"] = f"{type(exc).__name__}: {exc}"
@@ -442,7 +457,7 @@ class EngineStateBridge:
             status["closed"] = True
             self.closed = True
             self.store_status["closed"] = True
-        except Exception as exc:  # noqa: BLE001
+        except Exception as exc:
             status["error"] = f"{type(exc).__name__}: {exc}"
             self.errors += 1
             self.store_status["closed"] = False
@@ -480,7 +495,7 @@ class EngineStateBridge:
             )
             self.open()
             return True
-        except Exception:  # noqa: BLE001 - a failed reopen is reported, not raised
+        except Exception:
             self.errors += 1
             logger.warning("sssm: could not reopen the store", exc_info=True)
             return False
@@ -497,7 +512,7 @@ class EngineStateBridge:
             if isinstance(result, Mapping) and result.get("committed"):
                 self._maybe_prune()
             return result
-        except Exception as exc:  # noqa: BLE001 - the sink never breaks a turn
+        except Exception as exc:
             self.errors += 1
             self.last_error = f"{type(exc).__name__}: {exc}"
             return {"error": self.last_error}
@@ -521,13 +536,13 @@ class EngineStateBridge:
             return
         try:
             keep = int(self._manager._cfg("keep_versions", 200))  # type: ignore[attr-defined]
-        except Exception:  # noqa: BLE001 - config is advisory here
+        except Exception:
             keep = 200
         try:
             removed = int(prune(task_id, keep=max(50, keep)) or 0)
             if removed:
                 logger.debug("sssm: pruned %s version(s) from task %s", removed, task_id)
-        except Exception:  # noqa: BLE001 - retention must never break a turn
+        except Exception:
             logger.warning("sssm: retention pass failed for %s", task_id, exc_info=True)
 
     def _ensure_task(self, payload: Mapping[str, Any]) -> Any:
