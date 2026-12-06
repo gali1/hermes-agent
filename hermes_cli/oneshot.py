@@ -655,6 +655,17 @@ def _linger_for_background_completions() -> None:
     process_registry.wait_for_pending_completions(None)
 
 
+def _end_context_engine(agent, session_id: str, messages: list) -> None:
+    """Deliver the context engine's session-end boundary for a one-shot run.
+
+    Fail-open by contract: teardown must never turn a completed run into a failure.
+    """
+    engine = getattr(agent, "context_compressor", None)
+    ender = getattr(engine, "on_session_end", None)
+    if callable(ender):
+        ender(session_id, messages)
+
+
 def _close_agent(agent, session_db, relay_session_id=None) -> None:
     """Teardown mirroring gateway/run.py:_cleanup_agent_resources (NOT cli.py:_run_cleanup):
     oneshot has no _active_agent_ref and the hard-exit path skips finalizers."""
@@ -673,6 +684,16 @@ def _close_agent(agent, session_db, relay_session_id=None) -> None:
                 reason="shutdown"))
         session_messages = getattr(agent, "_session_messages", None)
         memory_args = (session_messages,) if isinstance(session_messages, list) else ()
+        # The CLI path delivers context-engine ``on_session_end`` on /new and on exit; one-shot has no
+        # such boundary, so an engine attached here never commits its final state. Without that commit
+        # a session that ended on an offer ("say the word and I'll fix both") leaves no task row, and a
+        # later ``--resume`` of it has nothing to resolve "do it" against. Mirror the CLI ordering:
+        # engine boundary first (cheap, synchronous), then the LLM-bound memory-provider shutdown.
+        _quietly("context engine session end", lambda: _end_context_engine(
+            agent,
+            getattr(agent, "session_id", "") or relay_session_id or "",
+            session_messages if isinstance(session_messages, list) else [],
+        ))
         _quietly("memory/context cleanup", lambda: agent.shutdown_memory_provider(*memory_args))
         _quietly("agent cleanup", lambda: agent.close())
     # agent.close() ends the session but leaves the connection open; close it to checkpoint the WAL.
