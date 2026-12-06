@@ -134,6 +134,12 @@ SKIP_NO_ELIGIBLE = "no_eligible_model"            # every candidate failed a har
 SKIP_ALREADY_CURRENT = "already_current"          # the current model is the top-ranked one
 SKIP_WITHIN_THRESHOLD = "within_stability_threshold"  # a better model exists but not by enough
 SKIP_ERROR = "error"                              # routing raised and the current model was kept
+# A cheaper rival exists and would win on score, but moving mid-session is the operator's
+# explicit opt-in (``switch_on_cost``): a model change invalidates the provider's prompt cache.
+SKIP_SWITCH_ON_COST = "switch_on_cost_disabled"
+# A cheaper rival beats the threshold but does not save enough over the remaining turns to pay
+# for the cache churn of moving (C3, ``estimate_switch_cost``).
+SKIP_COST_NOT_AMORTIZED = "switch_cost_not_amortized"
 # The agent is running the Mixture-of-Agents facade. Routing is skipped deliberately: MoA is a
 # runtime the user chose, and scoring a replacement would dismantle the fan-out. This is a
 # distinct reason from "disabled" — a status view that reported "disabled" while MoA was active
@@ -413,6 +419,88 @@ def estimate_cost(
     return first_attempt + retries * retry
 
 
+def _rate_or_input(published: Optional[float], cost_in: float) -> float:
+    """A cache price the catalog publishes, or the normal input rate when it is unpublished.
+
+    ``None`` means "not published", never "free": charging an unpublished cache price as zero
+    would make every cache-touching model look cheaper than it is. A published ``0.0`` is
+    honoured exactly (some providers do serve cache reads for free).
+    """
+    if published is None:
+        return float(cost_in)
+    try:
+        return float(published)
+    except (TypeError, ValueError):
+        return float(cost_in)
+
+
+def estimate_switch_cost(
+    incumbent: ModelOption,
+    candidate: ModelOption,
+    profile: RequestProfile,
+    turns_remaining: Optional[int] = None,
+) -> float:
+    """Expected extra cost of moving a live conversation from *incumbent* to *candidate* (C3).
+
+    Same currency and per-1M-token units as :func:`estimate_cost`, so a saving computed with
+    ``estimate_cost`` is directly comparable. Three terms make up the price of moving:
+
+    * **Lost cache-read benefit on the incumbent.** The prefix already cached for this
+      conversation was being read at the incumbent's cache-read rate; after the move that
+      discount is gone. ``profile.cached_input_ratio * est_input_tokens *
+      (incumbent.cost_in - incumbent_read_rate)``. When the incumbent publishes no cache
+      price, its read rate IS the input rate, so this term is zero — the session was never
+      getting a discount to lose.
+    * **Cache-write charge on the candidate.** The same prefix must be written into the new
+      model's cache before it can be read. ``write_ratio * est_input_tokens *
+      candidate_write_rate``, where ``write_ratio`` is ``profile.cache_write_ratio`` when the
+      caller knows it and 1.0 on a first touch (nothing is cached on the candidate yet).
+      An unpublished write price is charged the normal input rate, never zero.
+    * **Expected retries differential.** A retry re-sends the prompt (a cache read on either
+      model) and regenerates the output, so each model has its own per-retry price. The
+      difference is charged once per remaining turn, because the retry risk recurs every
+      turn: ``turns_remaining * expected_retries * (candidate_retry - incumbent_retry)``.
+      It is usually negative (the cheaper model is cheaper to retry too) and therefore
+      reduces the cost of moving.
+
+    ``turns_remaining`` defaults to 1 when the caller has no estimate; the configuration's
+    ``cache_amortize_turns`` is the engine's own default (C1). Pure arithmetic: no I/O, no
+    catalog, no clock, and prices are read independently so a model that publishes only one
+    of the two cache prices is priced correctly.
+
+    A switch forced by a hard constraint (the incumbent cannot serve the turn at all) is NOT
+    priced by this function: :func:`select_model` bypasses it and says so in its reason.
+    """
+    turns = _clamp_count(1 if turns_remaining is None else turns_remaining) or 1
+    prompt_tokens = max(0.0, float(profile.est_input_tokens))
+    read_ratio = _clamp_ratio(profile.cached_input_ratio)
+    write_ratio = _clamp_ratio(profile.cache_write_ratio)
+    # A zero write ratio means "nothing cached on the candidate yet": the whole prefix is
+    # written once (first touch), which is the charge the move itself causes.
+    if write_ratio <= 0.0:
+        write_ratio = 1.0
+
+    incumbent_read_rate = _rate_or_input(incumbent.cost_cache_read, incumbent.cost_in)
+    candidate_write_rate = _rate_or_input(candidate.cost_cache_write, candidate.cost_in)
+    lost_cache_benefit = read_ratio * prompt_tokens * max(
+        0.0, float(incumbent.cost_in) - incumbent_read_rate)
+    cache_write_charge = write_ratio * prompt_tokens * candidate_write_rate
+
+    retries = _clamp_count(profile.expected_retries)
+    output_tokens = max(0.0, float(profile.est_output_tokens)) + _clamp_count(
+        profile.reasoning_tokens)
+
+    def _retry_price(option: ModelOption) -> float:
+        read_rate = _rate_or_input(option.cost_cache_read, option.cost_in)
+        return prompt_tokens * read_rate + output_tokens * float(option.cost_out)
+
+    retry_differential = 0.0
+    if retries:
+        retry_differential = turns * retries * (_retry_price(candidate) - _retry_price(incumbent))
+
+    return (lost_cache_benefit + cache_write_charge + retry_differential) / 1_000_000.0
+
+
 def is_eligible(option: ModelOption, profile: RequestProfile,
                 allow_unknown: bool = True) -> bool:
     """Hard constraints. A model failing any of these is never scored.
@@ -577,6 +665,60 @@ def rank_candidates(
     return ranked, cheapest, fallback_cost
 
 
+def _find_in_pool(pool: Sequence[ModelOption], name: str,
+                  provider: Optional[str]) -> Optional[ModelOption]:
+    """The incumbent's own entry in the candidate pool, by identity when known."""
+    for option in pool:
+        if option.name != name:
+            continue
+        if provider and option.provider and option.provider != provider:
+            continue
+        return option
+    return None
+
+
+def _median_price_proxy(ranked: Sequence[Tuple[float, ModelOption]], profile: RequestProfile,
+                        name: str, provider: Optional[str]) -> Optional[ModelOption]:
+    """A stand-in for an incumbent the candidate list does not describe.
+
+    The module charges an unpriced model the median known price, never zero (see
+    :func:`score_model`); an incumbent the pool cannot describe is the same kind of unknown, so
+    the median eligible price is the honest estimate of what the session is paying now.
+    """
+    priced = [(estimate_cost(option, profile), option) for _score, option in ranked
+              if (option.cost_in or option.cost_out)]
+    if not priced:
+        return None
+    median = statistics.median(cost for cost, _option in priced)
+    closest = min(priced, key=lambda pair: abs(pair[0] - median))[1]
+    return ModelOption(name=name, provider=provider or "", cost_in=closest.cost_in,
+                       cost_out=closest.cost_out, tier_rank=closest.tier_rank)
+
+
+def _down_switch_refusal(incumbent: ModelOption, candidate: ModelOption,
+                         profile: RequestProfile, st: "RoutingSettings", mid_session: bool,
+                         *, turns_remaining: int, incumbent_cost: float,
+                         candidate_cost: float) -> Optional[Tuple[str, str]]:
+    """Why a cheaper *candidate* must not take the turn, or ``None`` when it may.
+
+    Three gates, in the order the operator would ask them: is moving even allowed mid-session
+    (``switch_on_cost``)? does the saving over the remaining turns pay for the cache churn
+    (C3)? The stability threshold is checked by the caller before this point.
+    """
+    if mid_session and not st.switch_on_cost:
+        return (SKIP_SWITCH_ON_COST,
+                f"keeping {incumbent.name}: moving to the cheaper {candidate.name} mid-session "
+                "needs switch_on_cost (a model change drops the provider's prompt cache)")
+    switch_cost = estimate_switch_cost(incumbent, candidate, profile, turns_remaining)
+    net_saving = (incumbent_cost - candidate_cost) * turns_remaining
+    if net_saving <= switch_cost:
+        return (SKIP_COST_NOT_AMORTIZED,
+                f"keeping {incumbent.name}: {candidate.name} saves {net_saving:.6f} over "
+                f"{turns_remaining} turn(s) but costs {switch_cost:.6f} to move "
+                "(cache rewrite plus retry differential)")
+    return None
+
+
 def select_model(
     options: Sequence[ModelOption],
     profile: RequestProfile,
@@ -586,6 +728,8 @@ def select_model(
     min_improvement: float = 0.15,
     settings: Optional["RoutingSettings"] = None,
     fallback_options: Optional[Sequence[ModelOption]] = None,
+    mid_session: bool = False,
+    turns_remaining: Optional[int] = None,
 ) -> RoutingDecision:
     """Pick the best eligible model, holding the current one unless clearly beaten.
 
@@ -593,6 +737,16 @@ def select_model(
     tools, the caller restricted routing to a preferred list, and that list holds no model that
     is known to call tools, the pool is widened to tool-capable catalog models instead of
     returning "no eligible model" — and the reason says so.
+
+    ``mid_session`` says the conversation already has turns behind it, so moving is expensive:
+    the provider's prompt cache is warm on the incumbent and a switch throws that away. Only a
+    *cheaper* candidate is gated on it (``switch_on_cost`` plus :func:`estimate_switch_cost`);
+    a capable model that wins on score still takes the turn, and a replacement forced by a hard
+    constraint is never damped at all. The default (``False``) is "first turn of a session", so
+    existing callers keep exactly the decision they had.
+
+    ``turns_remaining`` is the caller's better estimate of the horizon a down-switch must
+    amortise over; ``settings.cache_amortize_turns`` is used when it is absent.
     """
     st = settings or RoutingSettings()
     threshold = st.stability_threshold if settings is not None else min_improvement
@@ -608,11 +762,16 @@ def select_model(
             reason += " (preferred list has no tool-capable model"
             reason += "; tool fallback found none in the catalog)" if st.allow_tool_fallback \
                 else "; set allow_tool_fallback to widen)"
+        # Keep the incumbent rather than raising or returning a half-decision: no eligible
+        # candidate means there is nothing to move to, and the caller keeps what it has.
+        logger.info("model routing: %s; keeping %s", reason, current or "the current model")
         return RoutingDecision(
             model=None, provider="", reason=reason,
             score=0.0, profile=profile, candidates=0, skip_reason=SKIP_NO_ELIGIBLE)
 
     best_score, best = ranked[0]
+    turns = st.cache_amortize_turns if turns_remaining is None else max(
+        1, _clamp_count(turns_remaining) or 1)
     # tool_calls_only: the configured default model is the assistant for the turn, and the
     # pool exists to serve capabilities it lacks — not to compete with it. An eligible
     # incumbent is never displaced: not for price, not for a better score. (Same semantics
@@ -641,6 +800,8 @@ def select_model(
             score=0.0, profile=profile, candidates=len(ranked),
             skip_reason=SKIP_ALREADY_CURRENT)
     if current:
+        incumbent: Optional[ModelOption] = None
+        incumbent_score = 0.0
         for rank_score, option in ranked:
             if option.name != current:
                 continue
@@ -650,19 +811,101 @@ def select_model(
             # fallback for callers that cannot tell us the provider.
             if current_provider and option.provider and option.provider != current_provider:
                 continue
-            if option is best:
-                return RoutingDecision(
-                    model=current, provider=option.provider,
-                    reason="current model is already the best for this request",
-                    score=rank_score, profile=profile, candidates=len(ranked),
-                    skip_reason=SKIP_ALREADY_CURRENT)
-            if rank_score >= best_score - threshold:
-                return RoutingDecision(
-                    model=current, provider=option.provider,
-                    reason=f"keeping current model (within {threshold:.2f} of best)",
-                    score=rank_score, profile=profile, candidates=len(ranked),
-                    skip_reason=SKIP_WITHIN_THRESHOLD)
+            incumbent, incumbent_score = option, rank_score
             break
+
+        if incumbent is not None:
+            # The incumbent CAN serve this turn. Two directions are now possible:
+            #   * a more capable model wins on score — the original decision, unchanged;
+            #   * a cheaper model wins on score — the new direction, gated on price.
+            if incumbent is best:
+                return RoutingDecision(
+                    model=current, provider=incumbent.provider,
+                    reason="current model is already the best for this request",
+                    score=incumbent_score, profile=profile, candidates=len(ranked),
+                    skip_reason=SKIP_ALREADY_CURRENT)
+            gain = best_score - incumbent_score
+            if gain <= threshold:
+                return RoutingDecision(
+                    model=current, provider=incumbent.provider,
+                    reason=f"keeping current model (within {threshold:.2f} of best)",
+                    score=incumbent_score, profile=profile, candidates=len(ranked),
+                    skip_reason=SKIP_WITHIN_THRESHOLD)
+            incumbent_cost = estimate_cost(incumbent, profile)
+            candidate_cost = estimate_cost(best, profile)
+            if candidate_cost < incumbent_cost:
+                refusal = _down_switch_refusal(
+                    incumbent, best, profile, st, mid_session, turns_remaining=turns,
+                    incumbent_cost=incumbent_cost, candidate_cost=candidate_cost)
+                if refusal is not None:
+                    skip_reason, why = refusal
+                    return RoutingDecision(
+                        model=current, provider=incumbent.provider, reason=why,
+                        score=incumbent_score, profile=profile, candidates=len(ranked),
+                        skip_reason=skip_reason)
+            reason = (f"best of {len(ranked)} eligible for {profile.tier}"
+                      + (f" ({', '.join(profile.reasons)})" if profile.reasons else ""))
+            if widened:
+                reason += ("; tool fallback: preferred list had no tool-capable model, "
+                           f"widened to {len(pool)} catalog candidates")
+            return RoutingDecision(
+                model=best.name, provider=best.provider, reason=reason,
+                score=best_score, profile=profile, candidates=len(ranked))
+
+        pool_incumbent = _find_in_pool(pool, current, current_provider)
+        if pool_incumbent is not None and not is_eligible(
+                pool_incumbent, profile, st.allow_unknown_metadata):
+            # The incumbent is in the pool but failed a hard constraint: it cannot serve this
+            # turn at all, so replacing it is not a cost or stability decision. The threshold
+            # and the C3 switch-cost check are bypassed, and the reason names the constraint so
+            # the operator can tell this apart from a preference.
+            constraint = _exclusion_reason(pool_incumbent, profile, st)
+            if best.context_window and best.context_window < profile.est_input_tokens:
+                # The only eligible rival cannot hold the live conversation either: keep the
+                # incumbent. (``best`` came from ``ranked``, so this is a defensive guard on a
+                # contract, not an expected path.)
+                return RoutingDecision(
+                    model=current, provider=pool_incumbent.provider,
+                    reason=(f"keeping {current}: {constraint}; the conversation needs "
+                            f"{profile.est_input_tokens} input tokens, which {best.name} "
+                            "cannot hold"),
+                    score=0.0, profile=profile, candidates=len(ranked),
+                    skip_reason=SKIP_ALREADY_CURRENT)
+            return RoutingDecision(
+                model=best.name, provider=best.provider,
+                reason=(f"replacing {pool_incumbent.provider or current_provider or ''}/{current}"
+                        f": {constraint}; a hard-constraint switch bypasses the stability "
+                        "threshold and the switch-cost check"),
+                score=best_score, profile=profile, candidates=len(ranked))
+
+        # The incumbent is simply absent from the candidate list (a default model outside the
+        # configured pool, say). Its price and score are unknown, so this used to fall through
+        # to ``return best`` with no gate at all. It is a down-switch: mid-session it needs the
+        # operator's opt-in, and when it moves it must still pay for the cache churn, priced
+        # against the median eligible price (the module's standing estimate for an unknown).
+        if mid_session and not st.switch_on_cost:
+            return RoutingDecision(
+                model=current, provider=current_provider or "",
+                reason=(f"keeping {current}: it is not in the candidate list, and a mid-session "
+                        "move needs switch_on_cost"),
+                score=0.0, profile=profile, candidates=len(ranked),
+                skip_reason=SKIP_SWITCH_ON_COST)
+        if mid_session:
+            proxy = _median_price_proxy(ranked, profile, current, current_provider)
+            if proxy is not None:
+                proxy_cost = estimate_cost(proxy, profile)
+                candidate_cost = estimate_cost(best, profile)
+                if candidate_cost < proxy_cost:
+                    refusal = _down_switch_refusal(
+                        proxy, best, profile, st, mid_session, turns_remaining=turns,
+                        incumbent_cost=proxy_cost, candidate_cost=candidate_cost)
+                    if refusal is not None:
+                        skip_reason, why = refusal
+                        return RoutingDecision(
+                            model=current, provider=current_provider or "", reason=why,
+                            score=0.0, profile=profile, candidates=len(ranked),
+                            skip_reason=skip_reason)
+
     reason = (f"best of {len(ranked)} eligible for {profile.tier}"
               + (f" ({', '.join(profile.reasons)})" if profile.reasons else ""))
     if widened:
@@ -732,6 +975,14 @@ class RoutingSettings:
     # preferred list, widen to the catalog instead of returning no candidates. False by
     # default so an existing config routes exactly as before.
     allow_tool_fallback: bool = False
+    # C1: allow a *cheaper* model to take over mid-session. Off by default, because a model
+    # change invalidates the provider's prompt cache; the first turn of a session and any
+    # hard-constraint replacement are never gated by this.
+    switch_on_cost: bool = False
+    # C1/C3: the number of remaining turns over which a down-switch must pay for itself.
+    # Three is the shipped assumption; a caller that knows the real remaining horizon can
+    # pass its own estimate to ``select_model``.
+    cache_amortize_turns: int = 3
     models: Tuple[Any, ...] = ()
 
     @property
@@ -753,6 +1004,13 @@ def parse_settings(raw: Any) -> RoutingSettings:
     except (TypeError, ValueError):
         threshold = 0.15
     models = raw.get("models")
+    amortize = raw.get("cache_amortize_turns", 3)
+    try:
+        amortize = int(amortize)
+    except (TypeError, ValueError):
+        amortize = 3
+    if amortize <= 0:
+        amortize = 3
     return RoutingSettings(
         enabled=bool(raw.get("enabled", False)),
         strategy=strategy,
@@ -762,13 +1020,15 @@ def parse_settings(raw: Any) -> RoutingSettings:
         preferred_models_only=bool(raw.get("preferred_models_only", False)),
         preferred_models_only_explicit="preferred_models_only" in raw,
         allow_tool_fallback=bool(raw.get("allow_tool_fallback", False)),
+        switch_on_cost=bool(raw.get("switch_on_cost", False)),
+        cache_amortize_turns=amortize,
         models=tuple(models) if isinstance(models, (list, tuple)) else (),
     )
 
 
 ROUTING_STRATEGIES = ("automatic", "cost", "quality", "tool_calls_only")
 _ROUTING_BOOL_KEYS = ("enabled", "preferred_models_only", "allow_unknown_metadata",
-                      "cost_optimization", "allow_tool_fallback")
+                      "cost_optimization", "allow_tool_fallback", "switch_on_cost")
 
 
 def validate_routing_config(raw: Any) -> List[str]:
@@ -801,6 +1061,18 @@ def validate_routing_config(raw: Any) -> List[str]:
     for key in _ROUTING_BOOL_KEYS:
         if key in raw and not isinstance(raw[key], bool):
             problems.append(f"{key} must be true or false")
+    if "cache_amortize_turns" in raw:
+        value = raw["cache_amortize_turns"]
+        try:
+            turns = int(value)
+            exact = float(value)
+        except (TypeError, ValueError):
+            problems.append(
+                f"cache_amortize_turns must be a positive integer (got {value!r})")
+        else:
+            if isinstance(value, bool) or turns <= 0 or turns != exact:
+                problems.append(
+                    f"cache_amortize_turns must be a positive integer (got {value!r})")
     return problems
 
 
@@ -1077,6 +1349,212 @@ def _stamp_routed_by(agent: Any) -> None:
         pass
 
 
+#: Text the routing notice starts with on every surface (C5/C6), so CLI, status rail and the
+#: gateway reply line are recognisably the same event.
+ROUTING_NOTICE_PREFIX = "\u21c4 routing: "
+
+#: Expected thinking budget per effort level, in tokens. Cost-model assumptions only: they are
+#: priced at the output rate by :func:`estimate_cost` and never sent to a provider. A level the
+#: ladder does not name costs zero, which is the shipped assumption for "no reasoning config".
+_EFFORT_THINKING_TOKENS = {
+    "none": 0,
+    "minimal": 1_024,
+    "low": 2_048,
+    "medium": 4_096,
+    "high": 8_192,
+    "xhigh": 16_384,
+    "max": 32_768,
+    "ultra": 65_536,
+}
+
+
+def routing_switch_notice(previous: Any, model: Any, tier: str, why: str) -> str:
+    """The one user-visible line for a real routing switch (C5/C6)."""
+    return f"{ROUTING_NOTICE_PREFIX}{previous} \u2192 {model} \u00b7 {tier} \u00b7 {why}"
+
+
+def _agent_live_context_tokens(agent: Any) -> Optional[int]:
+    """The prompt size of the agent's last request, or ``None`` when it has never run one."""
+    try:
+        value = getattr(agent, "_last_prompt_size_tokens", None)
+        if value is None:
+            return None
+        value = int(value)
+        return value if value > 0 else None
+    except Exception:  # pragma: no cover - defensive
+        return None
+
+
+def _agent_mid_session(agent: Any) -> bool:
+    """True when this is not the first user turn of the session.
+
+    ``_user_turn_count`` is incremented before the routing hook runs, so the first turn sees 1.
+    An agent that does not count turns is treated as a first turn: the gate can only make the
+    engine *more* conservative mid-session, and a caller that cannot say must not be assumed
+    to be mid-session.
+    """
+    try:
+        return int(getattr(agent, "_user_turn_count", 0) or 0) > 1
+    except Exception:  # pragma: no cover - defensive
+        return False
+
+
+def _agent_output_budget(agent: Any) -> Optional[int]:
+    """The turn's remaining output budget, when the agent has one."""
+    try:
+        value = getattr(agent, "max_tokens", None)
+        if value is None:
+            return None
+        value = int(value)
+        return value if value > 0 else None
+    except Exception:  # pragma: no cover - defensive
+        return None
+
+
+def _agent_cached_input_ratio(agent: Any) -> float:
+    """1.0 when the provider reported a prompt-cache hit on the last turn, else 0.0."""
+    try:
+        usage = getattr(agent, "_last_turn_usage", None)
+        if not isinstance(usage, dict):
+            return 0.0
+        return 1.0 if int(usage.get("cache_read_tokens") or 0) > 0 else 0.0
+    except Exception:  # pragma: no cover - defensive
+        return 0.0
+
+
+def _agent_cache_write_ratio(agent: Any) -> float:
+    """1.0 when the model changed since the last request, else 0.0.
+
+    A switch means the next request writes the whole prefix into the new model's cache; the
+    previous request was on a different model, so nothing of this conversation is warm there.
+    """
+    try:
+        seen = getattr(agent, "_routing_last_model", None)
+        current = getattr(agent, "model", None)
+        return 1.0 if (seen and current and str(seen) != str(current)) else 0.0
+    except Exception:  # pragma: no cover - defensive
+        return 0.0
+
+
+def _agent_reasoning_tokens(agent: Any) -> int:
+    """The effort's expected thinking budget, in tokens (0 when thinking is off or unknown)."""
+    try:
+        config = getattr(agent, "reasoning_config", None)
+        effort = None
+        try:
+            from agent.reasoning_effort import requested_effort
+            effort = requested_effort(config if isinstance(config, dict) else None)
+        except Exception:
+            if isinstance(config, dict) and config.get("enabled") is not False:
+                effort = str(config.get("effort") or "").strip().lower() or None
+        return int(_EFFORT_THINKING_TOKENS.get(str(effort or "").lower(), 0))
+    except Exception:  # pragma: no cover - defensive
+        return 0
+
+
+def _live_request_profile(agent: Any, text: Any, *, needs_tools: bool) -> RequestProfile:
+    """Classify the turn, then price it against the LIVE conversation (C4).
+
+    ``classify_request`` sees only the incoming message, which under-prices every turn after
+    the first: the cached prefix is what a switch actually throws away. So each cost-model
+    field is replaced with the agent's own live value when it has one, and left at the
+    text-based estimate (with a debug line) when it does not. Never raises: routing must never
+    break a turn.
+    """
+    from dataclasses import replace
+
+    base = classify_request(text, needs_tools=needs_tools)
+    changes: Dict[str, Any] = {}
+
+    live_context = _agent_live_context_tokens(agent)
+    if live_context is not None:
+        body, _images, _audio, _files = _content_parts(text)
+        changes["est_input_tokens"] = live_context + estimate_tokens(body)
+    else:
+        logger.debug("model routing: no live context size on the agent; using the text estimate")
+
+    budget = _agent_output_budget(agent)
+    if budget is not None:
+        changes["est_output_tokens"] = budget
+    else:
+        logger.debug("model routing: no live output budget on the agent; using the text estimate")
+
+    changes["cached_input_ratio"] = _agent_cached_input_ratio(agent)
+    changes["cache_write_ratio"] = _agent_cache_write_ratio(agent)
+    changes["reasoning_tokens"] = _agent_reasoning_tokens(agent)
+    try:
+        return replace(base, **changes)
+    except Exception:  # pragma: no cover - defensive
+        return base
+
+
+def _remember_routing_model(agent: Any) -> None:
+    """Remember which model served the last routed request; never raises."""
+    try:
+        agent._routing_last_model = getattr(agent, "model", None)
+    except Exception:  # pragma: no cover - defensive
+        pass
+
+
+def _record_switch_notice(agent: Any, notice: str) -> None:
+    """Record the pending gateway prefix for this turn (C6); never raises."""
+    try:
+        agent._routing_switch_notice = notice
+        agent._routing_switch_notice_turn = getattr(agent, "_user_turn_count", None)
+    except Exception:  # pragma: no cover - defensive
+        pass
+
+
+def _emit_switch_notice(agent: Any, notice: str) -> None:
+    """Emit the C5 line exactly once per switch; never raises, never breaks the turn."""
+    try:
+        if getattr(agent, "_routing_switch_notice", None) == notice:
+            # The same switch already announced itself and the line has not been consumed.
+            return
+    except Exception:  # pragma: no cover - defensive
+        pass
+    try:
+        agent._buffer_diagnostic_status(notice)
+    except Exception:
+        logger.debug("model routing: switch notice could not be emitted", exc_info=True)
+    _record_switch_notice(agent, notice)
+
+
+def consume_routing_switch_notice(agent: Any, turn: Any = None) -> Optional[str]:
+    """The pending gateway prefix for *turn*, cleared by the first read (C6).
+
+    Only the turn in which the switch happened has a notice; a later turn reads ``None``. The
+    read is destructive so the line can be prefixed to one reply exactly once.
+    """
+    try:
+        notice = getattr(agent, "_routing_switch_notice", None)
+        if not notice:
+            return None
+        recorded = getattr(agent, "_routing_switch_notice_turn", None)
+        if turn is not None and recorded is not None and str(turn) != str(recorded):
+            return None
+        agent._routing_switch_notice = None
+        agent._routing_switch_notice_turn = None
+        return str(notice)
+    except Exception:  # pragma: no cover - defensive
+        return None
+
+
+def prefix_routing_switch_notice(agent: Any, reply: Any, turn: Any = None) -> Any:
+    """Prefix the C6 line to the turn's first reply, reusing the exact C5 string.
+
+    The reply body is untouched apart from the leading line, so reasoning text is never
+    duplicated. A reply that already carries the line is returned unchanged.
+    """
+    notice = consume_routing_switch_notice(agent, turn=turn)
+    if not notice or not isinstance(reply, str):
+        return reply
+    body = reply.lstrip("\n")
+    if body.startswith(notice):
+        return body
+    return f"{notice}\n{body}" if body else notice
+
+
 def maybe_apply_model_routing(agent: Any, text: Any, *,
                               needs_tools: bool = False) -> Optional[RoutingDecision]:
     """Apply routing for one turn when enabled. Returns the decision, or None if inert.
@@ -1129,7 +1607,7 @@ def maybe_apply_model_routing(agent: Any, text: Any, *,
             options = options_from_catalog(str(getattr(agent, "provider", "") or ""))
         if not options:
             return None
-        profile = classify_request(text or "", needs_tools=needs_tools)
+        profile = _live_request_profile(agent, text or "", needs_tools=needs_tools)
         # §7.7: the catalog is only consulted when the opt-in can actually matter — a
         # preferred-only pool, a tool requirement, and allow_tool_fallback. Cache-only, so a
         # turn never waits on a network fetch.
@@ -1150,7 +1628,9 @@ def maybe_apply_model_routing(agent: Any, text: Any, *,
             options, profile,
             current=getattr(agent, "model", None),
             current_provider=current_provider, settings=st,
-            fallback_options=fallback_options)
+            fallback_options=fallback_options,
+            mid_session=_agent_mid_session(agent),
+            turns_remaining=st.cache_amortize_turns)
         # Same identity rule as the selector: switching to an identically named model on a
         # different provider is a real switch, so the name alone is not "unchanged".
         same_identity = (
@@ -1161,14 +1641,27 @@ def maybe_apply_model_routing(agent: Any, text: Any, *,
             # A keep is still this engine's decision for the turn; a skip or an exception is
             # not, and must leave the stamp clear so a failure cannot look like a decision.
             _stamp_routed_by(agent)
+            _remember_routing_model(agent)
             if decision.skip_reason:
                 logger.debug("model routing [engine=%s]: keeping %s (%s)", ROUTED_BY_ENGINE,
                              getattr(agent, "model", None), decision.skip_reason)
             return decision
-        from agent.agent_runtime_helpers import switch_model
         previous = getattr(agent, "model", None)
-        switch_model(agent, decision.model, decision.provider or agent.provider)
+        try:
+            from agent.agent_runtime_helpers import switch_model
+            switch_model(agent, decision.model, decision.provider or agent.provider)
+        except Exception:
+            # A failed switch leaves the turn on the incumbent; routing must never break it.
+            logger.warning("model routing: switch to %s failed; keeping %s",
+                           decision.model, previous, exc_info=True)
+            return None
         _stamp_routed_by(agent)
+        # C5: one line, right after the switch and before the turn's first token, so the user
+        # sees which model is answering while it answers. A keep/skip never reaches this point,
+        # and `_emit_switch_notice` refuses a second line for the same turn.
+        notice = routing_switch_notice(previous, decision.model, profile.tier, decision.reason)
+        _emit_switch_notice(agent, notice)
+        _remember_routing_model(agent)
         logger.info("model routing [engine=%s]: %s -> %s (%s)", ROUTED_BY_ENGINE, previous,
                     decision.model, decision.reason)
         return decision
@@ -1282,6 +1775,8 @@ def explain_routing(
             "cost_optimization": st.cost_optimization,
             "preferred_models_only": st.preferred_models_only,
             "allow_tool_fallback": st.allow_tool_fallback,
+            "switch_on_cost": st.switch_on_cost,
+            "cache_amortize_turns": st.cache_amortize_turns,
         },
         "candidate_source": source,
         # Whether the metadata layer could answer at all.  With a dead catalog every
