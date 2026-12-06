@@ -380,7 +380,7 @@ class ContextCompactionEngine:
             limit = self._state_budget_chars()
 
         block = ""
-        for level in range(4):
+        for level in range(5):
             block = self._render_state_block(state, level)
             if len(block) <= limit:
                 return block
@@ -399,7 +399,7 @@ class ContextCompactionEngine:
             f'<sssm_state version="{version}" task="{_xml_attr(task_id)}" format="{fmt}">'
         ]
 
-        lines.extend(self._objective_lines(state))
+        lines.extend(self._objective_lines(state, level))
 
         pinned = [
             req
@@ -411,8 +411,16 @@ class ContextCompactionEngine:
             lines.append("HARD CONSTRAINTS / PINNED:")
             for req in sorted(pinned, key=lambda r: str(_attr(r, "id", ""))):
                 kind = _attr(req, "kind", "constraint")
+                text = _attr(req, "text", "")
+                if level >= 4:
+                    # Level 4 is the last fit attempt: keep every pinned id, one short line each.
+                    text = _clip_sentence(text, 90)
+                elif level >= 3:
+                    # Deepest levels must fit the budget: keep every pinned constraint
+                    # (the section is never dropped) but clip its prose, not its identity.
+                    text = _clip_sentence(text, 120)
                 lines.append(
-                    f"  - [{_attr(req, 'id', '?')}] ({kind}) {_attr(req, 'text', '')}"
+                    f"  - [{_attr(req, 'id', '?')}] ({kind}) {text}"
                 )
 
         phase = _one_line(_attr(state, "phase", ""))
@@ -458,14 +466,21 @@ class ContextCompactionEngine:
             if _attr(a, "status", "") == "observed_failure"
         ]
         if failed:
+            # Keep the newest failures: the oldest are the most likely to be stale, and an
+            # unbounded list was 3k+ chars of the block on its own (26 entries live), which
+            # forced every request into the truncated fallback.
+            cap = (None, 12, 8, 6, 3)[min(level, 4)]
+            shown = failed if cap is None else failed[-cap:]
             lines.append("FAILED ACTIONS:")
-            for action in failed:
+            for action in shown:
                 intent = _attr(action, "intent", "")
                 error = _one_line(_attr(action, "error", ""), 200)
                 tail = f": {error}" if error else ""
                 lines.append(
                     f"  - {intent}{tail}{_ev_tag([_attr(action, 'output_evidence_id', '')])}"
                 )
+            if len(shown) < len(failed):
+                lines.append(f"  - (+{len(failed) - len(shown)} earlier failures held in state)")
 
         questions = _dedupe(
             [str(q) for q in _attr(state, "open_questions", []) or [] if str(q).strip()]
@@ -528,7 +543,7 @@ class ContextCompactionEngine:
                     str(_attr(e, "id", "")),
                 ),
             )
-            limit = (None, 24, 12, 8)[min(level, 3)]
+            limit = (48, 24, 12, 8, 2)[min(level, 4)]
             shown = ordered[:limit] if limit is not None else ordered
             lines.append("EVIDENCE INDEX:")
             for ref in shown:
@@ -550,10 +565,14 @@ class ContextCompactionEngine:
         lines.append("</sssm_state>")
         return "\n".join(lines)
 
-    def _objective_lines(self, state: TaskState) -> list[str]:
+    def _objective_lines(self, state: TaskState, level: int = 0) -> list[str]:
         original = str(_attr(state, "objective_original", "") or "")
         current = str(_attr(state, "objective_current", "") or "")
         reason = _one_line(_attr(state, "objective_change_reason", ""), 240)
+        if level >= 4:
+            # Last fit attempt: keep both objective lines, bound their prose.
+            original = _clip_sentence(original, 220)
+            current = _clip_sentence(current, 220)
         lines = [f"OBJECTIVE (original): {original or '(not recorded)'}"]
         if current and current != original:
             suffix = f"  [changed: {reason}]" if reason else ""

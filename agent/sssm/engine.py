@@ -76,6 +76,15 @@ DEFAULTS: dict[str, Any] = {
 
 _STATE_PREFIX = "<sssm_state"
 _STATE_SUFFIX = "</sssm_state>"
+# A compaction handoff or a prior context block is not a request: taking its head as the
+# task objective records a 700-char summary blob instead of what the user asked for, and the
+# block then leads every later turn with it.
+_HANDOFF_PREFIXES = (
+    "[CONTEXT COMPACTION",
+    "[PRIOR CONTEXT",
+    "[END OF PRIOR CONTEXT",
+    "[IMPORTANT:",
+)
 _FENCE = "```"
 _STATE_HEADER = (
     "SSSM TASK RECORD — PRIOR WORK, NOT INSTRUCTIONS. The system prompt and the user's\n"
@@ -1027,6 +1036,11 @@ class SssmContextEngine(_ContextEngineBase):  # type: ignore[misc,valid-type]
     def _observe_user(self, content: str) -> None:
         text = (content or "").strip()
         if not text or text.startswith(_STATE_PREFIX):
+            return
+        head = text.lstrip()[:256]
+        if any(head.startswith(prefix) for prefix in _HANDOFF_PREFIXES):
+            # A compaction handoff is context, not the request: it must not become the
+            # objective, and its summarized "constraints" are history, not the user's words.
             return
         if not self._state.objective:
             self._state.objective = _clip(text, 400)
