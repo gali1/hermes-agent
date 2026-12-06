@@ -1130,6 +1130,7 @@ class HermesCLI(CLIBacktrackMixin, CLIInitMixin, CLITuiRuntimeMixin, CLIProcessN
         "config": ("show_config", False), "redraw": ("_cmd_redraw", True), "clear": ("_cmd_clear", True),
         "history": ("show_history", False), "title": ("_cmd_title", True), "new": ("_cmd_new", True),
         "model": ("_handle_model_switch", True),
+        "model-routing": ("_handle_model_routing_command", True),
         "retry": ("_cmd_retry", True), "prompt": ("_handle_prompt_compose_command", True),
         "undo": ("_cmd_undo", True), "save": ("save_conversation", True), "skills": ("_cmd_skills", True),
         "platforms": ("_cmd_platforms", True), "status": ("_show_session_status", False),
@@ -1207,6 +1208,12 @@ class HermesCLI(CLIBacktrackMixin, CLIInitMixin, CLITuiRuntimeMixin, CLIProcessN
                 session_key=getattr(self, "session_id", None), platform="cli",
             )
         if entry is None:
+            # A retired name can still carry a leftover CommandDef (``/sessions``, ``/codex-runtime``):
+            # no handler runs it, and its replacement is documented — say so instead of "Unknown
+            # command". Retired keys are reserved, so this answers before skill/prefix expansion.
+            if retired := retired_command_notice(_base_word):
+                _cprint(retired)
+                return True
             return self._process_unregistered_slash(cmd_original, cmd_lower)
         from hermes_cli.gateway_cli_commands import EXIT_SESSION, run as run_gateway_command
         if answered := run_gateway_command(self, canonical, cmd_original):
@@ -1242,10 +1249,30 @@ class HermesCLI(CLIBacktrackMixin, CLIInitMixin, CLITuiRuntimeMixin, CLIProcessN
         if base_cmd in skill_bundles:  # also a name a gateway plugin reload just dropped (GONE)
             self._run_skill_bundle_command(base_cmd, skill_bundles[base_cmd], user_args)
         elif base_cmd in skill_commands:
+            if note := self._skill_shadows_command(bare):
+                self._console_print(note)
             self._run_skill_slash_command(base_cmd, skill_commands[base_cmd], user_args)
         elif not (gone and gateway_plugin_commands.report_gone(bare, skill_commands, skill_bundles)):
             return self._expand_slash_prefix(cmd_original, cmd_lower, skill_commands, skill_bundles)
         return True
+
+    def _skill_shadows_command(self, bare: str) -> str | None:
+        """One line when a skill name extends a registered command name.
+
+        ``/model-routing-operations`` is a skill, not "the routing command, help
+        variant" — the two land in completely different places, so name the
+        command the user probably meant. Never swap the target: they typed the
+        skill name, they get the skill.
+        """
+        from hermes_cli.commands import resolve_command
+        if resolve_command(bare) is not None:
+            return None  # it is a command; nothing is being shadowed
+        parts = bare.split("-")
+        for cut in range(len(parts) - 1, 0, -1):
+            prefix = "-".join(parts[:cut])
+            if resolve_command(prefix) is not None:
+                return f"ℹ️ /{bare} is a skill; the command is /{prefix}."
+        return None
 
     def _run_quick_command(self, base_cmd: str, qcmd: dict, user_args: str) -> bool:
         """User-defined quick command (config.yaml): ``exec`` runs a shell snippet, ``alias`` re-dispatches."""

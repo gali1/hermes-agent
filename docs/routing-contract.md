@@ -46,23 +46,52 @@ selected even if it is cheapest:
 Score is a bounded **additive** combination, and the factor list is **not the same
 on the two sides** — the contract no longer pretends it is:
 
-- **oklab-1** (`agent/model_router.py:1087-1110`): capability, cost, reliability,
-  context fit, continuity, weighted by `strategy` — `cost`:
-  `0.35 / 0.55 / 0.05 / 0.05 / 0.0`; `quality`: `0.65 / 0.05 / 0.15 / 0.10 / 0.05`.
+- **oklab-1** (`agent/model_router.py`): capability, cost, reliability,
+  context fit, continuity, weighted by `strategy` through `_STRATEGY_WEIGHTS` —
+  `cost`: `0.35 / 0.55 / 0.05 / 0.05 / 0.0`; `quality`:
+  `0.65 / 0.05 / 0.15 / 0.10 / 0.05`; `tool_calls_only`:
+  `0.60 / 0.25 / 0.10 / 0.05 / 0.0`; `automatic` reads `smart_model_routing.weights`.
 - **bro-2** (`agent/model_routing.py:307-333`): capability minus an
   unknown-capability penalty minus a cost penalty; context is a **hard gate**
   (`:293`), not a score term; continuity is an incumbent rule, not a term.
 
+**How `weights` reaches an explicit strategy.** An operator-authored
+`smart_model_routing.weights` table is a **ratio table** (normalised to sum to 1),
+and it **scales** the active strategy's profile per dimension instead of replacing
+it: `w[d] ∝ strategy_profile[d] × weights[d]`, renormalised. So `cost: 0.55` under
+`strategy: cost` leans that strategy further towards price; it is not accepted,
+stored and discarded. Authorship is tracked by `RoutingConfig.weights_explicit`,
+set only by `from_dict`, which is what keeps an untouched config byte-identical to
+the shipped profile. Writing exactly the default table is a no-op (by definition —
+`--weights-default` must be a true reset). `automatic` has no profile of its own:
+there the table *is* the score.
+
 `reliability` is an **operator-declared preference, not a measured success rate**:
 nothing assigns `ModelCandidate.reliability`, the only source is
-`smart_model_routing.reliability`, and unknown reads as `0.5` (cold start). Because
-it is additive it can **promote** an equal-scored rival as well as demote one, so the
-older "only ever demotes / only more conservative" claim was wrong. Band: maximum
-swing is `0.05` under `strategy=cost` and `0.15` under `quality`; C5 keeps the
-incumbent when `gain <= stability_threshold`, so it decides first-turn picks and
-ties. It cannot alone dislodge an incumbent **at the default `stability_threshold` of
-0.15** — that is a threshold-dependent statement, not an absolute one: any configured
-threshold below 0.15 makes the 0.15 quality-strategy swing decisive on its own.
+`smart_model_routing.reliability`. **One convention governs both halves of the
+score**: an undeclared rate is a declared `0.5` (`_DEFAULT_RELIABILITY`) — the
+score term reads it through `effective_reliability()` and C4a charges the same
+rate in price. Because the term is additive it can **promote** an equal-scored
+rival as well as demote one, so the older "only ever demotes / only more
+conservative" claim was wrong. Band: the maximum swing is `0.05` under
+`strategy=cost` and `0.15` under `quality`, but an eligible incumbent also holds
+the `0.05` continuity term, so the **effective** gap the hysteresis sees is at
+most `0.10` (cost: `0.00`). C5 keeps the incumbent when
+`gain <= stability_threshold`, so with the declarations at their extremes
+(incumbent `0.0`, rivals `1.0`) the reliability term alone cannot cross a `0.10`
+threshold — it decides first-turn picks, ties, and any threshold set strictly
+below `0.10`. This is a threshold-dependent statement, not an absolute one, and it
+is measured, not assumed: `quality` keeps at `0.15` and at exactly `0.10`, and
+switches at `0.095` (`tests/agent/test_model_router.py::
+test_quality_crosses_just_below_the_continuity_offset`).
+
+**The map's shape.** `smart_model_routing.reliability` is keyed by the model name as
+written in `models`, and both `model` and `provider/model` are accepted. A bare key
+applies to that name on *any* provider in the pool, so a name that appears on two
+providers must be declared qualified; a declaration that is ambiguous, outside the
+pool, for an `exclude`d model, or for a catalog-deprecated model is **reported as a
+warning naming the model** (`reliability_declaration_warnings`, printed by
+`hermes model routing status` and by the shared writer) — never silently dropped.
 
 ### C4a — What "cost" means (oklab-1)
 
@@ -72,18 +101,28 @@ million tokens (the catalog's unit): uncached input at `cost_in`; cache-hit inpu
 discount is published; the answer at `cost_out`; reasoning tokens at `cost_out` and
 only for a model reporting reasoning support; images as a fixed 1600-token input
 equivalent (`_IMAGE_TOKEN_EQUIVALENT`) because models.dev has no per-image price; and
-**expected retries** = subtotal × `(1−p)/p` from a declared `reliability`, capped at
-1.0, and `0` when no reliability is declared. Cache credit is caller-supplied and only
+**expected retries** = subtotal × `(1−p)/p`. C4's single convention applies here too:
+`p` is the declared rate, and an **undeclared rate is `p = 0.5`**, i.e. **one
+expected retry** — silence is never priced as infallible, so an honest `0.8` is not
+the only model paying for its honesty. The charge is clamped at
+`_MAX_RETRY_FRACTION = 1.0` for ranking; the clamp is not a measurement, so the
+breakdown also reports `expected_retries_raw` (uncapped: `19.0` for a declared
+`0.05`, `null` for `0.0` = unbounded), and its `policy` string says the charge is
+capped. Cache credit is caller-supplied and only
 from the second routed turn (turn 0 populates the cache), and is clamped to the input
 estimate. `charge` (the pool median for an unpriced model) prices every term, so an
 unpriced model can never claim a discount.
 
-With no cache credit, no reasoning tokens, no images and no declared reliability the
-total is exactly the old `input*in + output*out` — a config that declares none of the
-new terms prices identically to before. A model whose required capability is
+A model that declares `reliability: 1.0` is priced exactly as the old
+`input*in + output*out`; every model that declares nothing (or something below
+`1.0`) pays its retry term, which is what makes the declared map legible in the
+report: `CandidateReport.as_dict()` carries `reliability` (`"unmeasured"` for a
+null rate) and `expected_retries` next to the price they produced, and `explain`
+prints the same pair. A model whose required capability is
 **UNKNOWN** gets no cost credit on a reasoning task (`cost_score = 0`): honestly
 priced reasoning tokens would otherwise let an unconfirmed non-reasoner win hard
 prompts on price, which items 3/4 forbid. bro-2's cost penalty is unchanged.
+
 
 
 ## C5 — Stability (anti-flapping)
@@ -307,9 +346,13 @@ every setting the engine reads has a control. On oklab-1 that means:
   written* in `smart_model_routing.weights`, so repeating the same command is a
   no-op. Merging over the normalised effective mapping (which the reader rescales to
   sum to 1) moves every number on each run and would rewrite the file forever.
-  `weights` applies under `strategy: automatic`; `cost` and `quality` substitute their
-  own fixed vectors by design, so a custom weight set under those strategies is inert
-  — the menu says which strategy is active for exactly that reason.
+  `weights` applies to every strategy: under `automatic` the table is the score, and
+  under `cost`, `quality` and `tool_calls_only` it **scales** that strategy's own
+  profile (C4). Writing exactly the default table is a no-op, so a "reset to the
+  defaults" never moves a score. `hermes model routing status` prints the table when
+  it was authored, and `RoutingConfig.settings()` carries the declared
+  `reliability` map so both are readable back.
+
 * **No control for a key nothing reads.** `llm_assisted_classification` is still
   parsed and round-tripped (an operator's file keeps its value) but no code path
   consults it, so no menu offers it any more. C2 keeps classification deterministic.

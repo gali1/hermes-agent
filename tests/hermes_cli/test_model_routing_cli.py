@@ -489,7 +489,7 @@ def test_explain_candidates_override_config(home, capsys):
 REPORT_KEYS = {
     "enabled", "settings", "candidate_source", "request", "pricing", "selected",
     "selected_provider", "reason", "skip_reason", "current", "kept_current",
-    "eligible_count", "candidates",
+    "eligible_count", "candidates", "catalog",
 }
 
 
@@ -518,13 +518,16 @@ def test_status_json_emits_the_contract_document(home, capsys):
     assert set(report) == REPORT_KEYS
     assert set(report["settings"]) == {
         "strategy", "stability_threshold", "allow_unknown_metadata",
-        "cost_optimization", "preferred_models_only",
+        "cost_optimization", "preferred_models_only", "reliability",
     }
     assert set(report["request"]) == {
         "tier", "est_input_tokens", "est_output_tokens", "needs_tools",
         "needs_vision", "needs_audio", "reasons",
     }
-    assert set(report["pricing"]) == {"cheapest_eligible", "median_fallback", "policy"}
+    # `catalog` appears only when the metadata layer could not price anything, so it is
+    # optional; everything else is contractual.
+    assert {"cheapest_eligible", "median_fallback", "policy"} <= set(report["pricing"])
+    assert set(report["pricing"]) - {"cheapest_eligible", "median_fallback", "policy"} <= {"catalog"}
     assert report["settings"]["stability_threshold"] == pytest.approx(0.15)
     # sort_keys + indent=2: re-serialising reproduces the output byte for byte
     import json

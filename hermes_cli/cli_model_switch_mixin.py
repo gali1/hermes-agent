@@ -433,6 +433,157 @@ def _show_model_picker(cli, ctx, force_refresh: bool) -> None:
         custom_provs=ctx.custom_providers if ctx is not None else None)
 
 
+# ---------------------------------------------------------------------------
+# /model-routing — the routing block as a CLI surface (/model's sibling)
+# ---------------------------------------------------------------------------
+# One renderer, one writer: the block is drawn by
+# ``hermes_cli.subcommands.model._render_routing(_routing_report(...))`` and written by
+# ``write_routing_config`` — the same pair `hermes model routing status|configure` and the
+# gateway use. A third renderer here would drift (that has already happened once in this
+# codebase, see the pool line in ``_render_routing``).
+
+#: Menu rows, mirroring the gateway's ``_ROUTING_ACTIONS`` so both surfaces offer the same set.
+_ROUTING_MENU_ACTIONS = (
+    ("enable", "Enable routing"),
+    ("disable", "Disable routing"),
+    ("change_models", "Change models"),
+    ("cancel", "Close"),
+)
+
+_ROUTING_USAGE = (
+    "Usage:",
+    "  /model-routing on          preview enabling",
+    "  /model-routing on confirm  enable",
+    "  /model-routing off         disable (single-model behaviour)",
+    "  /model-routing status      show the routing block",
+)
+
+
+def _routing_snapshot() -> tuple[dict, dict]:
+    """``(full_config, routing_block)`` read fresh: the user may have edited config.yaml since startup."""
+    from hermes_cli.config import load_config_readonly
+
+    cfg = load_config_readonly()
+    cfg = cfg if isinstance(cfg, dict) else {}
+    raw = cfg.get("smart_model_routing")
+    return cfg, (raw if isinstance(raw, dict) else {})
+
+
+def _routing_block_text(cfg: dict, block: dict) -> str:
+    """The shared renderer — never a copy of it."""
+    from hermes_cli.subcommands.model import _render_routing, _routing_report
+
+    return _render_routing(_routing_report(cfg, block))
+
+
+def _routing_preview_text(cfg: dict, block: dict) -> str:
+    """What enabling would do, rendered from the block that would be written."""
+    return ("Enabling routing changes the model on every turn.\n\n"
+            + _routing_block_text(cfg, {**block, "enabled": True}))
+
+
+def _routing_menu_rows(block: dict) -> list[tuple[str, str, str]]:
+    """``(action, label, marker)`` rows; the current state is marked, as the gateway disables it."""
+    enabled = bool(block.get("enabled"))
+    return [
+        (action, label,
+         "●" if (action == "enable" and enabled) or (action == "disable" and not enabled) else " ")
+        for action, label in _ROUTING_MENU_ACTIONS
+    ]
+
+
+def _routing_menu_header(cfg: dict, block: dict) -> list[str]:
+    """Status above the rows: the rendered block (pool included, current model flagged), then the prompt."""
+    return ["Smart model routing", *_routing_block_text(cfg, block).splitlines(),
+            "", "Choose an action (↑/↓ then Enter, Esc to close):"]
+
+
+class _RoutingMenu:
+    """A prompt_toolkit keyboard menu for ``/model-routing`` — the CLI sibling of the /model picker.
+
+    Held as data (``header`` + ``rows``) plus a lazily built ``Application``, so a test can assert
+    what the menu offers without a terminal; only ``run()`` needs one.
+    """
+
+    def __init__(self, header: list[str], rows: list[tuple[str, str, str]]):
+        self.header = list(header)
+        self.rows = list(rows)
+        # Start on the row that describes the current state, so Enter is never a surprise write.
+        self.selected = next((i for i, row in enumerate(self.rows) if row[2] == "●"), 0)
+        self.result: str | None = None
+
+    def move(self, delta: int) -> None:
+        if self.rows:
+            self.selected = (self.selected + delta) % len(self.rows)
+
+    def fragments(self):
+        from prompt_toolkit.formatted_text import FormattedText
+
+        parts = [("", line + "\n") for line in self.header]
+        for index, (_action, label, marker) in enumerate(self.rows):
+            style = "reverse" if index == self.selected else ""
+            parts.append((style, f"{'❯' if index == self.selected else ' '} {marker} {label}\n"))
+        return FormattedText(parts)
+
+    def build_app(self, *, input=None, output=None):
+        """The modal itself: same prompt_toolkit mechanism as ``/model``'s picker.
+
+        ``input``/``output`` are only for tests, which build the Application with dummy streams
+        instead of a real terminal.
+        """
+        from prompt_toolkit import Application
+        from prompt_toolkit.key_binding import KeyBindings
+        from prompt_toolkit.layout import Layout, Window
+        from prompt_toolkit.layout.controls import FormattedTextControl
+
+        bindings = KeyBindings()
+
+        @bindings.add("up")
+        @bindings.add("k")
+        def _up(event):
+            self.move(-1)
+            event.app.invalidate()
+
+        @bindings.add("down")
+        @bindings.add("j")
+        def _down(event):
+            self.move(1)
+            event.app.invalidate()
+
+        @bindings.add("enter")
+        def _accept(event):
+            self.result = self.rows[self.selected][0] if self.rows else "cancel"
+            event.app.exit(result=self.result)
+
+        @bindings.add("escape")
+        @bindings.add("q")
+        @bindings.add("c-c")
+        def _cancel(event):
+            self.result = "cancel"
+            event.app.exit(result="cancel")
+
+        return Application(
+            layout=Layout(Window(FormattedTextControl(self.fragments, focusable=True))),
+            key_bindings=bindings, full_screen=False, mouse_support=False,
+            **({"input": input} if input is not None else {}),
+            **({"output": output} if output is not None else {}))
+
+    def run(self) -> str | None:
+        """Open the menu on the current terminal.
+
+        ``None`` means the menu could not be built at all (a broken/partial prompt_toolkit, no
+        console), so the caller can fall back to the text view instead of pretending it closed.
+        """
+        try:
+            app = self.build_app()
+        except Exception:
+            return None
+        try:
+            return app.run() or "cancel"
+        except (EOFError, KeyboardInterrupt):
+            return "cancel"
+
+
 class CLIModelSwitchMixin:
     """Model picker, /model switch application, runtime snapshot/restore, and codex runtime handling for the interactive CLI"""
 
@@ -1149,3 +1300,125 @@ class CLIModelSwitchMixin:
         self._pending_moa_disable_after_turn = True
         self._pending_agent_seed = payload
         _cprint(f"  {t('cli.model.moa_one_shot_queued', preset=preset)}")
+
+    # ------------------------------------------------------------------ /model-routing
+
+    def _routing_apply(self, changes: dict, *, before: dict | None = None) -> bool:
+        """Write through the one shared writer and print the block read back from disk.
+
+        Nothing shorter reads as "saved": an operator who typed a command and saw no read-back
+        assumes the command did nothing.
+        """
+        from cli import _cprint
+        from hermes_cli.subcommands.model import _render_routing, _routing_report, write_routing_config
+
+        try:
+            result = write_routing_config(changes)
+        except Exception as exc:
+            _cprint(f"routing: write failed ({exc.__class__.__name__}: {exc}); previous config intact")
+            return False
+        if not result["ok"]:
+            for problem in result["problems"]:
+                _cprint(f"routing: {problem}")
+            _cprint("routing: nothing written")
+            return False
+        saved = result.get("saved")
+        saved = saved if isinstance(saved, dict) else {}
+        before_map = before or {}
+        changed = [key for key in changes if before_map.get(key) != saved.get(key)]
+        _cprint(f"✅ Saved smart_model_routing (changed: {', '.join(changed) or 'nothing'})")
+        try:
+            cfg = _routing_snapshot()[0]  # fresh read: render what is on disk now, not what we hoped
+        except Exception:
+            cfg = {}
+        _cprint(_render_routing(_routing_report(cfg, saved)))
+        return True
+
+    def _routing_enable_after_confirm(self, cfg: dict, block: dict) -> None:
+        """The confirm row's action: the preview was shown, this writes it."""
+        from cli import _cprint
+
+        answer = _RoutingMenu(
+            [*_routing_preview_text(cfg, block).splitlines(), "", "Apply enabling now?"],
+            [("confirm", "Confirm enable", " "), ("cancel", "Cancel", " ")]).run()
+        if answer is None:  # no usable menu: say how to finish, and write nothing
+            _cprint("\nNo usable menu here — reply `/model-routing on confirm` to apply. "
+                    "Nothing has been written.")
+        elif answer == "confirm":
+            self._routing_apply({"enabled": True}, before=block)
+        else:
+            _cprint("Cancelled — nothing changed.")
+
+    def _routing_change_models(self) -> None:
+        """Menu row: hand over to the existing interactive routing editor (same writer)."""
+        from cli import _cprint
+        from hermes_cli.subcommands.model import _routing_interactive
+
+        try:
+            _routing_interactive()
+        except Exception as exc:
+            _cprint(f"routing: the interactive editor is unavailable ({exc.__class__.__name__}: {exc})")
+            _cprint("routing: use `hermes model routing configure --models a,b` or `/model` to change "
+                    "the session model")
+
+    def _handle_model_routing_command(self, cmd_original: str):
+        """/model-routing — inspect, preview/enable, or disable smart model routing.
+
+        Grammar matches the gateway's (``[status|on [confirm]|off]``, plus ``enable``/``disable``/
+        ``single``): enabling always previews first and needs an explicit second step (``on
+        confirm`` or the confirm row), disabling is the safe direction and applies at once. Every
+        write goes through ``write_routing_config`` and prints the block read back from disk. No
+        agent or gateway restart is needed — the routing engine re-reads the config per turn.
+        """
+        from cli import _cprint, _slash_args
+
+        args = [word.lower() for word in _slash_args(cmd_original).split()]
+        verb = args[0] if args else ""
+
+        try:
+            cfg, block = _routing_snapshot()
+        except Exception as exc:  # a diagnostic must say "unreadable", never pretend routing is off
+            _cprint(f"routing: config unreadable ({exc.__class__.__name__}: {exc})")
+            return True
+
+        if verb in ("", "status"):
+            # The menu needs a terminal of its own; a piped/scripted call, or a live TUI app it
+            # would have to nest inside, gets the text view and the grammar instead of a hang.
+            interactive = (sys.stdin.isatty() and sys.stdout.isatty()
+                           and getattr(self, "_app", None) is None)
+            if interactive:
+                action = _RoutingMenu(_routing_menu_header(cfg, block),
+                                      _routing_menu_rows(block)).run()
+                if action is None:  # no usable menu: the text view is the honest fallback
+                    _cprint(_routing_block_text(cfg, block))
+                    _cprint("\n".join(_ROUTING_USAGE))
+                    return True
+                if action == "enable":
+                    _cprint(_routing_preview_text(cfg, block))
+                    self._routing_enable_after_confirm(cfg, block)
+                elif action == "disable":
+                    self._routing_apply({"enabled": False}, before=block)
+                elif action == "change_models":
+                    self._routing_change_models()
+                else:
+                    _cprint("Closed. Nothing changed.")
+                return True
+            _cprint(_routing_block_text(cfg, block))
+            _cprint("\n".join(_ROUTING_USAGE))
+            return True
+
+        if verb in ("off", "disable", "single"):
+            self._routing_apply({"enabled": False}, before=block)
+            return True
+
+        if verb in ("on", "enable"):
+            if "confirm" in args[1:]:
+                self._routing_apply({"enabled": True}, before=block)
+                return True
+            _cprint(_routing_preview_text(cfg, block))
+            _cprint("\nReply `/model-routing on confirm` to apply. Nothing has been written.")
+            return True
+
+        _cprint(f"Unknown option {verb!r}.")
+        _cprint("\n".join(_ROUTING_USAGE))
+        return True
