@@ -42,3 +42,27 @@ def checkout_venvs_are_not_an_install(monkeypatch):
     real = extras._pre_pm_site_packages
     monkeypatch.setattr(extras, "_pre_pm_site_packages",
                         lambda root: [] if Path(root).resolve() == checkout else real(root))
+
+
+@pytest.fixture(autouse=True)
+def checkout_stamp_is_not_an_install(monkeypatch):
+    """The checkout running the suite is never a test's stamped install.
+
+    A source install at the documented location (``$HERMES_HOME/hermes-agent``) leaves
+    that install's ``install-stamp.json`` in the checkout. ``pm.store_root`` reads it and
+    resolves the MACHINE's real store, so an isolated HERMES_HOME still reaches the
+    operator's ``tools/facts.json`` — a read the real-home guard refuses, and rightly:
+    the stamp describes the machine's install, not the test's. Same rule as the venv
+    fixture above; a test of stamp resolution writes its own stamp under ``tmp_path``.
+    """
+    from pm import paths
+
+    checkout = Path(__file__).resolve().parents[2]
+    real = paths.install_stamp_path
+
+    def stamp_path(project_root):
+        if Path(project_root).resolve() == checkout:
+            return checkout / ".pytest-no-install-stamp"
+        return real(project_root)
+
+    monkeypatch.setattr(paths, "install_stamp_path", stamp_path)

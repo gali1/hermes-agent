@@ -103,11 +103,49 @@ def test_all_uv_commands_keep_the_pm_interpreter(installed_uv, monkeypatch):
     assert dict(os.environ) == before
 
 
+def _entry_root(binary: Path) -> Path:
+    """The store entry a staged interpreter's binary sits in.
+
+    ``Python.binary_rel`` is ``bin/python3`` on POSIX but the onedir build's root
+    ``python.exe`` on Windows, so the entry is one level up in the first case only.
+    """
+    return binary.parent if os.name == "nt" else binary.parent.parent
+
+
+def _stage_pinned_python(store: Path, name: str) -> Path:
+    """Place a working interpreter at ``store/<name>`` whose prefix follows the tree.
+
+    Returns the binary. POSIX keeps python-build-standalone's relocatable layout: a bare
+    copy plus its stdlib finds them by prefix (``stage_host_python``). The Windows
+    distribution is an onedir build: python.exe resolves python314.dll, ``Lib`` and ``DLLs``
+    from beside the executable, so the copy carries them and reports the copied tree as
+    ``sys.base_prefix`` — the layout ``Python.stage`` publishes (python3.exe included).
+    """
+    from tests.pm._fixtures import stage_host_python
+
+    entry = store / name
+    if os.name != "nt":
+        return stage_host_python(entry / "bin" / "python")
+    base = Path(sys.base_prefix)
+    binary = entry / "python.exe"
+    entry.mkdir(parents=True)
+    shutil.copy2(base / "python.exe", binary)
+    # Python.stage() gives every win32 entry python3.exe beside python.exe; verify() requires it.
+    shutil.copy2(binary, entry / "python3.exe")
+    for dll in base.glob("*.dll"):
+        shutil.copy2(dll, entry / dll.name)
+    shutil.copytree(base / "Lib", entry / "Lib",
+                    ignore=shutil.ignore_patterns("site-packages", "__pycache__", "test",
+                                                  "idlelib", "tkinter"))
+    shutil.copytree(base / "DLLs", entry / "DLLs")
+    return binary
+
+
 def test_project_environment_replaces_generation_when_pinned_python_moves(installed_uv, tmp_path, monkeypatch):
     """An unchanged dependency pin cannot reuse a venv made by another tools store."""
     from pm import operations
     from pm import registry
-    from tests.pm._fixtures import _run, _wheel, stage_host_python
+    from tests.pm._fixtures import _run, _wheel
 
     root, uv, facts, target, digest = installed_uv
     store = root / "store"
@@ -116,11 +154,10 @@ def test_project_environment_replaces_generation_when_pinned_python_moves(instal
                  artifacts=[digest], digest=tree_digest(uv.parent))
 
     class FixturePython(Python):
-        binary_rel = {"win32": "Scripts/python.exe", "posix": "bin/python"}
+        binary_rel = {"win32": "python.exe", "posix": "bin/python"}
 
     monkeypatch.setitem(registry._packages, "python", FixturePython())
-    interpreters = [stage_host_python(store / name / "bin" / "python")
-                    for name in ("python-a", "python-b")]
+    interpreters = [_stage_pinned_python(store, name) for name in ("python-a", "python-b")]
     project = tmp_path / "project"
     project.mkdir()
     wheel = _wheel(tmp_path, "side_dep")
@@ -137,19 +174,19 @@ def test_project_environment_replaces_generation_when_pinned_python_moves(instal
     selection_root = tmp_path / "selection"
     chosen = []
     for interpreter in (*interpreters, interpreters[0]):
-        facts.record("python", "test", interpreter.parent.parent.name, {}, store,
-                     target=target, artifacts=[digest], digest=tree_digest(interpreter.parent.parent))
+        facts.record("python", "test", _entry_root(interpreter).name, {}, store,
+                     target=target, artifacts=[digest], digest=tree_digest(_entry_root(interpreter)))
         selected = operations.ensure_project_environment(
             "test-environment", project, root=selection_root, explicit=True)
         chosen.append(selected)
         assert Path(_run([str(selected), "-I", "-c",
-                          "import sys, side_dep; print(sys.base_prefix)"], cwd=project, env=env)) == interpreter.parent.parent
+                          "import sys, side_dep; print(sys.base_prefix)"], cwd=project, env=env)) == _entry_root(interpreter)
         assert (project / "uv.lock").read_bytes() == locked
     assert chosen[0] != chosen[1] != chosen[2]
 
     # A failed replacement must leave the previously selected environment intact.
-    facts.record("python", "test", interpreters[1].parent.parent.name, {}, store,
-                 target=target, artifacts=[digest], digest=tree_digest(interpreters[1].parent.parent))
+    facts.record("python", "test", _entry_root(interpreters[1]).name, {}, store,
+                 target=target, artifacts=[digest], digest=tree_digest(_entry_root(interpreters[1])))
     active = (selection_root / "active.json").read_bytes()
     monkeypatch.setattr(operations, "build_environment", lambda **kwargs: (_ for _ in ()).throw(RuntimeError("build failed")))
     with pytest.raises(RuntimeError, match="build failed"):
@@ -286,7 +323,9 @@ def test_copy_failure_preserves_previous_python(installed_uv, monkeypatch, damag
     elif damage == "copy":
         def damaged_copy(src, dest, *args, **kwargs):
             result = copytree(src, dest, *args, **kwargs)
-            if Path(src) == source:
+            # PM spells store entries in the Windows extended-length form (Store.root is
+            # long_root(root)), so compare the entry name, not the two path spellings.
+            if Path(src).name == source.name:
                 (dest / binary_rel).write_bytes(b"damaged copy")
             return result
         monkeypatch.setattr(shutil, "copytree", damaged_copy)

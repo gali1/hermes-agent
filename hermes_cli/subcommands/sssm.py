@@ -42,6 +42,7 @@ import sqlite3
 import sys
 from pathlib import Path
 from typing import Any, Callable, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple
+from datetime import UTC
 
 EXIT_OK = 0
 EXIT_NOT_FOUND = 1
@@ -82,7 +83,7 @@ def _hermes_home() -> Path:
     return Path(explicit) if explicit else Path.home() / ".hermes"
 
 
-def _load_section(home: Path) -> Dict[str, Any]:
+def _load_section(home: Path) -> dict[str, Any]:
     """Read ``memory.sssm`` without importing the engine when that is unnecessary."""
     try:
         from agent.sssm.engine import read_config_section
@@ -92,9 +93,9 @@ def _load_section(home: Path) -> Dict[str, Any]:
         return {}
 
 
-def _engine_config(home: Path) -> Dict[str, Any]:
+def _engine_config(home: Path) -> dict[str, Any]:
     """Effective config for display/backends; ``agent.sssm.config`` wins when present."""
-    merged: Dict[str, Any] = {
+    merged: dict[str, Any] = {
         "enabled": False,
         "mode": "adaptive",
         "data_dir": DEFAULT_DATA_DIR,
@@ -120,7 +121,7 @@ def _engine_config(home: Path) -> Dict[str, Any]:
     return merged
 
 
-def _retention(home: Path) -> Tuple[int, int]:
+def _retention(home: Path) -> tuple[int, int]:
     """``(keep_versions, archive_after_days)`` from the existing retention config.
 
     ``gc`` and the archive step both read the same two keys the engine/store use, so
@@ -166,7 +167,9 @@ def _db_path(home: Path) -> Path:
 def _repository_root() -> Optional[Path]:
     """The Hermes source checkout this module belongs to, when it runs from one."""
     try:
-        root = Path(__file__).resolve().parents[2]
+        from hermes_cli._startup_fast import project_root_str
+
+        root = Path(project_root_str())
     except (IndexError, OSError):  # pragma: no cover - frozen/odd layouts
         return None
     if (root / "hermes_cli").is_dir() and (root / "agent").is_dir():
@@ -221,7 +224,7 @@ def _redact_text(text: str) -> str:
         redacted = redact_sensitive_text(text, force=True)
         if isinstance(redacted, str):
             out = redacted
-    except Exception:  # noqa: BLE001 - the local pattern set below still runs
+    except Exception:
         pass
     # Defence in depth: the repository pass is prose-aware and deliberately conservative,
     # so an explicit ``password=<value>`` inside a sentence still gets the local pass.
@@ -242,7 +245,7 @@ def _redact(value: Any, *, text: bool = True) -> Any:
     return value
 
 
-def _redact_bundle(bundle: Mapping[str, Any], *, policy: str = "keys+text") -> Dict[str, Any]:
+def _redact_bundle(bundle: Mapping[str, Any], *, policy: str = "keys+text") -> dict[str, Any]:
     """Redact an export bundle without changing its shape.
 
     Payload hashes are computed over the *unredacted* payload, so a redacted bundle
@@ -305,7 +308,7 @@ class ReadOnlyStore:
         conn.row_factory = sqlite3.Row
         return conn
 
-    def _query(self, sql: str, params: Sequence[Any] = ()) -> List[Dict[str, Any]]:
+    def _query(self, sql: str, params: Sequence[Any] = ()) -> list[dict[str, Any]]:
         if not self.exists:
             return []
         try:
@@ -333,7 +336,7 @@ class ReadOnlyStore:
             return 0
 
     # -- reads ------------------------------------------------------------
-    def diagnostics(self) -> Dict[str, Any]:
+    def diagnostics(self) -> dict[str, Any]:
         return {
             "path": str(self.path),
             "exists": self.exists,
@@ -342,13 +345,13 @@ class ReadOnlyStore:
             "tasks": len(self.list_tasks(limit=1_000_000)),
         }
 
-    def list_tasks(self, *, project: Optional[str] = None, limit: int = 20) -> List[Dict[str, Any]]:
+    def list_tasks(self, *, project: Optional[str] = None, limit: int = 20) -> list[dict[str, Any]]:
         sql = (
             "SELECT task_id, project, title, objective_original, status, mode, "
             "created_at, updated_at, current_version, checkpoint_version "
             "FROM sssm_tasks"
         )
-        params: List[Any] = []
+        params: list[Any] = []
         if project:
             sql += " WHERE project = ?"
             params.append(project)
@@ -356,7 +359,7 @@ class ReadOnlyStore:
         params.append(max(1, int(limit)))
         return self._query(sql, params)
 
-    def get_task(self, task_id: str) -> Optional[Dict[str, Any]]:
+    def get_task(self, task_id: str) -> Optional[dict[str, Any]]:
         rows = self._query(
             "SELECT task_id, project, title, objective_original, status, mode, created_at, "
             "updated_at, current_version, checkpoint_version, origin_session_id "
@@ -365,11 +368,11 @@ class ReadOnlyStore:
         )
         return rows[0] if rows else None
 
-    def latest_task(self) -> Optional[Dict[str, Any]]:
+    def latest_task(self) -> Optional[dict[str, Any]]:
         rows = self.list_tasks(limit=1)
         return rows[0] if rows else None
 
-    def list_versions(self, task_id: str, *, limit: int = 20) -> List[Dict[str, Any]]:
+    def list_versions(self, task_id: str, *, limit: int = 20) -> list[dict[str, Any]]:
         return self._query(
             "SELECT task_id, version, parent_hash, payload_hash, schema_version, kind, reason, "
             "actor, quarantined, created_at, length(payload) AS payload_bytes "
@@ -377,14 +380,14 @@ class ReadOnlyStore:
             (task_id, max(1, int(limit))),
         )
 
-    def all_versions(self, task_id: str) -> List[Dict[str, Any]]:
+    def all_versions(self, task_id: str) -> list[dict[str, Any]]:
         return self._query(
             "SELECT version, parent_hash, payload_hash, payload, schema_version, kind, "
             "quarantined, created_at FROM sssm_versions WHERE task_id = ? ORDER BY version ASC",
             (task_id,),
         )
 
-    def get_version(self, task_id: str, version: int) -> Optional[Dict[str, Any]]:
+    def get_version(self, task_id: str, version: int) -> Optional[dict[str, Any]]:
         rows = self._query(
             "SELECT task_id, version, parent_hash, payload, payload_hash, schema_version, kind, "
             "reason, actor, quarantined, created_at FROM sssm_versions "
@@ -393,13 +396,13 @@ class ReadOnlyStore:
         )
         return rows[0] if rows else None
 
-    def current_version(self, task_id: str) -> Optional[Dict[str, Any]]:
+    def current_version(self, task_id: str) -> Optional[dict[str, Any]]:
         task = self.get_task(task_id)
         if task is None:
             return None
         return self.get_version(task_id, int(task.get("current_version") or 0))
 
-    def task_ids(self) -> List[str]:
+    def task_ids(self) -> list[str]:
         return [str(row["task_id"]) for row in self._query("SELECT task_id FROM sssm_tasks")]
 
 
@@ -418,7 +421,7 @@ def _has_package(module: str) -> bool:
         return False
 
 
-def _open_manager(home: Path) -> Tuple[Any, Any]:
+def _open_manager(home: Path) -> tuple[Any, Any]:
     """Return ``(manager, store)`` or ``(None, None)`` when the package is absent."""
     try:
         from agent.sssm.config import load_config  # type: ignore[import-not-found]
@@ -447,7 +450,7 @@ def _canonical_hash(payload_json: str) -> str:
     return hashlib.sha256(blob.encode("utf-8", "replace")).hexdigest()
 
 
-def _resolve_task(store: ReadOnlyStore, wanted: Optional[str]) -> Optional[Dict[str, Any]]:
+def _resolve_task(store: ReadOnlyStore, wanted: Optional[str]) -> Optional[dict[str, Any]]:
     """Resolve a task argument (exact id, unique prefix, or the most recent task)."""
     token = str(wanted or "").strip()
     if not token:
@@ -474,12 +477,12 @@ def _decode_payload_value(raw: Any) -> str:
             from agent.sssm import payload_codec
 
             return payload_codec.decode(raw)
-        except Exception:  # noqa: BLE001 - fall back to a plain read
+        except Exception:
             return bytes(raw).decode("utf-8", "replace")
     return raw if isinstance(raw, str) else str(raw or "")
 
 
-def _payload(row: Mapping[str, Any]) -> Dict[str, Any]:
+def _payload(row: Mapping[str, Any]) -> dict[str, Any]:
     raw = row.get("payload")
     if isinstance(raw, Mapping):
         return dict(raw)
@@ -490,11 +493,11 @@ def _payload(row: Mapping[str, Any]) -> Dict[str, Any]:
     return dict(data) if isinstance(data, Mapping) else {}
 
 
-def _verify_task(store: ReadOnlyStore, task: Mapping[str, Any]) -> Dict[str, Any]:
+def _verify_task(store: ReadOnlyStore, task: Mapping[str, Any]) -> dict[str, Any]:
     """Recompute the hash chain for one task; the code-3 condition."""
     task_id = str(task.get("task_id") or "")
     rows = store.all_versions(task_id)
-    issues: List[str] = []
+    issues: list[str] = []
     previous_hash: Optional[str] = None
     # A legally pruned history starts above 1 (``prune_versions`` keeps the tail);
     # gaps *inside* the surviving range are still corruption.
@@ -533,10 +536,10 @@ def _verify_task(store: ReadOnlyStore, task: Mapping[str, Any]) -> Dict[str, Any
     }
 
 
-def _render_state(payload: Mapping[str, Any], *, section: str = "") -> List[str]:
+def _render_state(payload: Mapping[str, Any], *, section: str = "") -> list[str]:
     """Plain-text rendering of a TaskState payload (tolerant of missing fields)."""
     name = section.strip().lower()
-    lines: List[str] = []
+    lines: list[str] = []
     if not name or name in ("objective", "all"):
         original = str(payload.get("objective_original") or payload.get("objective") or "")
         current = str(payload.get("objective_current") or "")
@@ -598,7 +601,7 @@ def _cmd_status(args: argparse.Namespace) -> int:
     cfg = _engine_config(home)
     db = _db_path(home)
     store = ReadOnlyStore(db)
-    info: Dict[str, Any] = {
+    info: dict[str, Any] = {
         "enabled": bool(cfg.get("enabled", True)),
         "mode": cfg.get("mode", "adaptive"),
         "hermes_home": str(home),
@@ -809,7 +812,7 @@ def _cmd_export(args: argparse.Namespace) -> int:
     return EXIT_OK
 
 
-def bundle_evidence(row: Mapping[str, Any]) -> List[Dict[str, Any]]:
+def bundle_evidence(row: Mapping[str, Any]) -> list[dict[str, Any]]:
     payload = _payload(row)
     return [dict(e) for e in payload.get("evidence") or [] if isinstance(e, Mapping)]
 
@@ -817,7 +820,7 @@ def bundle_evidence(row: Mapping[str, Any]) -> List[Dict[str, Any]]:
 def _utc_now() -> str:
     from datetime import datetime, timezone
 
-    return datetime.now(timezone.utc).replace(microsecond=0).isoformat().replace("+00:00", "Z")
+    return datetime.now(UTC).replace(microsecond=0).isoformat().replace("+00:00", "Z")
 
 
 def _state_schema_version() -> int:
@@ -830,7 +833,7 @@ def _state_schema_version() -> int:
         return 1
 
 
-def _validate_bundle(bundle: Any) -> Tuple[Optional[Dict[str, Any]], Optional[str]]:
+def _validate_bundle(bundle: Any) -> tuple[Optional[dict[str, Any]], Optional[str]]:
     """Return ``(bundle, None)`` when the file is a usable bundle, else ``(None, why)``.
 
     Validation runs *before* anything is written, so an invalid or truncated file can
@@ -962,10 +965,10 @@ def _cmd_import(args: argparse.Namespace) -> int:
     except TypeError:
         try:
             result = manager.import_state(str(path))
-        except Exception as exc:  # noqa: BLE001 - surfacing to the operator
+        except Exception as exc:
             print(f"import failed: {exc}", file=sys.stderr)
             return EXIT_INTEGRITY
-    except Exception as exc:  # noqa: BLE001
+    except Exception as exc:
         print(f"import failed: {exc}", file=sys.stderr)
         return EXIT_INTEGRITY
     payload = result if isinstance(result, Mapping) else {"result": result}
@@ -990,7 +993,7 @@ def _cmd_verify(args: argparse.Namespace) -> int:
     reports = [_verify_task(store, task) for task in tasks]
     ok = all(report["ok"] for report in reports) if reports else True
 
-    repaired: Optional[List[Dict[str, Any]]] = None
+    repaired: Optional[list[dict[str, Any]]] = None
     repair_note: Optional[str] = None
     if not ok and getattr(args, "repair", False):
         manager, _ = _open_manager(_hermes_home())
@@ -1010,7 +1013,7 @@ def _cmd_verify(args: argparse.Namespace) -> int:
                             "verified_version": getattr(outcome, "verified_version", None),
                         }
                     )
-                except Exception as exc:  # noqa: BLE001 - report, never mask
+                except Exception as exc:
                     repaired.append({"task_id": report["task_id"], "error": str(exc)})
             reports = [_verify_task(store, task) for task in tasks]
             ok = all(report["ok"] for report in reports) if reports else True
@@ -1079,7 +1082,7 @@ def _cmd_compact(args: argparse.Namespace) -> int:
         budget = int(getattr(cfg, "state_block_budget_chars", 2600) or 2600)
         block = ContextCompactionEngine(cfg, manager).render_state_block(state, budget_chars=budget)
         current = store.current_version(task_id) or {}
-        result: Dict[str, Any] = {
+        result: dict[str, Any] = {
             "task_id": task_id,
             "dry_run": dry_run,
             "block_chars": len(block),
@@ -1093,7 +1096,7 @@ def _cmd_compact(args: argparse.Namespace) -> int:
             result["version"] = getattr(outcome, "version", None)
             result["notes"] = list(getattr(outcome, "notes", []) or [])
         ok = bool(result.get("committed", True))
-    except Exception as exc:  # noqa: BLE001 - surface, never traceback at a CLI
+    except Exception as exc:
         print(f"compaction failed: {exc}", file=sys.stderr)
         return EXIT_INTEGRITY
 
@@ -1168,11 +1171,11 @@ def _archive_task(home: Path, task_id: str) -> bool:
     return int(changed or 0) > 0
 
 
-def _delete_task(home: Path, task_id: str) -> Dict[str, int]:
+def _delete_task(home: Path, task_id: str) -> dict[str, int]:
     """Delete an archived task and its rows; returns the per-table row counts."""
 
-    def _op(conn: sqlite3.Connection) -> Dict[str, int]:
-        removed: Dict[str, int] = {}
+    def _op(conn: sqlite3.Connection) -> dict[str, int]:
+        removed: dict[str, int] = {}
         for table in _TASK_SCOPED_TABLES:
             try:
                 removed[table] = int(
@@ -1213,10 +1216,10 @@ def _older_than(stamp: Any, days: int) -> bool:
     try:
         from datetime import datetime, timezone
 
-        parsed = datetime.fromisoformat(text.replace("Z", "+00:00"))
+        parsed = datetime.fromisoformat(text)
         if parsed.tzinfo is None:
-            parsed = parsed.replace(tzinfo=timezone.utc)
-        return (datetime.now(timezone.utc) - parsed).total_seconds() > days * 86400
+            parsed = parsed.replace(tzinfo=UTC)
+        return (datetime.now(UTC) - parsed).total_seconds() > days * 86400
     except (TypeError, ValueError):
         return False
 
@@ -1319,7 +1322,7 @@ def run_gc(
     keep: Optional[int] = None,
     days: Optional[int] = None,
     dry_run: bool = False,
-) -> Dict[str, Any]:
+) -> dict[str, Any]:
     """Apply the configured retention policy.  Reused by the CLI and by schedulers.
 
     ``keep``/``days`` default to ``memory.sssm.keep_versions`` and
@@ -1329,7 +1332,7 @@ def run_gc(
     keep_value = max(50, int(keep if keep is not None else keep_cfg))
     days_value = max(0, int(days if days is not None else days_cfg))
     store = ReadOnlyStore(_db_path(home))
-    result: Dict[str, Any] = {
+    result: dict[str, Any] = {
         "ok": False,
         "dry_run": bool(dry_run),
         "keep": keep_value,
@@ -1362,7 +1365,7 @@ def run_gc(
         result["dry_run"] = True
         return result
 
-    manager, backend_store = _open_manager(home)
+    _manager, backend_store = _open_manager(home)
     if backend_store is None:
         result["ok"] = False
         result["error"] = "SSSM store present but could not be opened (degraded)"
@@ -1373,7 +1376,7 @@ def run_gc(
         for item in result["plan"]:
             if hasattr(backend_store, "prune_versions"):
                 pruned += int(backend_store.prune_versions(item["task_id"], keep=keep_value) or 0)
-    except Exception as exc:  # noqa: BLE001 - surface, never traceback at a CLI
+    except Exception as exc:
         result["ok"] = False
         result["error"] = f"prune failed: {exc}"
         return result
@@ -1439,7 +1442,7 @@ def _cmd_gc(args: argparse.Namespace) -> int:
 # -- enable / disable (config.yaml, minimal and surgical) --------------------
 
 
-def _set_enabled(home: Path, enabled: bool) -> Tuple[bool, str]:
+def _set_enabled(home: Path, enabled: bool) -> tuple[bool, str]:
     """Set ``memory.sssm.enabled`` in ``config.yaml``; leave every other byte alone."""
     path = home / "config.yaml"
     try:
@@ -1451,7 +1454,7 @@ def _set_enabled(home: Path, enabled: bool) -> Tuple[bool, str]:
     lines = text.splitlines()
     value = "true" if enabled else "false"
 
-    def find_block(name: str, start: int, floor: int) -> Tuple[Optional[int], int]:
+    def find_block(name: str, start: int, floor: int) -> tuple[Optional[int], int]:
         """Index of ``name:`` at the shallowest indent > floor, plus that indent."""
         for index in range(start, len(lines)):
             line = lines[index]
@@ -1488,7 +1491,6 @@ def _set_enabled(home: Path, enabled: bool) -> Tuple[bool, str]:
         return _write_config(path, lines, note="added memory.sssm block")
 
     sssm_indent = memory_child_indent
-    block_end = len(lines)
     enabled_index: Optional[int] = None
     enabled_indent: Optional[int] = None
     for index in range(memory_child + 1, len(lines)):
@@ -1498,7 +1500,6 @@ def _set_enabled(home: Path, enabled: bool) -> Tuple[bool, str]:
             continue
         indent = len(line) - len(line.lstrip(" "))
         if indent <= sssm_indent:
-            block_end = index
             break
         if enabled_index is None and re.match(r"^enabled\s*:", stripped):
             enabled_index = index
@@ -1519,7 +1520,7 @@ def _set_enabled(home: Path, enabled: bool) -> Tuple[bool, str]:
     return _write_config(path, lines, note="added memory.sssm.enabled")
 
 
-def _write_config(path: Path, lines: List[str], *, note: str) -> Tuple[bool, str]:
+def _write_config(path: Path, lines: list[str], *, note: str) -> tuple[bool, str]:
     payload = "\n".join(lines).rstrip("\n") + "\n"
     tmp = path.with_name(path.name + ".sssm-tmp")
     try:
@@ -1563,7 +1564,7 @@ def _cmd_disable(args: argparse.Namespace) -> int:
     return _toggle(args, enabled=False)
 
 
-_HANDLERS: Dict[str, Callable[[argparse.Namespace], int]] = {
+_HANDLERS: dict[str, Callable[[argparse.Namespace], int]] = {
     "status": _cmd_status,
     "tasks": _cmd_tasks,
     "show": _cmd_show,

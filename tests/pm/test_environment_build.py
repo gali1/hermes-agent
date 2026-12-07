@@ -148,9 +148,15 @@ def test_public_build_installs_all_extras_at_explicit_destination(installable_pr
 
     site = site_packages(executable.parent.parent)
     # Bytecode is written at build time, not by the first user request's import (#100461);
-    # checked before anything imports from the environment.
-    assert list(site.glob("*/__pycache__/*.pyc")) or list(site.glob("__pycache__/*.pyc")), \
-        "dependencies were installed without bytecode"
+    # checked before anything imports from the environment. Windows deliberately skips eager
+    # compilation (pm.environment._should_compile_bytecode: Defender scans every written .pyc,
+    # #124268/#142380) and sealed payloads pre-bake bytecode via scripts/bundles/bytecode.py.
+    from pm.environment import _should_compile_bytecode
+    from pm.store import current_target
+
+    if _should_compile_bytecode(current_target()):
+        assert list(site.glob("*/__pycache__/*.pyc")) or list(site.glob("__pycache__/*.pyc")), \
+            "dependencies were installed without bytecode"
     assert _run([str(executable), "-I", "-c",
                  "import root_app, member_dep, chosen_dep, other_dep; print(root_app.VALUE)"],
                 cwd=tmp_path, env=env) == "installed from the explicit source"

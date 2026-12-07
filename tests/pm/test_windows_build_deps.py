@@ -317,8 +317,10 @@ $env:PATH = "$a;$b;$env:PATH"
 $resolved = @(Get-Command git -CommandType Application -ErrorAction Stop | Select-Object -First 1)[0].Source
 if ($resolved -ne (Join-Path $a 'git.exe')) { throw "resolved every git.exe: $resolved" }
 # The call operator must receive that one path, not both paths joined by a space.
+# A legitimate path may itself contain spaces (a temp root such as "C:\\Users\\Some One\\..."),
+# so compare against the one expected path instead of rejecting spaces outright.
 $executable = $resolved
-if ($executable -isnot [string] -or $executable.Contains(' ')) { throw "joined path leaked: $executable" }
+if ($executable -isnot [string] -or $executable -ne (Join-Path $a 'git.exe')) { throw "joined path leaked: $executable" }
 Write-Output 'PASS'
 ''', encoding="utf-8")
     # Same as above: the shared helper's cold-runner budget, not a stale 30s copy.

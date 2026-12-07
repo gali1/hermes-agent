@@ -4,6 +4,7 @@ import importlib
 import locale
 import os
 from pathlib import Path
+import shutil
 import subprocess
 import sys
 
@@ -93,6 +94,11 @@ def test_node_sidecar_retains_output_and_exit_status(
     npm = npm_dir / ("npm.cmd" if os.name == "nt" else "npm")
     npm.write_text("process boundary fixture", encoding="utf-8")
     npm.chmod(0o755)
+    # PATH resolution, not the fixture literal, names the shim: Windows
+    # shutil.which spells the PATHEXT entry "npm.CMD" even though the file
+    # is "npm.cmd", and CreateProcess treats both as the same file.
+    resolved = shutil.which("npm", path=str(npm_dir))
+    assert resolved is not None
     context = Runner("npm", dict(os.environ, PATH=str(npm_dir)))
     acquisitions = []
 
@@ -101,7 +107,7 @@ def test_node_sidecar_retains_output_and_exit_status(
         return context
 
     def run_npm(cmd, **kwargs):
-        assert cmd == [str(npm), install_cmd, "--no-audit", "--no-fund"]
+        assert cmd == [resolved, install_cmd, "--no-audit", "--no-fund"]
         assert kwargs["env"] == context.env
         assert kwargs["cwd"] == str(tmp_path)
         # Keep the real Runner and decoding path; only replace npm's process

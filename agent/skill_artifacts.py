@@ -37,6 +37,7 @@ from contextlib import contextmanager
 from contextvars import ContextVar
 from pathlib import Path
 from typing import Any, Iterable, Mapping
+from datetime import UTC
 
 logger = logging.getLogger(__name__)
 
@@ -291,7 +292,7 @@ def _current_skill(session_id: str) -> str:
 def _now_iso() -> str:
     from datetime import datetime, timezone
 
-    return datetime.now(timezone.utc).isoformat()
+    return datetime.now(UTC).isoformat()
 
 
 def _sha256_file(path: Path | str) -> str:
@@ -451,7 +452,7 @@ def begin_write(path: Any, *, session_id: Any = None) -> dict[str, Any] | None:
         return None
 
 
-def _begin_write_impl(path: Any, sid: str) -> dict[str, Any] | None:  # noqa: D401 - internal
+def _begin_write_impl(path: Any, sid: str) -> dict[str, Any] | None:
     if not sid:
         return None
     resolved = _normalize(path)
@@ -766,7 +767,9 @@ def _protected_roots(cfg: Mapping[str, Any]) -> list[Path]:
     home = _hermes_home()
     roots.extend([home / "skills", home / "optional-skills", home / "skill-workspace" / TRASH_DIRNAME])
     try:
-        root = Path(__file__).resolve().parent.parent
+        from hermes_cli._startup_fast import project_root_str
+
+        root = Path(project_root_str())
         roots.extend([root / "skills", root / "optional-skills"])
     except Exception:  # health: allow BLE001 -- skill-artifact tracking/cleanup must never raise into a tool, turn or shutdown path
         logger.debug("skill artifact step failed", exc_info=True)

@@ -1037,7 +1037,7 @@ def _install_boot_task(launcher: Path, task_name: str) -> bool:
     Equivalent reliability to a service (starts with nobody signed in, no stored password,
     restarts on failure) without needing an SCM wrapper. Requires an elevated process.
     """
-    script = Path(__file__).resolve().parent.parent / "scripts" / "windows" / "install-gateway-task.ps1"
+    script = Path(project_root_str()) / "scripts" / "windows" / "install-gateway-task.ps1"
     if not script.is_file():
         return False
     try:
@@ -1051,6 +1051,7 @@ def _install_boot_task(launcher: Path, task_name: str) -> bool:
             encoding="utf-8",
             errors="replace",
             timeout=300,
+            check=False,
         )
     except (OSError, subprocess.SubprocessError):
         return False

@@ -113,7 +113,34 @@ def test_stdlib_fallback_reads_the_real_lock_like_tomllib(monkeypatch):
 
 
 @pytest.fixture
-def overridden_project(tmp_path):
+def offline_build(monkeypatch):
+    """Launch PM's worker on the test interpreter with the toolchain seam injected.
+
+    The client's default launch resolves PM's *pinned* uv/Python through
+    ``pm.install.ensure``, i.e. it downloads them from the artifact index. That is what
+    made this file hang behind an unreachable index and time out. Injecting the seam
+    keeps the whole build offline: uv comes from PATH, the worker runs on the
+    interpreter running the test, and nothing is provisioned from the network.
+    """
+    from pm import client
+
+    uv = shutil.which("uv")
+    assert uv, "environment construction tests require uv on PATH"
+    worker = Path(client.__file__).with_name("worker.py")
+    script = (
+        "import runpy, sys; from pathlib import Path; "
+        f"sys.path.insert(0, {str(worker.parent.parent)!r}); "
+        "import pm._uv; "
+        f"pm._uv._toolchain = lambda **kwargs: (Path({uv!r}), Path({sys.executable!r})); "
+        f"runpy.run_path({str(worker)!r}, run_name='__main__')"
+    )
+    monkeypatch.setattr(client, "runtime_command", lambda path, **kwargs: [sys.executable, "-I", "-B", "-c", script])
+    # The in-process half of these tests calls managed_environment directly.
+    monkeypatch.setattr("pm._uv._toolchain", lambda **kwargs: (Path(uv), Path(sys.executable)))
+
+
+@pytest.fixture
+def overridden_project(tmp_path, offline_build):
     """A real project whose dependency pins shared-dep==1.0, overridden to 2.0."""
     return _overridden_project(tmp_path, ["shared_dep"])
 
@@ -149,7 +176,6 @@ def _overridden_project(tmp_path, overridden, extra_wheels=(), extra_dependencie
     return source, env
 
 
-@pytest.mark.allow_network  # a real build provisions the locked Python toolchain
 @pytest.mark.parametrize("color", [{}, {"FORCE_COLOR": "1", "CLICOLOR_FORCE": "1"}], ids=["plain", "forced-color"])
 def test_build_accepts_the_override_and_check_still_rejects_what_it_does_not_cover(overridden_project, tmp_path, color):
     from pm import build_environment
@@ -179,7 +205,6 @@ def test_build_accepts_the_override_and_check_still_rejects_what_it_does_not_cov
         environment.check(stale)
 
 
-@pytest.mark.allow_network  # a real build provisions the locked Python toolchain
 def test_requirements_builds_from_an_overridden_lock_apply_its_overrides(overridden_project, tmp_path):
     """Termux and the PM runtime install the lock's export with `uv pip install`, which
     re-resolves: without the lock's overrides it rejects the graph the lock resolved."""
@@ -210,8 +235,7 @@ def test_requirements_builds_from_an_overridden_lock_apply_its_overrides(overrid
     environment.install_wheelhouse(source, wheels)
 
 
-@pytest.mark.allow_network  # a real build provisions the locked Python toolchain
-def test_streamed_check_still_sees_failures_ahead_of_a_long_expected_report(tmp_path):
+def test_streamed_check_still_sees_failures_ahead_of_a_long_expected_report(tmp_path, offline_build):
     """Interactive builds stream uv output and keep only its tail. An unrelated failure
     reported before 2,000+ characters of override-covered lines must still fail the check."""
     from pm import build_environment

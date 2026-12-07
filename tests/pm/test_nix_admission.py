@@ -24,6 +24,16 @@ pytestmark = pytest.mark.real_machine_home
 
 ABSENT = "hermes-nix-absent-dist>=1"
 
+# tests/pm/conftest.py parks the checkout's stamp so that no test reads the machine's real install.
+# These tests write their own stamp under ``tmp_path`` and point HERMES_INSTALL_ROOT at it, so the
+# resolution the package itself uses must stay the real one (captured before any fixture runs).
+_REAL_INSTALL_STAMP_PATH = paths.install_stamp_path
+
+
+@pytest.fixture(autouse=True)
+def _the_package_stamp_is_the_one_this_test_wrote(monkeypatch):
+    monkeypatch.setattr(paths, "install_stamp_path", _REAL_INSTALL_STAMP_PATH)
+
 
 def _nix_package(tmp_path, monkeypatch, isolated_python, import_path=None) -> Path:
     """The Nix layout: the executing tree carries no stamp, lockfile or project file of its own
@@ -43,8 +53,13 @@ def _nix_package(tmp_path, monkeypatch, isolated_python, import_path=None) -> Pa
     (share / "install-stamp.json").write_text(json.dumps(
         {"distribution": "nix", "baseVersion": "1.2.3", "pmRuntime": str(runtime), "pythonPath": path}), encoding="utf-8")
     monkeypatch.setenv("HERMES_INSTALL_ROOT", str(share))
+    # The store is the machine's, not the package's. On a box where this checkout is also a real
+    # install (a developer's), a temporary HERMES_HOME borrows that install's store through
+    # ``owning_home_root``, and the suite's real-home guard refuses the read; name the store this
+    # test's runtime owns instead.
+    monkeypatch.setenv("HERMES_RUNTIME_DIR", str(tmp_path / "store"))
     executing = Path(paths.__file__).resolve().parent.parent
-    assert paths.repo_root() == executing and not (executing / "install-stamp.json").exists()
+    assert paths.repo_root() == executing and paths.install_stamp_path(executing) == share / "install-stamp.json"
     return executing
 
 

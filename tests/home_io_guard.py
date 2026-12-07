@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import builtins
+from collections.abc import Callable
 from functools import lru_cache, wraps
 import io
 import os
@@ -48,6 +49,20 @@ _INTERPRETER_PREFIXES = tuple({
 # resolve once at import, as before: they are fixed for the process lifetime.
 _normcase = os.path.normcase
 _INTERPRETER_PREFIX_STRS = tuple(_normcase(os.fspath(p)) for p in _INTERPRETER_PREFIXES)
+# The raw lstat, captured before install() replaces `os.lstat` with a guarded wrapper: the
+# check below has to ask the filesystem whether a path exists, and must not re-enter ANY
+# guard instance (the thread-local re-entry flag is per instance, so a second guard — a test
+# installing its own, as the tripwire tests do — would refuse the probe).
+_RAW_LSTAT = os.lstat
+
+
+def _lexists(path: str) -> bool:
+    """``os.path.lexists`` without going through a guard-installed ``os.lstat``."""
+    try:
+        _RAW_LSTAT(path)
+    except (OSError, ValueError):
+        return False
+    return True
 
 
 def _within(path: str, prefix: str) -> bool:
@@ -74,7 +89,7 @@ class HomeIOGuard:
         self.checking = threading.local()
         self.directories: dict[int, Path] = {}
 
-    def check(self, value, *, dir_fd=None, metadata=False, destructive=False):
+    def check(self, value, *, dir_fd=None, metadata=False, destructive=False, read_only=False):
         if value is None or isinstance(value, int) or getattr(self.checking, "active", False):
             return
         self.checking.active = True
@@ -97,6 +112,15 @@ class HomeIOGuard:
             # link to compare inode identity); resolving it names whatever file that fd holds,
             # which is not I/O against the home.
             if metadata and (absolute == "/proc" or absolute.startswith("/proc" + os.sep)):
+                return
+            if read_only and not _lexists(absolute):
+                # A read of a path that is not there exposes no Hermes state, and code under test
+                # probes for optional files beside its own checkout (pm asks whether
+                # <home>/manifest.json makes the tree a sealed payload). Without this, a source
+                # install at the documented location (<home>/hermes-agent) turns that probe into a
+                # guard failure instead of letting the open raise FileNotFoundError, which the
+                # caller already handles. Creates and writes are unaffected: they pass
+                # destructive=True, never read_only.
                 return
             resolved = self._refuse_installed_app_change(value, absolute) if destructive else None
             roots = tuple(_normcase(os.fspath(r)) for r in self.roots())
@@ -177,7 +201,10 @@ class HomeIOGuard:
         )
 
     def install(self, monkeypatch):
-        def wrap(module, name, parameters, *, metadata=False, destructive=False):
+        def wrap(module, name, parameters, *,
+                 metadata: bool = False,
+                 destructive: bool | Callable[[tuple, dict], bool] = False,
+                 read_only: bool | Callable[[tuple, dict], bool] = False):
             original = getattr(module, name)
 
             @wraps(original)
@@ -185,7 +212,8 @@ class HomeIOGuard:
                 for index, (parameter, descriptor) in enumerate(parameters):
                     value = args[index] if index < len(args) else kwargs.get(parameter)
                     self.check(value, dir_fd=kwargs.get(descriptor) if descriptor else None, metadata=metadata,
-                               destructive=destructive(args, kwargs) if callable(destructive) else destructive)
+                               destructive=destructive(args, kwargs) if callable(destructive) else destructive,
+                               read_only=read_only(args, kwargs) if callable(read_only) else read_only)
                 return original(*args, **kwargs)
 
             monkeypatch.setattr(module, name, guarded)
@@ -194,8 +222,11 @@ class HomeIOGuard:
             mode = args[1] if len(args) > 1 else kwargs.get("mode", "r")
             return any(flag in mode for flag in "wax+")
 
+        def open_reads(args, kwargs):
+            return not open_writes(args, kwargs)
+
         for module in (builtins, io):
-            wrap(module, "open", (("file", None),), destructive=open_writes)
+            wrap(module, "open", (("file", None),), destructive=open_writes, read_only=open_reads)
         for name in ("mkdir", "unlink", "remove", "rmdir", "chmod", "utime"):
             wrap(os, name, (("path", "dir_fd"),), destructive=name != "mkdir")
         for name in ("stat", "lstat", "readlink", "access"):

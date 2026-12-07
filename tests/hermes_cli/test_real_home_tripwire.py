@@ -216,6 +216,23 @@ def test_checkout_inside_a_guarded_root_is_not_hermes_state():
         guard.check(PROJECT_ROOT.parent / "config.yaml")
 
 
+def test_an_absent_file_under_the_home_can_be_probed_read_only(protected_home):
+    """``pm`` asks whether ``<home>/manifest.json`` makes the checkout a sealed payload, and on a
+    source install that file is absent. A read of a path that does not exist exposes no Hermes
+    state, so the open must reach the filesystem and raise FileNotFoundError — never the guard's
+    refusal. Creating that path stays refused, and so does reading a file that is there."""
+    from tests.home_io_guard import HomeIOGuard
+
+    guard = HomeIOGuard(lambda: [protected_home])
+    absent = protected_home / "manifest.json"
+    assert not absent.exists()
+    guard.check(absent, read_only=True)
+    with pytest.raises(AssertionError, match="REAL hermes home"):
+        guard.check(absent, destructive=True)
+    with pytest.raises(AssertionError, match="REAL hermes home"):
+        guard.check(protected_home / "file.txt", read_only=True)
+
+
 @pytest.mark.parametrize("kind", ["environments", "test-environment"])
 def test_pm_generation_dir_around_the_running_venv_is_the_interpreter(tmp_path, kind):
     """scripts/run_tests.sh runs ``<home>/installs/<key>/<kind>/<gen>/venv`` with HOME pointed at the

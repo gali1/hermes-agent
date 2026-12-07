@@ -557,7 +557,11 @@ def test_update_sync_survives_unreadable_secondary_profile(admission_env):
     workspace = Path(Facts(runtime_facts_path(core), strict=True).get("venv")["resolved_lock"]).parent
     assert "primary-dep" in (workspace / "pyproject.toml").read_text()
     assert broken.read_text(encoding="utf-8") == "plugins: [broken]\n"
-    assert str(broken.parent) in json.dumps(_latest_receipt(home).get("warnings"))
+    # Compare against the decoded messages: json.dumps escapes Windows backslashes,
+    # so the raw path can never be a substring of the serialized receipt on Windows.
+    warnings = _latest_receipt(home).get("warnings") or []
+    reported = [w.get("message", "") if isinstance(w, dict) else str(w) for w in warnings]
+    assert any(str(broken.parent) in text for text in reported), reported
     assert venv_is_current(project_root=core) is True
 
 

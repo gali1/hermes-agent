@@ -136,7 +136,7 @@ def test_failed_replacement_preserves_entry_and_facts(pm_env, monkeypatch, route
         realize()
     facts_path = paths.facts_path()
     old_facts = facts_path.read_bytes() if facts_path.exists() else None
-    entry = paths.store_root() / FakeTool().store_entry("1.0", target)
+    entry = Store(paths.store_root()).entry(FakeTool().store_entry("1.0", target))
     marker = entry / ".pm-stage-pin.json"
     old_marker = marker.read_bytes() if marker.exists() else None
     files = {"bin/unrelated": "bad layout"} if failure == "invalid" else {"bin/faketool": "#!new"}
@@ -196,7 +196,11 @@ def test_failed_replacement_preserves_entry_and_facts(pm_env, monkeypatch, route
         assert (marker.read_bytes() if marker.exists() else None) == old_marker
     archives = [paths.store_root() / f"fetch-{sha}" for sha in (digest, extra_digest)]
     if failure != "fetch":
-        assert all(archive.is_dir() for archive in archives)
+        assert all(archive.is_dir() for archive in archives), (
+            f"verified archives must survive a failed publish for retry; "
+            f"missing among {[a.name for a in archives]}: "
+            f"{sorted(p.name for p in paths.store_root().iterdir())}"
+        )
     if failure not in ("invalid", "fetch"):
         for filename in ("replacement.tar.gz", "data.tar.gz"):
             (env["docroot"] / filename).unlink()
@@ -281,7 +285,7 @@ def test_failed_restore_preserves_both_interrupted_versions(pm_env, monkeypatch)
 
     ensure("faketool", base_env={})
     fact = Facts(paths.facts_path()).get("faketool")
-    entry = paths.store_root() / fact["entry"]
+    entry = Store(paths.store_root()).entry(fact["entry"])
     previous = entry.with_name(".previous-" + entry.name)
     previous.mkdir()
     (previous / "saved").write_text("previous")
