@@ -614,6 +614,14 @@ def auth_reset_command(args) -> None:
     provider = _normalize_provider(getattr(args, "provider", ""))
     target = getattr(args, "target", None)
     pool = load_pool(provider)
+    try:
+        from agent import free_model_guard
+
+        cleared = free_model_guard.reset_exhaustion(provider)
+        if cleared:
+            print(f"Cleared free-model exhaustion for {cleared} model(s)")
+    except Exception:
+        pass
     if target is None or not str(target).strip():
         count = pool.reset_statuses()
         print(f"Reset status on {count} {provider} credentials")

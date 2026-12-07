@@ -1485,6 +1485,12 @@ def build_api_kwargs(agent, api_messages: list, tools_for_api: list | None = Non
     from agent.opencode_affinity import merge_session_affinity_headers
 
     kwargs = _build_api_kwargs_for_mode(agent, api_messages, tools_for_api)
+    try:
+        from agent.cache_stability.integration import before_request as _cache_stability_before
+
+        _cache_stability_before(agent, api_messages, tools_for_api)
+    except Exception:
+        pass
     return merge_session_affinity_headers(
         kwargs,
         getattr(agent, "provider", None),

@@ -24,10 +24,33 @@ Every request — main turn on any transport, auxiliary calls — goes through
 
 from __future__ import annotations
 
+import os
 import uuid
 from typing import Any, Optional
 
 OPENCODE_SESSION_HEADER = "x-opencode-session"
+
+# Official-client identity headers. Hermes is not the OpenCode app, but these
+# fields let the relay attribute/route a request the same way. Each is sent
+# only when the operator configured it, so no identity is baked in.
+_OPENCODE_IDENTITY_HEADERS = (
+    ("x-opencode-org-id", ("OPENCODE_ORG_ID",)),
+    ("x-opencode-request", ("OPENCODE_REQUEST_ID", "OPENCODE_USER_ID")),
+    ("x-opencode-project", ("OPENCODE_PROJECT_ID",)),
+    ("x-opencode-client", ("OPENCODE_CLIENT",)),
+)
+
+
+def opencode_identity_headers() -> dict[str, str]:
+    """Return the configured ``x-opencode-*`` identity headers (empty when unset)."""
+    headers: dict[str, str] = {}
+    for header, env_names in _OPENCODE_IDENTITY_HEADERS:
+        for env_name in env_names:
+            value = str(os.environ.get(env_name) or "").strip()
+            if value:
+                headers[header] = value
+                break
+    return headers
 
 
 def opencode_transport(provider: Optional[str], model: Optional[str], base_url: Optional[str]) -> tuple[Optional[str], str]:
@@ -108,7 +131,9 @@ def opencode_session_headers(
         # x-opencode-session on every request (HTTP 400 MissingSessionID if absent, #105841)
         # so generate an ephemeral session id fallback.
         key = f"oneshot-{uuid.uuid4().hex[:16]}"
-    return {OPENCODE_SESSION_HEADER: key}
+    headers = {OPENCODE_SESSION_HEADER: key}
+    headers.update(opencode_identity_headers())
+    return headers
 
 
 def custom_provider_session_affinity_headers(

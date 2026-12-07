@@ -22,7 +22,7 @@ import json
 import logging
 import os
 import time
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timedelta, timezone, UTC
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
@@ -30,11 +30,16 @@ logger = logging.getLogger(__name__)
 
 DEFAULT_RESET_HOUR = 0
 _FREE_SUFFIXES = ("-free", ":free", "_free")
-_QUOTA_REASONS = frozenset({"rate_limit", "billing", "upstream_rate_limit"})
+# ``model_entitlement`` is what the classifier returns for a free-tier 429
+# (``free_tier_limit=True``); treating it as a quota reason makes the mid-turn
+# rescue switch to the paid fallback instead of re-selecting the exhausted model.
+_QUOTA_REASONS = frozenset(
+    {"rate_limit", "billing", "upstream_rate_limit", "model_entitlement"}
+)
 
 
 # --------------------------------------------------------------------------- config
-def guard_config(config: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+def guard_config(config: Optional[dict[str, Any]] = None) -> dict[str, Any]:
     """The ``smart_model_routing.free_guard`` block.
 
     Accepts either the whole config or the ``smart_model_routing`` block itself, because
@@ -42,7 +47,7 @@ def guard_config(config: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
     file. Getting this wrong silently fell through to the live config file, so an explicit
     ``free_guard: {enabled: false}`` was ignored and the guard acted anyway.
     """
-    def _block_from(source: Dict[str, Any]) -> Dict[str, Any]:
+    def _block_from(source: dict[str, Any]) -> dict[str, Any]:
         block = source.get("free_guard")
         if isinstance(block, dict):
             return block
@@ -72,12 +77,12 @@ def guard_config(config: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
     return {}
 
 
-def guard_enabled(cfg: Optional[Dict[str, Any]] = None) -> bool:
+def guard_enabled(cfg: Optional[dict[str, Any]] = None) -> bool:
     block = guard_config(cfg)
     return bool(block.get("enabled", True))
 
 
-def reset_hour(cfg: Optional[Dict[str, Any]] = None) -> int:
+def reset_hour(cfg: Optional[dict[str, Any]] = None) -> int:
     try:
         hour = int(guard_config(cfg).get("reset_hour", DEFAULT_RESET_HOUR))
     except (TypeError, ValueError):
@@ -85,7 +90,7 @@ def reset_hour(cfg: Optional[Dict[str, Any]] = None) -> int:
     return hour if 0 <= hour <= 23 else DEFAULT_RESET_HOUR
 
 
-def configured_fallback(cfg: Optional[Dict[str, Any]] = None) -> str:
+def configured_fallback(cfg: Optional[dict[str, Any]] = None) -> str:
     return str(guard_config(cfg).get("fallback") or "").strip()
 
 
@@ -144,7 +149,7 @@ def window_end(now: Optional[datetime] = None, hour: Optional[int] = None) -> st
     return end.isoformat(timespec="seconds")
 
 
-def _read_state() -> Dict[str, Any]:
+def _read_state() -> dict[str, Any]:
     try:
         with open(state_path(), "r", encoding="utf-8") as fh:
             data = json.load(fh)
@@ -153,7 +158,7 @@ def _read_state() -> Dict[str, Any]:
         return {}
 
 
-def _write_state(state: Dict[str, Any]) -> None:
+def _write_state(state: dict[str, Any]) -> None:
     path = state_path()
     try:
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -168,7 +173,7 @@ def _write_state(state: Dict[str, Any]) -> None:
 
 
 def _event(kind: str, **fields: Any) -> None:
-    record = {"ts": datetime.now(timezone.utc).isoformat(timespec="seconds"), "event": kind}
+    record = {"ts": datetime.now(UTC).isoformat(timespec="seconds"), "event": kind}
     record.update({k: v for k, v in fields.items() if v is not None})
     try:
         path = events_path()
@@ -179,7 +184,7 @@ def _event(kind: str, **fields: Any) -> None:
         logger.debug("free-model guard: event append failed", exc_info=True)
 
 
-def _current(state: Dict[str, Any], cfg: Optional[Dict[str, Any]]) -> Dict[str, Any]:
+def _current(state: dict[str, Any], cfg: Optional[dict[str, Any]]) -> dict[str, Any]:
     """State for the live window; rolls the exhausted flags when the window changes."""
     key = window_key(hour=reset_hour(cfg))
     if state.get("window") != key:
@@ -194,7 +199,7 @@ def _current(state: Dict[str, Any], cfg: Optional[Dict[str, Any]]) -> Dict[str, 
 
 # --------------------------------------------------------------------------- API
 def record_usage(model: Any, provider: Any, tokens: int = 0,
-                 cfg: Optional[Dict[str, Any]] = None) -> None:
+                 cfg: Optional[dict[str, Any]] = None) -> None:
     """Count a completed request (and its tokens) against the model's window."""
     name = str(model or "").strip()
     if not name:
@@ -205,7 +210,7 @@ def record_usage(model: Any, provider: Any, tokens: int = 0,
         entry["provider"] = str(provider or entry.get("provider") or "")
         entry["requests"] = int(entry.get("requests") or 0) + 1
         entry["tokens"] = int(entry.get("tokens") or 0) + max(0, int(tokens or 0))
-        entry["last_used"] = datetime.now(timezone.utc).isoformat(timespec="seconds")
+        entry["last_used"] = datetime.now(UTC).isoformat(timespec="seconds")
         _write_state(state)
         _event("usage", model=name, provider=provider, tokens=int(tokens or 0),
                requests=entry["requests"])
@@ -213,7 +218,7 @@ def record_usage(model: Any, provider: Any, tokens: int = 0,
         logger.debug("free-model guard: usage record failed", exc_info=True)
 
 
-def is_exhausted(model: Any, cfg: Optional[Dict[str, Any]] = None) -> bool:
+def is_exhausted(model: Any, cfg: Optional[dict[str, Any]] = None) -> bool:
     name = str(model or "").strip()
     if not name:
         return False
@@ -226,7 +231,7 @@ def is_exhausted(model: Any, cfg: Optional[Dict[str, Any]] = None) -> bool:
 
 
 def mark_exhausted(model: Any, provider: Any, reason: str,
-                   cfg: Optional[Dict[str, Any]] = None) -> bool:
+                   cfg: Optional[dict[str, Any]] = None) -> bool:
     """Ban a FREE model until the window rolls. Returns True when this call set the flag.
 
     Paid models are deliberately out of scope: their rate limits are transient and the
@@ -241,7 +246,7 @@ def mark_exhausted(model: Any, provider: Any, reason: str,
         entry = state["models"].setdefault(name, {})
         already = bool(entry.get("exhausted_at"))
         entry["provider"] = str(provider or entry.get("provider") or "")
-        entry["exhausted_at"] = datetime.now(timezone.utc).isoformat(timespec="seconds")
+        entry["exhausted_at"] = datetime.now(UTC).isoformat(timespec="seconds")
         entry["reason"] = str(reason or "quota")
         entry["until"] = window_end(hour=reset_hour(cfg))
         _write_state(state)
@@ -256,7 +261,7 @@ def mark_exhausted(model: Any, provider: Any, reason: str,
         return False
 
 
-def exhausted_models(cfg: Optional[Dict[str, Any]] = None) -> List[str]:
+def exhausted_models(cfg: Optional[dict[str, Any]] = None) -> list[str]:
     try:
         state = _current(_read_state(), cfg)
         return sorted(n for n, e in state["models"].items()
@@ -265,8 +270,36 @@ def exhausted_models(cfg: Optional[Dict[str, Any]] = None) -> List[str]:
         return []
 
 
+def reset_exhaustion(provider: Any = None, cfg: Optional[dict[str, Any]] = None) -> int:
+    """Clear exhausted flags so a manual reset can unblock a free model immediately.
+
+    ``provider`` limits the clear to entries recorded for that provider (the CLI passes
+    the provider being reset); ``None`` clears every entry. Returns how many models were
+    unblocked. A no-op for an already-clean window.
+    """
+    provider_name = str(provider or "").strip().lower()
+    try:
+        state = _current(_read_state(), cfg)
+        count = 0
+        for name, entry in list(state.get("models", {}).items()):
+            if not isinstance(entry, dict) or not entry.get("exhausted_at"):
+                continue
+            if provider_name and str(entry.get("provider") or "").strip().lower() != provider_name:
+                continue
+            for key in ("exhausted_at", "reason", "until"):
+                entry.pop(key, None)
+            count += 1
+            _event("reset", model=name, provider=entry.get("provider"))
+        if count:
+            _write_state(state)
+        return count
+    except Exception:
+        logger.debug("free-model guard: reset failed", exc_info=True)
+        return 0
+
+
 def filter_exhausted(options: Sequence[Any],
-                     cfg: Optional[Dict[str, Any]] = None) -> Tuple[List[Any], List[str]]:
+                     cfg: Optional[dict[str, Any]] = None) -> tuple[list[Any], list[str]]:
     """Drop exhausted free models from a candidate pool; return (kept, dropped names)."""
     if not guard_enabled(cfg):
         return list(options), []
@@ -289,7 +322,7 @@ def switch_off_exhausted(agent: Any, reason: Any = None) -> bool:
     Called from the failover path with the provider's classification, so it never fires on
     a slow response. Returns True when it actually moved the agent.
     """
-    cfg: Optional[Dict[str, Any]] = None
+    cfg: Optional[dict[str, Any]] = None
     try:
         name = str(getattr(agent, "model", "") or "").strip()
         provider = str(getattr(agent, "provider", "") or "").strip()
@@ -318,7 +351,7 @@ def switch_off_exhausted(agent: Any, reason: Any = None) -> bool:
         return False
 
 
-def _load_routing_models() -> List[Any]:
+def _load_routing_models() -> list[Any]:
     try:
         from hermes_cli.config import load_config
         routing = (load_config() or {}).get("smart_model_routing")
@@ -330,7 +363,7 @@ def _load_routing_models() -> List[Any]:
     return []
 
 
-def status(cfg: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+def status(cfg: Optional[dict[str, Any]] = None) -> dict[str, Any]:
     """Everything the CLI needs to explain the guard, computed fresh from disk."""
     state = _current(_read_state(), cfg)
     models = {n: e for n, e in (state.get("models") or {}).items() if isinstance(e, dict)}

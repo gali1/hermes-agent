@@ -40,6 +40,24 @@ def _finite(v):
     return None if v is None or v != v or v < 0 or v > 1e6 else v
 
 
+def _build_cache_label(pct, lifetime_pct, regime, turns) -> str:
+    """Status-bar cache label: the windowed pct tagged with its regime, plus the
+    session-lifetime ratio when the two diverge (always for cold/cache-off)."""
+    if pct is None and lifetime_pct is None:
+        return ""
+    if regime == "cache_off":
+        return "cache off" + (f" · {lifetime_pct:.0f}% session" if lifetime_pct is not None else "")
+    if regime == "cold_window" and pct is not None:
+        session = f" · {lifetime_pct:.0f}% session" if lifetime_pct is not None else ""
+        return f"{pct:.1f}% (cold, {turns}t)" + session
+    if pct is None:
+        return f"{lifetime_pct:.1f}%"
+    label = f"{pct:.1f}%"
+    if lifetime_pct is not None and abs(lifetime_pct - pct) >= 3:
+        label += f" · {lifetime_pct:.0f}% session"
+    return label
+
+
 class CLIStatusBarMixin:
     """Status bar, spinner, turn-summary, pet pane, and prompt-stash rendering for the
     interactive CLI."""
@@ -54,9 +72,13 @@ class CLIStatusBarMixin:
         return _threshold_style(percent_used, ((50, "warn"),), "good")
 
     def _cache_hit_rate(self, snapshot: dict, precision: int = 1) -> tuple[float, str] | None:
-        """Return (cache_pct, label) or None without cache data. Prefers the baseline-delta pct
-        from ``_get_status_bar_snapshot`` (resets on model switch / compression, so it reflects
-        the *current* cache regime); falls back to the session-lifetime ratio."""
+        """Return (cache_pct, label) or None without cache data. Prefers the regime-aware
+        label from ``_get_status_bar_snapshot`` (window pct + lifetime ratio, so a cold
+        window after a model switch / compression is not mistaken for a bad session)."""
+        label = snapshot.get("cache_hit_label")
+        if isinstance(label, str) and label:
+            pct = float(snapshot.get("cache_hit_pct") or snapshot.get("cache_hit_lifetime_pct") or 0.0)
+            return pct, label if label.startswith("◎") else f"◎ {label}"
         delta_pct = snapshot.get("cache_hit_pct")
         if delta_pct is not None:
             return float(delta_pct), f"◎ {float(delta_pct):.{precision}f}%"
@@ -67,15 +89,19 @@ class CLIStatusBarMixin:
             return cache_pct, f"◎ {cache_pct:.{precision}f}%"
         return None
 
-    def _cache_hit_rate_style(self, cache_pct: float) -> str:
-        """Higher is better (opposite of context %)."""
+    def _cache_hit_rate_style(self, cache_pct: float, snapshot: dict | None = None) -> str:
+        """Higher is better (opposite of context %). Prefer the session-lifetime ratio so a
+        cold window after a model switch / compression does not render red."""
+        lifetime_pct = snapshot.get("cache_hit_lifetime_pct") if isinstance(snapshot, dict) else None
+        if isinstance(lifetime_pct, (int, float)) and not isinstance(lifetime_pct, bool):
+            cache_pct = float(lifetime_pct)
         return _threshold_style(cache_pct, ((70, "good"), (40, "warn")), "bad")
 
     def _cache_segments(self, snapshot: dict, precision: int) -> list[tuple[str, str, str]]:
         """``(field, style, text)`` for the cache hit rate and the prompt cache's live/cold state, each when known."""
         segments = []
         if cache := self._cache_hit_rate(snapshot, precision=precision):
-            segments.append(("cache_hit", self._cache_hit_rate_style(cache[0]), cache[1]))
+            segments.append(("cache_hit", self._cache_hit_rate_style(cache[0], snapshot), cache[1]))
         if state := self._prompt_cache_state(snapshot):
             segments.append(("cache_state", *state))
         return segments
@@ -394,6 +420,9 @@ class CLIStatusBarMixin:
         # invalidate the prompt cache). hit = cache_read / prompt_tokens, where
         # prompt = input + cache_read + cache_write (CanonicalUsage).
         pct = None
+        lifetime_pct = None
+        cache_regime = "no_data"
+        cache_turns = 0
         try:
             base_model = getattr(self, "_cache_hit_baseline_model", None)
             base_prompt = int(getattr(self, "_cache_hit_baseline_prompt", 0) or 0)
@@ -402,11 +431,14 @@ class CLIStatusBarMixin:
             cur_comps = int(snapshot["compressions"] or 0)
             cur_prompt = int(snapshot["session_prompt_tokens"] or 0)
             cur_read = int(snapshot["session_cache_read_tokens"] or 0)
+            cur_calls = int(snapshot.get("session_api_calls") or 0)
 
-            def _rebase(*, tokens: bool) -> None:
+            def _rebase(*, tokens: bool, reason: str | None = None) -> None:
                 nonlocal base_prompt, base_read, base_comps
                 self._cache_hit_baseline_model = model_name
                 self._cache_hit_baseline_compressions = base_comps = cur_comps
+                self._cache_hit_baseline_reason = reason
+                self._cache_hit_baseline_calls = int(snapshot.get("session_api_calls") or 0)
                 if tokens:
                     self._cache_hit_baseline_prompt = base_prompt = cur_prompt
                     self._cache_hit_baseline_read = base_read = cur_read
@@ -414,19 +446,36 @@ class CLIStatusBarMixin:
             if base_model is None:
                 _rebase(tokens=False)
             elif model_name != base_model:
-                _rebase(tokens=True)
+                _rebase(tokens=True, reason="model_switch")
             if cur_comps != base_comps:
-                _rebase(tokens=True)
+                _rebase(tokens=True, reason="compression")
             delta_prompt = cur_prompt - base_prompt
             delta_read = cur_read - base_read
             # A zero-read regime hides the segment (no data ≠ an alarming 0%); pct stays a
             # float so renderers choose their own precision.
             if delta_prompt > 0 and delta_read > 0:
                 pct = max(0.0, min(100.0, (delta_read / delta_prompt) * 100))
+            lifetime_pct = (cur_read / cur_prompt * 100) if cur_prompt > 0 and cur_read > 0 else None
+            cache_turns = max(0, cur_calls - int(getattr(self, "_cache_hit_baseline_calls", 0) or 0))
+            if delta_prompt <= 0:
+                cache_regime = "no_data"
+            elif (getattr(self, "_cache_hit_baseline_reason", None) in ("model_switch", "compression")
+                  and cache_turns < 3):
+                cache_regime = "cold_window"
+            elif delta_read == 0:
+                cache_regime = "cache_off"
+            else:
+                cache_regime = "warm"
         except Exception:
             pct = None
+            lifetime_pct = None
+            cache_regime = "no_data"
+            cache_turns = 0
         snapshot["cache_hit_pct"] = pct
-        snapshot["cache_hit_label"] = f"{pct:.0f}%" if pct is not None else ""
+        snapshot["cache_hit_lifetime_pct"] = lifetime_pct
+        snapshot["cache_hit_regime"] = cache_regime
+        snapshot["cache_hit_turns"] = cache_turns
+        snapshot["cache_hit_label"] = _build_cache_label(pct, lifetime_pct, cache_regime, cache_turns)
 
         # Rolling avg latency / velocity over the deques kept by agent/conversation_loop.py
         # (hidden on Codex app-server, which reports no latency).

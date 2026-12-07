@@ -630,11 +630,19 @@ def _reject_all_turns(agent: Any, api_error: Exception) -> bool:
 
 def _pool_error_context(agent, classified: Any, error_context: Any) -> Any:
     """What the credential pool sees: a plan limit (usage-window 402) benches only the refused model on the
-    credential, until its reset; every other failure passes the error context through unchanged."""
-    if not (getattr(classified, "error_context", None) or {}).get("usage_window"):
-        return error_context
-    return {**(error_context if isinstance(error_context, dict) else {}), "usage_window": True,
-            **_usage_window_reset_context(agent)}
+    credential, until its reset; a free-tier allowance (``free_tier_limit``) is likewise model-scoped;
+    every other failure passes the error context through unchanged."""
+    classified_ctx = getattr(classified, "error_context", None) or {}
+    if classified_ctx.get("usage_window"):
+        return {**(error_context if isinstance(error_context, dict) else {}), "usage_window": True,
+                **_usage_window_reset_context(agent)}
+    if classified_ctx.get("free_tier_limit"):
+        # The marker lives only on the classifier context (the raw extraction never carries it).
+        merged = {**(error_context if isinstance(error_context, dict) else {}), "free_tier_limit": True}
+        if classified_ctx.get("reset_at"):
+            merged["reset_at"] = classified_ctx["reset_at"]
+        return merged
+    return error_context
 
 
 def _usage_window_reset_context(agent) -> dict[str, float]:

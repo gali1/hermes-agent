@@ -202,6 +202,23 @@ _USAGE_LIMIT_TRANSIENT_SIGNALS = (
     "wait", "requests remaining", "periodic", "window", "per minute", "per second",
 )
 
+# OpenCode's free-tier 429 ("Free usage limit reached. Free models work in OpenCode …")
+# is a per-model free allowance, not a spent paid balance. Scope it to the model and
+# let failover move on instead of benching the whole credential as billing.
+_FREE_TIER_USAGE_LIMIT_PATTERNS = (
+    "free usage limit",
+    "free models work in opencode",
+)
+
+
+def _is_free_tier_usage_limit(msg: str, code: str = "") -> bool:
+    """A free-tier usage refusal (OpenCode ``FreeUsageLimitError``), which must not read as billing."""
+    if (code or "").strip().lower() == "freeusagelimiterror":
+        return True
+    text = (msg or "").lower()
+    return any(p in text for p in _FREE_TIER_USAGE_LIMIT_PATTERNS)
+
+
 # 413 detected from message text (proxies embed the status or re-wrap
 # Anthropic's "request_too_large" type without one).
 _PAYLOAD_TOO_LARGE_PATTERNS = (
@@ -1270,6 +1287,17 @@ def _status_429(c: _Ctx) -> Verdict:
     # this handler always returns, so _by_error_code never sees the code.
     if c.code in _BILLING_ERROR_CODES:
         return _V_BILLING
+    # OpenCode free-tier 429: a per-model free allowance, not a spent paid balance.
+    # Treat it like a model entitlement (this credential cannot use the free model right
+    # now): bench only the model, skip the retry backoff, and let the configured fallback
+    # chain take over. The ``free_tier_limit`` marker makes the pool use a short cooldown
+    # instead of the 365-day entitlement bench, so the free model recovers on its own.
+    if _is_free_tier_usage_limit(c.msg, c.code):
+        reset = _rate_limit_reset_seconds(c.msg, c.body, c.headers)
+        ctx = {"free_tier_limit": True}
+        if reset:
+            ctx["reset_at"] = time.time() + reset
+        return _v(_R.model_entitlement, retryable=False, **_ROTATE_FALLBACK, error_context=ctx)
     # Z.AI/Zhipu reuse 429 for server-wide overload: back off on the same
     # key instead of burning the pool (#14038).
     if any(p in c.msg for p in _OVERLOADED_PATTERNS):

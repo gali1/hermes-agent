@@ -666,6 +666,7 @@ TOOLSET_NAMES = BUILTIN_TOOLSET_NAMES | RETIRED_TOOLSET_NAMES | {"custom"}
 CACHE_BREAK_CAUSES = frozenset({
     "cache_expired", "compression", "model_switch", "provider_reported_miss", "system_prompt_rebuild",
     "toolset_change",
+    "affinity_rotation", "skills_change", "context_files_change", "provider_cache_regression",
 })
 # ---- end v5 efficiency ----
 # ---- v5 desktop ----

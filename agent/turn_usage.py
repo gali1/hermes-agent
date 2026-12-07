@@ -170,6 +170,12 @@ def record_response_usage(
 
     canonical_usage = with_served_service_tier(
         normalize_usage(response.usage, provider=agent.provider, api_mode=agent.api_mode), response)
+    try:
+        from agent.cache_stability.integration import after_response as _cache_stability_after
+
+        _cache_stability_after(agent, canonical_usage)
+    except Exception:
+        pass
     # Free-tier accounting: count the request and its tokens against the model's window, so the
     # guard can tell "used a lot" from "provider said no" without guessing.
     try:
