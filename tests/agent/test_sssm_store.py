@@ -320,6 +320,38 @@ def test_prune_never_drops_below_the_keep_floor():
 
 
 # --------------------------------------------------------------------------- #
+# sidecar cache durability
+# --------------------------------------------------------------------------- #
+def test_sidecar_preserves_foreign_fields_and_recovers_from_corruption():
+    integrity = _mod("agent.sssm.integrity")
+    with tempfile.TemporaryDirectory() as tmp:
+        store = _store(Path(tmp) / "sssm.db")
+        try:
+            _seed(store)
+            result = store.commit(
+                task_id=TASK_ID, expected_version=0, payload=_payload("first", 1),
+                kind="create",
+            )
+            store.drain()
+            assert result.committed is True
+            sidecar = Path(str(store.db_path) + ".chain.json")
+            sidecar.write_text(json.dumps({"tasks": {TASK_ID: {
+                "version": 1, "hash": "old", "stamp": [1, 2, 3, 4]}}}), encoding="utf-8")
+            integrity.remember_verified(store, TASK_ID, result.version, result.payload_hash)
+            entry = json.loads(sidecar.read_text(encoding="utf-8"))["tasks"][TASK_ID]
+            assert entry["stamp"] == [1, 2, 3, 4], "a foreign field was dropped"
+            assert entry["hash"] == result.payload_hash
+            # A corrupt sidecar is a cache miss, not a failure: the full walk still verifies.
+            integrity._CHAIN_CACHE.clear()
+            sidecar.write_text("{not json", encoding="utf-8")
+            ok, broken = integrity.verify_chain(store, TASK_ID)
+            assert ok and broken is None, (ok, broken)
+            assert not list(sidecar.parent.glob("*.tmp")), "a temp sidecar was left behind"
+        finally:
+            store.close()
+
+
+# --------------------------------------------------------------------------- #
 # standalone runner
 # --------------------------------------------------------------------------- #
 def _run_standalone() -> int:

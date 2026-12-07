@@ -16,6 +16,7 @@ from __future__ import annotations
 import json
 import os
 import sqlite3
+import tempfile
 import threading
 from contextlib import suppress
 from dataclasses import dataclass, field
@@ -202,17 +203,34 @@ def _sidecar_write(db_path: str, task_id: str, version: int, head_hash: str | No
     tasks = data.get("tasks")
     if not isinstance(tasks, dict):
         tasks = {}
-    tasks[str(task_id)] = {"version": int(version), "hash": head_hash}
+    key = str(task_id)
+    entry = tasks.get(key)
+    if not isinstance(entry, dict):
+        entry = {}
+    # Preserve keys this engine does not own (a sibling implementation's ``stamp`` is one):
+    # the sidecar is shared state, and dropping an unknown field would invalidate its cache.
+    entry["version"] = int(version)
+    entry["hash"] = head_hash
+    tasks[key] = entry
     data["tasks"] = tasks
     target = _sidecar_path(db_path)
-    tmp = target + ".tmp"
+    tmp = ""
     try:
-        with open(tmp, "w", encoding="utf-8") as handle:
+        # Unique temp + replace: atomic for readers, and two processes cannot collide on one
+        # fixed ``.tmp`` name. fsync before replace so a power loss cannot leave a truncated
+        # sidecar where a valid one used to be.
+        directory = os.path.dirname(target) or "."
+        fd, tmp = tempfile.mkstemp(
+            prefix=os.path.basename(target) + ".", suffix=".tmp", dir=directory)
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
             json.dump(data, handle)
+            handle.flush()
+            os.fsync(handle.fileno())
         os.replace(tmp, target)
     except OSError:
         with suppress(OSError):
-            os.unlink(tmp)
+            if tmp:
+                os.unlink(tmp)
 
 
 def _head(store: Any, task_id: str) -> tuple[int, str | None]:
@@ -251,6 +269,20 @@ def _recall(store: Any, task_id: str) -> tuple[int, str | None] | None:
         return int(entry["version"]), entry.get("hash")
     except (KeyError, TypeError, ValueError):
         return None
+
+
+def remember_verified(store: Any, task_id: str, version: int, head_hash: str | None) -> None:
+    """Record a version this process just committed (its hash was computed at write time).
+
+    Without this, each load re-walked the rows written since the last verified head: 24 versions
+    of ~240 KB payload each cost ~2.5 s of canonical JSON + SHA-256 on the gateway event loop,
+    every turn. A commit already proves the row hashes to ``head_hash`` and chains onto its
+    parent (``commit_state`` enforces the CAS), so the new head is verified by construction.
+    """
+    try:
+        _remember(store, task_id, int(version), head_hash)
+    except (OSError, TypeError, ValueError):
+        pass
 
 
 def verify_chain(store: Any, task_id: str, *, full: bool = False) -> tuple[bool, int | None]:

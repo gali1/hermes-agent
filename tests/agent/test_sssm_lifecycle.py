@@ -424,7 +424,7 @@ def test_select_context_uses_the_runtime_seam_when_it_exists():
     assert engine.get_status()["sssm"]["inject_seam"] == "runtime"
 
 
-def test_select_context_falls_back_when_runtime_raises(monkeypatch):
+def test_select_context_falls_back_when_runtime_raises():
     """The fallback path still matters: it is what runs when the seam fails."""
     home = _home()
     engine = _engine(home)
@@ -435,8 +435,12 @@ def test_select_context_falls_back_when_runtime_raises(monkeypatch):
     def _boom(*_a, **_k):
         raise RuntimeError("runtime exploded")
 
-    monkeypatch.setattr(runtime_module, "assemble_context", _boom)
-    out = engine.select_context([{"role": "user", "content": "go"}])
+    original = runtime_module.assemble_context
+    runtime_module.assemble_context = _boom
+    try:
+        out = engine.select_context([{"role": "user", "content": "go"}])
+    finally:
+        runtime_module.assemble_context = original
     assert out is not None and any("<sssm_state" in str(m.get("content")) for m in out)
     assert engine.get_status()["sssm"]["inject_seam"] == "state_block"
 
@@ -502,6 +506,92 @@ def test_session_end_drains_and_closes_the_store():
     engine.on_turn_complete([{"role": "user", "content": "You must record the boundary in the ledger."}])
     versions_after = len(_versions(_store(home), _task_id(_store(home))))
     assert versions_after > versions_before, (versions_after, versions_before)
+
+
+# --------------------------------------------------------------------------- #
+# O-2/O-3 — a commit is the verification of the head it just wrote
+# --------------------------------------------------------------------------- #
+def test_save_records_the_committed_head():
+    """``save()`` remembers the row it committed before the next load reads it."""
+    home = _home()
+    engine = _engine(home)
+    import agent.sssm.integrity as integrity
+
+    seen = []
+    original = integrity.remember_verified
+
+    def _spy(store, task_id, version, head_hash):
+        seen.append((str(task_id), int(version), head_hash))
+        return original(store, task_id, version, head_hash)
+
+    integrity.remember_verified = _spy
+    try:
+        engine.on_turn_complete([{"role": "user", "content": "Objective: record the head."}])
+    finally:
+        integrity.remember_verified = original
+    assert seen, "save() did not remember the committed head"
+    task_id, version, head_hash = seen[-1]
+    store = _store(home)
+    row = store.read_sql(
+        "SELECT version, payload_hash FROM sssm_versions WHERE task_id = ? "
+        "ORDER BY version DESC LIMIT 1",
+        (task_id,),
+    )[0]
+    assert (version, head_hash) == (int(row["version"]), row["payload_hash"])
+
+
+def test_commit_then_verify_uses_the_remembered_head():
+    """A save leaves the sidecar head current, so the next verify is one indexed read."""
+    home = _home()
+    engine = _engine(home)
+    engine.on_turn_complete([{"role": "user", "content": "Objective: keep the load cheap."}])
+    store = _store(home)
+    task_id = _task_id(store)
+    import agent.sssm.integrity as integrity
+
+    integrity._CHAIN_CACHE.clear()  # force the sidecar path, not the process cache
+    queries: list[str] = []
+    original = store.read_sql
+
+    def _spy(sql, params=()):
+        queries.append(sql)
+        return original(sql, params)
+
+    store.read_sql = _spy
+    ok, broken = integrity.verify_chain(store, task_id)
+    assert ok and broken is None, (ok, broken)
+    assert not any("ORDER BY version ASC" in sql for sql in queries), queries
+
+
+def test_session_start_defers_the_store_open_on_a_running_loop():
+    """O-4: a running asyncio loop must return from on_session_start, not walk the chain."""
+    import asyncio
+    import threading
+
+    home = _home()
+    engine = _engine(home)
+    started = threading.Event()
+    release = threading.Event()
+    original = engine._open_store
+    calls: list[str] = []
+
+    def _slow():
+        started.set()
+        release.wait(5.0)
+        original()
+        calls.append("opened")
+
+    object.__setattr__(engine, "_open_store", _slow)
+
+    async def _on_loop():
+        engine.on_session_start("sess-async", model="m", platform="cli")
+        assert started.wait(2.0), "the background open never started"
+
+    asyncio.run(_on_loop())
+    assert not engine._store_open_event.is_set(), "on_session_start blocked the loop on the open"
+    release.set()
+    assert engine._await_store(5.0) is True
+    assert calls == ["opened"]
 
 
 # --------------------------------------------------------------------------- #

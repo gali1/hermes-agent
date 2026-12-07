@@ -783,6 +783,7 @@ class SemanticStateManager:
         )
         notes: list[str] = []
         if result.committed:
+            integrity.remember_verified(self.store, task_id, result.version, result.payload_hash)
             fresh = self.store.read_state(task_id, result.version)
             if fresh is not None:
                 state = _from_payload(fresh)

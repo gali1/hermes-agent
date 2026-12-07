@@ -23,6 +23,7 @@ message; the host system prompt keeps its authority.  Standard library only.
 
 from __future__ import annotations
 
+import asyncio
 import copy
 import hashlib
 import inspect
@@ -30,6 +31,7 @@ import json
 import logging
 import os
 import re
+import threading
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Iterable, Mapping, MutableMapping, Sequence
@@ -932,6 +934,11 @@ _OWN_ATTRS = frozenset(
         "_last_refusal",
         "_store_status",
         "_inject_seam",
+        "_store_open_event",
+        "_store_open_lock",
+        "_store_open_started",
+        "_store_open_caller_tid",
+        "_store_open_timed_out",
     }
 )
 
@@ -971,6 +978,11 @@ class SssmContextEngine(_ContextEngineBase):  # type: ignore[misc,valid-type]
         object.__setattr__(self, "_last_refusal", "")
         object.__setattr__(self, "_store_status", {"checked": False, "ok": None, "action": "not_checked"})
         object.__setattr__(self, "_inject_seam", "state_block")
+        object.__setattr__(self, "_store_open_event", threading.Event())
+        object.__setattr__(self, "_store_open_lock", threading.Lock())
+        object.__setattr__(self, "_store_open_started", False)
+        object.__setattr__(self, "_store_open_caller_tid", None)
+        object.__setattr__(self, "_store_open_timed_out", False)
         state = SssmState(task_id=self._task_id(), mode=self._config.mode)
         if state_provider is not None:
             try:
@@ -1414,11 +1426,61 @@ class SssmContextEngine(_ContextEngineBase):  # type: ignore[misc,valid-type]
         object.__setattr__(self, "_session_started", True)
         if not self._state.task_id:
             self._state.task_id = self._task_id()
-        self._open_store()
+        self._open_store_for_session()
         try:
             self._call_delegate("on_session_start", session_id, **kwargs)
         except Exception:
             logger.warning("sssm: delegate.on_session_start failed", exc_info=True)
+
+    def _open_store_for_session(self) -> None:
+        """Open/verify the store without blocking an asyncio event loop.
+
+        The open walks the hash chain (or reuses the sidecar head) and decodes the current
+        payload. On a 400+ MB store that can take seconds; on the gateway loop it used to
+        stall the liveness watchdog. Off-loop threads (CLI, tests, the turn executor) keep
+        the synchronous path; the loop defers it and the state-using hooks wait with a hard
+        budget instead of blocking the loop for the whole walk.
+        """
+        try:
+            asyncio.get_running_loop()
+        except RuntimeError:
+            self._open_store()
+            self._store_open_event.set()
+            return
+        with self._store_open_lock:
+            if self._store_open_started:
+                return
+            self._store_open_started = True
+            self._store_open_caller_tid = threading.get_ident()
+
+        def _run() -> None:
+            try:
+                self._open_store()
+            except Exception:
+                logger.warning("sssm: background store open failed", exc_info=True)
+            finally:
+                self._store_open_event.set()
+
+        threading.Thread(target=_run, name="sssm-open", daemon=True).start()
+
+    def _await_store(self, timeout: float = 10.0) -> bool:
+        """Wait for the deferred store open, at most *timeout* seconds (one wait per session)."""
+        event = self._store_open_event
+        if event.is_set():
+            return True
+        if not self._store_open_started:
+            # No deferred open is in flight (synchronous path, or the session never started).
+            return True
+        if self._store_open_timed_out:
+            return False
+        if event.wait(timeout):
+            return True
+        object.__setattr__(self, "_store_open_timed_out", True)
+        logger.warning(
+            "sssm: store open exceeded %.1fs; continuing without its state until it completes",
+            timeout,
+        )
+        return False
 
     def _open_store(self) -> None:
         """D-19: verify/recover the store and adopt the recovered state.
@@ -1633,6 +1695,10 @@ class SssmContextEngine(_ContextEngineBase):  # type: ignore[misc,valid-type]
             return None
         if self._config.mode == "full_history":
             return self._with_child_bundle(base if isinstance(base, list) else None)
+        if not self._await_store():
+            # The store is still opening (a cold/large chain). Serve the delegate's context
+            # this turn; the first turn after the open completes gets the SSSM state back.
+            return self._with_child_bundle(base if isinstance(base, list) else None)
         try:
             source = base if isinstance(base, list) else request_messages
             changed = self.observe_messages(source)
@@ -1650,11 +1716,16 @@ class SssmContextEngine(_ContextEngineBase):  # type: ignore[misc,valid-type]
     def on_turn_complete(
         self, messages: list[dict[str, Any]], usage: dict[str, Any] | None = None, **kwargs: Any
     ) -> None:
-        try:
-            if self.observe_messages(messages):
-                self._commit(reason="turn_complete")
-        except Exception:
-            logger.warning("sssm: turn observation failed", exc_info=True)
+        if not self._await_store():
+            # Never commit an observation against an empty pre-load state: the next
+            # select_context observes the same messages once the open finishes.
+            logger.info("sssm: store still opening; deferring this turn's observation")
+        else:
+            try:
+                if self.observe_messages(messages):
+                    self._commit(reason="turn_complete")
+            except Exception:
+                logger.warning("sssm: turn observation failed", exc_info=True)
         try:
             self._call_delegate("on_turn_complete", messages, usage, **kwargs)
         except Exception:
