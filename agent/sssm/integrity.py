@@ -13,7 +13,11 @@ forensics.
 
 from __future__ import annotations
 
+import json
+import os
 import sqlite3
+import threading
+from contextlib import suppress
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from typing import Any, Callable, Mapping, Sequence
@@ -29,11 +33,11 @@ from .store import (
 
 __all__ = [
     "RecoveryReport",
-    "verify_chain",
-    "verify_task",
+    "atomic_commit",
     "db_integrity",
     "recover",
-    "atomic_commit",
+    "verify_chain",
+    "verify_task",
 ]
 
 _CHILD_TABLES = (
@@ -131,14 +135,13 @@ def _row_hash(row: Mapping[str, Any]) -> str | None:
         return None
     try:
         return payload_hash(payload)
-    except Exception:  # noqa: BLE001 - unhashable payload is corruption
+    except Exception:  # unhashable payload is corruption
         return None
 
 
-def _walk(rows: Sequence[Mapping[str, Any]]) -> tuple[list[dict], int | None]:
-    """Return (verifying rows in order, first broken version)."""
+def _walk_from(rows: Sequence[Mapping[str, Any]], prev_hash: str | None) -> tuple[list[dict], int | None]:
+    """Walk ``rows`` oldest->newest from a known ``prev_hash``; return (good, first broken)."""
     good: list[dict] = []
-    prev_hash: str | None = None
     for row in rows:
         version = int(row["version"])
         if int(row.get("quarantined") or 0):
@@ -155,20 +158,143 @@ def _walk(rows: Sequence[Mapping[str, Any]]) -> tuple[list[dict], int | None]:
     return good, None
 
 
-def verify_chain(store: Any, task_id: str) -> tuple[bool, int | None]:
+def _walk(rows: Sequence[Mapping[str, Any]]) -> tuple[list[dict], int | None]:
+    """Return (verifying rows in order, first broken version)."""
+    return _walk_from(rows, None)
+
+
+# ---------------------------------------------------------------------------
+# verification bookkeeping
+# ---------------------------------------------------------------------------
+#
+# Re-walking a long chain is expensive: one task here holds 1,387 versions / 336 MB of payload,
+# and ``manager.load`` calls this on every store open, on the gateway's event loop. Recomputing
+# every payload hash each time blocked the loop long enough for the shutdown watchdog to exit the
+# gateway. A verified (version, hash) is therefore remembered per task, in-process and in a sidecar
+# next to the store, so:
+#   * an unchanged head returns without touching a payload;
+#   * a new version verifies only the rows past the last verified head;
+#   * anything else (rewritten history, lowered head) forces a full walk;
+#   * a missing/unreadable sidecar merely costs a full walk, never a false "ok".
+# Explicit deep checks keep the old behaviour: ``verify_chain(..., full=True)`` (used by
+# ``verify_task``) always walks every row.
+
+_CHAIN_CACHE_LOCK = threading.Lock()
+_CHAIN_CACHE: dict[tuple[str, str], tuple[int, str | None]] = {}
+_SIDECAR_SUFFIX = ".chain.json"
+
+
+def _sidecar_path(db_path: str) -> str:
+    return db_path + _SIDECAR_SUFFIX
+
+
+def _sidecar_read(db_path: str) -> dict:
+    try:
+        with open(_sidecar_path(db_path), encoding="utf-8") as handle:
+            data = json.load(handle)
+    except (OSError, ValueError):
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def _sidecar_write(db_path: str, task_id: str, version: int, head_hash: str | None) -> None:
+    data = _sidecar_read(db_path)
+    tasks = data.get("tasks")
+    if not isinstance(tasks, dict):
+        tasks = {}
+    tasks[str(task_id)] = {"version": int(version), "hash": head_hash}
+    data["tasks"] = tasks
+    target = _sidecar_path(db_path)
+    tmp = target + ".tmp"
+    try:
+        with open(tmp, "w", encoding="utf-8") as handle:
+            json.dump(data, handle)
+        os.replace(tmp, target)
+    except OSError:
+        with suppress(OSError):
+            os.unlink(tmp)
+
+
+def _head(store: Any, task_id: str) -> tuple[int, str | None]:
+    rows = store.read_sql(
+        "SELECT version, payload_hash FROM sssm_versions "
+        "WHERE task_id = ? AND COALESCE(quarantined, 0) = 0 ORDER BY version DESC LIMIT 1",
+        (task_id,),
+    )
+    if not rows:
+        return 0, None
+    return int(rows[0]["version"]), rows[0]["payload_hash"]
+
+
+def _remember(store: Any, task_id: str, version: int, head_hash: str | None) -> None:
+    db_path = getattr(store, "db_path", None)
+    if not db_path:
+        return
+    with _CHAIN_CACHE_LOCK:
+        _CHAIN_CACHE[(str(db_path), task_id)] = (int(version), head_hash)
+    _sidecar_write(str(db_path), task_id, version, head_hash)
+
+
+def _recall(store: Any, task_id: str) -> tuple[int, str | None] | None:
+    db_path = getattr(store, "db_path", None)
+    if not db_path:
+        return None
+    key = (str(db_path), task_id)
+    with _CHAIN_CACHE_LOCK:
+        cached = _CHAIN_CACHE.get(key)
+    if cached is not None:
+        return cached
+    entry = _sidecar_read(str(db_path)).get("tasks", {}).get(str(task_id))
+    if not isinstance(entry, dict):
+        return None
+    try:
+        return int(entry["version"]), entry.get("hash")
+    except (KeyError, TypeError, ValueError):
+        return None
+
+
+def verify_chain(store: Any, task_id: str, *, full: bool = False) -> tuple[bool, int | None]:
     """Walk versions oldest->newest recomputing ``payload_hash`` and parent links.
 
     Returns ``(ok, first_broken_version)``; ``(True, None)`` for a task with an
-    empty (never committed) history.
+    empty (never committed) history. A previously verified head is reused (in-process and via the
+    store sidecar) so an unchanged chain costs one indexed read; when the head advanced, only the
+    rows past it are walked. ``full=True`` always walks every row (explicit deep verification).
     """
     if store.get_task(task_id) is None:
         return False, None
+    head_version, head_hash = _head(store, task_id)
+    if head_version == 0:
+        _remember(store, task_id, 0, None)
+        return True, None
+
+    if not full:
+        known = _recall(store, task_id)
+        if known is not None:
+            known_version, known_hash = known
+            if known_version == head_version and known_hash == head_hash:
+                return True, None
+            if known_version < head_version:
+                # Only the rows past the verified head are new; they must chain onto it.
+                tail = store.read_sql(
+                    "SELECT version, parent_hash, payload, payload_hash, quarantined, kind "
+                    "FROM sssm_versions WHERE task_id = ? AND version > ? ORDER BY version ASC",
+                    (task_id, known_version),
+                )
+                _good, broken = _walk_from(tail, known_hash)
+                if broken is None:
+                    _remember(store, task_id, head_version, head_hash)
+                    return True, None
+                # A broken tail may still be a broken chain overall: fall through to the full walk
+                # so the reported version is the true first offender.
     rows = _version_rows(store, task_id)
     if not rows:
+        _remember(store, task_id, 0, None)
         return True, None
     _good, broken = _walk(rows)
     if broken is not None:
         return False, broken
+    _remember(store, task_id, head_version, head_hash)
     return True, None
 
 
@@ -219,7 +345,7 @@ def verify_task(store: Any, task_id: str, *, steps: int = 5) -> dict:
     elif versions and versions[0] > 1:
         result["notes"].append("pruned_prefix")
 
-    ok, broken = verify_chain(store, task_id)
+    ok, broken = verify_chain(store, task_id, full=True)
     result["hash_chain_ok"] = ok
     result["broken_at"] = broken
     if not ok:
@@ -349,7 +475,7 @@ def recover(store: Any, task_id: str, *, config: Any = None) -> RecoveryReport:
     if task is None:
         return RecoveryReport(task_id, None, "corrupt", None, None, [], ["task_not_found"])
 
-    ok, broken = verify_chain(store, task_id)
+    ok, broken = verify_chain(store, task_id, full=True)
     if ok:
         payload = _safe_read(store, task_id, int(task["current_version"]))
         if payload is not None:
@@ -367,7 +493,6 @@ def recover(store: Any, task_id: str, *, config: Any = None) -> RecoveryReport:
     rows = _version_rows(store, task_id)
     good, first_bad = _walk(rows)
     broken_at = broken if broken is not None else first_bad
-    current = int(task["current_version"])
     checkpoint = int(task.get("checkpoint_version") or 0)
 
     target: dict | None = None
@@ -420,7 +545,7 @@ def recover(store: Any, task_id: str, *, config: Any = None) -> RecoveryReport:
         return report
 
     # a restore is only trusted if the new chain verifies end to end
-    recheck_ok, recheck_broken = verify_chain(store, task_id)
+    recheck_ok, recheck_broken = verify_chain(store, task_id, full=True)
     if not recheck_ok:
         notes.append(f"post_recovery_chain_broken:{recheck_broken}")
 
