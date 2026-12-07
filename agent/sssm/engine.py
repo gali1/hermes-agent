@@ -1207,6 +1207,7 @@ class SssmContextEngine(_ContextEngineBase):  # type: ignore[misc,valid-type]
         text = (content or "").strip()
         if not text or text.startswith(_STATE_PREFIX):
             return
+        self._retire_notification_state()
         if any(marker in text for marker in _INTERNAL_NOTIFICATION_MARKERS):
             # A gateway notification wakes the run; it is nobody's request. Ignore the whole
             # turn rather than mining its body for an objective, a question or a constraint.
@@ -1229,6 +1230,23 @@ class SssmContextEngine(_ContextEngineBase):  # type: ignore[misc,valid-type]
                 elif _CONSTRAINT_RE.search(candidate) and candidate not in self._state.constraints:
                     if len(self._state.constraints) < 12:
                         self._state.constraints.append(candidate)
+
+    def _retire_notification_state(self) -> None:
+        """Drop an objective or constraint that only a gateway notification wrote.
+
+        A record captured before the filter above has the notification as its OBJECTIVE and
+        its footer as a pinned constraint. The objective field is set, so the user's real
+        request never seeds it — the record keeps leading every later turn with work nobody
+        asked for. Only values carrying the notification marker are dropped.
+        """
+        def polluted(value: str) -> bool:
+            return any(marker in value for marker in _INTERNAL_NOTIFICATION_MARKERS)
+
+        if self._state.objective and polluted(self._state.objective):
+            self._state.objective = ""
+        kept = [item for item in self._state.constraints if not polluted(item)]
+        if len(kept) != len(self._state.constraints):
+            self._state.constraints = kept
 
     def _observe_assistant(self, message: Mapping[str, Any]) -> None:
         calls = message.get("tool_calls") or []
