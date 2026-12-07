@@ -106,6 +106,17 @@ class EngineResolution:
 _resolutions: list[EngineResolution] = []
 _resolutions_lock = threading.Lock()
 
+# A fallback that repeats (a 5-second poller asking for libsql on a host without the wheel) must be
+# observable once per process, not once per connect: the warning is for an operator reading the log,
+# and one line per tick turned into ~17k lines/day on this host.
+_warned_resolutions: set[tuple[str, str]] = set()
+
+# Import probes are not free (two importlib scans of sys.path); cache a *failure* briefly so a tick
+# loop cannot re-scan every tick, while a wheel installed later is still picked up without a restart.
+_LIBSQL_FAILURE_TTL_S = 60.0
+_libsql_probe: Optional[tuple[float, Any, Any]] = None
+_libsql_probe_lock = threading.Lock()
+
 
 def _record(resolution: EngineResolution) -> EngineResolution:
     with _resolutions_lock:
@@ -113,12 +124,17 @@ def _record(resolution: EngineResolution) -> EngineResolution:
         if len(_resolutions) > _RESOLUTION_HISTORY_LIMIT:
             del _resolutions[:-_RESOLUTION_HISTORY_LIMIT]
     if resolution.fallback:
-        logger.warning(
-            "storage engine %r unavailable (%s); using %s",
-            resolution.requested,
-            resolution.reason or "unknown reason",
-            resolution.engine,
-        )
+        key = (resolution.requested, resolution.reason or "unknown reason")
+        with _resolutions_lock:
+            first = key not in _warned_resolutions
+            _warned_resolutions.add(key)
+        if first:
+            logger.warning(
+                "storage engine %r unavailable (%s); using %s",
+                resolution.requested,
+                key[1],
+                resolution.engine,
+            )
     else:
         logger.debug("storage engine %r -> %s", resolution.requested, resolution.engine)
     return resolution
@@ -254,16 +270,34 @@ def read_driver_from_config(cfg: Optional[dict] = None) -> Optional[str]:
 
 
 def _load_libsql() -> tuple[Any, Any]:
-    """``(module, connect)`` for an importable libsql binding, else ``(None, None)``."""
+    """``(module, connect)`` for an importable libsql binding, else ``(None, None)``.
+
+    A successful import is cached for the process; a failed one is cached for
+    ``_LIBSQL_FAILURE_TTL_S`` so a tick loop cannot re-scan ``sys.path`` on every connect while a
+    wheel installed after start is still picked up.
+    """
+    global _libsql_probe
+    now = time.monotonic()
+    with _libsql_probe_lock:
+        cached = _libsql_probe
+        if cached is not None:
+            cached_at, module, connector = cached
+            if module is not None or (now - cached_at) < _LIBSQL_FAILURE_TTL_S:
+                return module, connector
+    module: Any = None
+    connector: Any = None
     for name in _LIBSQL_MODULES:
         try:
-            module = importlib.import_module(name)
+            candidate = importlib.import_module(name)
         except Exception:  # health: allow BLE001 -- a broken optional wheel is still "not available"
             continue
-        connector = getattr(module, "connect", None)
-        if callable(connector):
-            return module, connector
-    return None, None
+        candidate_connect = getattr(candidate, "connect", None)
+        if callable(candidate_connect):
+            module, connector = candidate, candidate_connect
+            break
+    with _libsql_probe_lock:
+        _libsql_probe = (now, module, connector)
+    return module, connector
 
 
 def _call_libsql_connect(connector: Any, target: str, *, sync_url: Optional[str],
