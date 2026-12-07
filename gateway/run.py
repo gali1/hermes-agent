@@ -1844,6 +1844,7 @@ def _bridge_terminal_config_to_env(_terminal_cfg: dict) -> None:
         "degraded_mode": "TERMINAL_DEGRADED_MODE",
         "cwd": "TERMINAL_CWD",
         "timeout": "TERMINAL_TIMEOUT",
+        "max_foreground_timeout": "TERMINAL_MAX_FOREGROUND_TIMEOUT",
         "home_mode": "TERMINAL_HOME_MODE",
         "lifetime_seconds": "TERMINAL_LIFETIME_SECONDS",
         "docker_image": "TERMINAL_DOCKER_IMAGE",
@@ -1886,6 +1887,17 @@ def _bridge_terminal_config_to_env(_terminal_cfg: dict) -> None:
             if isinstance(_val, str) and not _is_ssh_remote_tilde_cwd(_terminal_backend, _val.strip()):
                 _val = os.path.expanduser(_val)
         os.environ[_env_var] = json.dumps(_val) if isinstance(_val, (list, dict)) else str(_val)
+
+    # ``FOREGROUND_MAX_TIMEOUT`` is a module global read at import; refresh it when the
+    # terminal module was already imported before this config was bridged.
+    try:
+        import sys as _sys
+        _terminal_tool = _sys.modules.get("tools.terminal_tool")
+        if _terminal_tool is not None and "TERMINAL_MAX_FOREGROUND_TIMEOUT" in os.environ:
+            _terminal_tool.FOREGROUND_MAX_TIMEOUT = int(
+                os.environ["TERMINAL_MAX_FOREGROUND_TIMEOUT"])
+    except Exception:
+        pass
 
 
 def _bridge_auxiliary_config_to_env(_auxiliary_cfg: dict) -> None:
@@ -4204,6 +4216,90 @@ def _housekeeping_checkpoint_prune() -> None:
     auto_prune_from_config()
 
 
+def _housekeeping_sssm_maintenance() -> None:
+    """O-6/O-11: verify, retain and recompress the profile's SSSM store off the loop.
+
+    The hot path only checks the rows beyond the remembered head. This nightly chore re-proves
+    the whole chain, applies the configured version retention (logging every prune) and
+    recompresses legacy rows. It never deletes on its own: retention only runs for a positive
+    ``memory.sssm.retention_keep_versions``.
+    """
+    import time as _time
+
+    from hermes_cli.config import load_config
+    from hermes_constants import get_hermes_home
+
+    cfg = load_config() or {}
+    sssm_cfg = ((cfg.get("memory") or {}).get("sssm") or {})
+    if not sssm_cfg.get("enabled"):
+        return
+    home = Path(get_hermes_home())
+    db = home / "sssm" / "sssm.db"
+    if not db.exists():
+        return
+
+    def _due(name: str, hours: int) -> bool:
+        if hours <= 0:
+            return False
+        try:
+            return _time.time() - float(
+                (home / "sssm" / name).read_text(encoding="utf-8").strip()) >= hours * 3600
+        except (OSError, ValueError):
+            return True
+
+    def _mark(name: str) -> None:
+        try:
+            marker = home / "sssm" / name
+            marker.parent.mkdir(parents=True, exist_ok=True)
+            marker.write_text(str(_time.time()), encoding="utf-8")
+        except OSError:
+            logger.debug("sssm maintenance marker write failed", exc_info=True)
+
+    daily_due = _due(".maintenance", int(sssm_cfg.get("full_verify_interval_hours", 24) or 24))
+    recompress_due = _due(
+        ".recompress", int(sssm_cfg.get("recompress_interval_hours", 168) or 0))
+    keep = int(sssm_cfg.get("retention_keep_versions", 5000) or 0)
+    if not (daily_due or recompress_due):
+        return
+
+    from agent.sssm import integrity
+    from agent.sssm.store import SSSMStore
+
+    store = SSSMStore(str(db))
+    try:
+        store.apply_schema()
+        tasks = store.list_tasks()
+        if daily_due:
+            if keep > 0:
+                for task in tasks:
+                    task_id = str(task.get("task_id") or "")
+                    if not task_id:
+                        continue
+                    removed = store.prune_versions(task_id, keep=keep)
+                    if removed:
+                        logger.info(
+                            "sssm maintenance: pruned %d old version(s) for %s (keep=%d)",
+                            removed, task_id, keep)
+            for task in tasks:
+                task_id = str(task.get("task_id") or "")
+                if not task_id:
+                    continue
+                report = integrity.verify_task(store, task_id)
+                log = logger.info if report.get("ok") else logger.warning
+                log("sssm maintenance: full verify %s ok=%s notes=%s",
+                    task_id, report.get("ok"), report.get("notes"))
+            _mark(".maintenance")
+        if recompress_due and not daily_due:
+            stats = store.recompress_payloads()
+            logger.info(
+                "sssm maintenance: recompressed %s/%s row(s), %s -> %s bytes",
+                stats.get("rewritten"), stats.get("rows"),
+                stats.get("bytes_before"), stats.get("bytes_after"))
+            _mark(".recompress")
+    finally:
+        store.close()
+
+
 def _drain_restart_safe_cron_deliveries(adapters, loop, runner=None) -> None:
     """Drain each profile's worker queue through its matching live adapters. A credential-less satellite
     profile (no bot of its own) drains through the primary's adapters routed by its own profile routes."""
@@ -4277,6 +4373,8 @@ def _start_gateway_housekeeping(
         (1, "Deferred FTS retry tick", _housekeeping_deferred_fts_retry),
         (1, "gateway housekeeping memory trim", _housekeeping_memory_trim),
         (1, "MCP config reconcile", _mcp_config_reconciler(runner)),
+        # SSSM runs every tick to read two small due markers; the heavy work only happens when due.
+        (1, "SSSM maintenance tick", profile_scoped_chore(runner, _housekeeping_sssm_maintenance)),
         # Last: a real prune can hold this thread for a while; every other chore of the tick runs first.
         (1, "Checkpoint prune tick", _housekeeping_checkpoint_prune)]
 
