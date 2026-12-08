@@ -156,7 +156,7 @@ def test_assembly_sequence_interface():
     state = _state()
     assembly = _build(_messages(count=6), state, _block(state), budget_tokens=4000)
     assert len(assembly) == len(assembly.messages)
-    assert list(assembly)[0] is assembly.messages[0]
+    assert next(iter(assembly)) is assembly.messages[0]
     summary = assembly.summary()
     assert summary["messages"] == len(assembly.messages)
     assert summary["mode"] in (

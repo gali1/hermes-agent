@@ -717,6 +717,33 @@ def delegate_task(
     _announce_batch(parent_agent, len(task_list), live_deleg_id)
     origin = _capture_origin()
 
+    # Background dispatch returns a handle now: building each child is a full agent (tools,
+    # MCP, plugin hooks), and doing it on the turn thread is what made delegate_task block for
+    # minutes. The async runner builds and detaches the children before it runs them. Defer
+    # only when the session can actually receive a detached result — a finite session must
+    # still get its results in this turn — and never for the scheduler's detached-only path.
+    from agent.subagents.batch import _resolve_async_wake_sid
+    from tools.delegate_task_tool import session_joins_delegation
+    wake_sid = _resolve_async_wake_sid(
+        origin[0], origin[4],
+        oneshot_session=getattr(parent_agent, "_oneshot_session", None) is True,
+    )
+    if background and wake_sid is not None and not session_joins_delegation(parent_agent):
+        def _build_later():
+            return _build_children(
+                task_list, task_schemas, routes, top_role=top_role,
+                max_iterations=default_max_iter, parent_agent=parent_agent,
+                live_deleg_id=live_deleg_id, live_writers=live_writers,
+                task_images=task_images,
+            )
+
+        batch = _Batch(
+            task_list, [], parent_agent, creds, context, top_role, max_children,
+            live_deleg_id, live_writers, live_paths, *origin, overall_start,
+            live_home=_live_home, refused=refused, child_builder=_build_later,
+        )
+        return _run_batch(batch, background)
+
     children, err = _build_children(
         task_list, task_schemas, routes, top_role=top_role, max_iterations=default_max_iter, parent_agent=parent_agent,
         live_deleg_id=live_deleg_id, live_writers=live_writers, task_images=task_images,

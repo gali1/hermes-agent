@@ -1693,6 +1693,23 @@ class SssmContextEngine(_ContextEngineBase):  # type: ignore[misc,valid-type]
         except Exception:
             logger.warning("sssm: delegate.select_context failed; requesting no replacement", exc_info=True)
             return None
+        # Greetings/acks do not need the state block; the delegate call above still
+        # runs (plugins/tests rely on it), and on_turn_complete persists the turn.
+        try:
+            from agent.memory_provider import is_trivial_prompt  # noqa: WPS433
+
+            probe = ""
+            if isinstance(incoming_message, Mapping):
+                probe = str(incoming_message.get("content") or "")
+            if not probe:
+                for _msg in reversed(request_messages):
+                    if isinstance(_msg, Mapping) and _msg.get("role") == "user":
+                        probe = str(_msg.get("content") or "")
+                        break
+            if is_trivial_prompt(probe):
+                return self._with_child_bundle(base if isinstance(base, list) else None)
+        except Exception:
+            pass
         if self._config.mode == "full_history":
             return self._with_child_bundle(base if isinstance(base, list) else None)
         if not self._await_store():

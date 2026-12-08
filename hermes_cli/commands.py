@@ -204,7 +204,10 @@ COMMAND_REGISTRY: list[CommandDef] = [
     # handler, so the spelling cannot drift ahead of the surface again).
     CommandDef("model-routing", "Inspect, enable, disable or configure smart model routing",
                "Configuration",
-               aliases=("model_routing",), args_hint="[status|on [confirm]|off|enable|disable]",
+               aliases=("model_routing",),
+               args_hint=("[status|on [confirm]|off|enable|disable|"
+                          "configure [strategy|threshold|models|cost|switch|preferred-only|"
+                          "reliability|exclude] ...]"),
                # Hidden from the desktop popover on purpose: the desktop build has no routing
                # surface yet. The command still runs there; only discovery is withheld.
                busy_policy="dispatch", desktop="hidden"),

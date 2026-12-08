@@ -1,0 +1,21 @@
+[package]
+name = "hermes_tools"
+version = "0.1.0"
+edition = "2021"
+
+[[bin]]
+name = "hermes-state-check"
+path = "src/main.rs"
+
+[dependencies]
+rusqlite = { version = "0.32", features = ["bundled"] }
+serde_json = "1.0"
+serde_yaml = "0.9"
+sssmctl = { path = "../sssmctl" }
+
+[dev-dependencies]
+tempfile = "3"
+
+[profile.release]
+lto = true
+codegen-units = 1

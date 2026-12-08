@@ -16,6 +16,8 @@ class CacheBreakCausesTests(unittest.TestCase):
             "skills_change",
             "context_files_change",
             "provider_cache_regression",
+            "history_rewrite",
+            "sssm_elision_shift",
         }
         self.assertLessEqual(expected, CACHE_BREAK_CAUSES)
 

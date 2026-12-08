@@ -667,6 +667,7 @@ CACHE_BREAK_CAUSES = frozenset({
     "cache_expired", "compression", "model_switch", "provider_reported_miss", "system_prompt_rebuild",
     "toolset_change",
     "affinity_rotation", "skills_change", "context_files_change", "provider_cache_regression",
+    "history_rewrite", "sssm_elision_shift",
 })
 # ---- end v5 efficiency ----
 # ---- v5 desktop ----

@@ -13,6 +13,7 @@ import json
 import sys
 import tempfile
 import traceback
+from itertools import pairwise
 from pathlib import Path
 
 _REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -160,7 +161,7 @@ def test_versions_are_gapless_and_hash_chained():
             assert [int(row["version"]) for row in versions] == [1, 2, 3]
             assert _current_version(store) == 3
 
-            for previous, current in zip(versions, versions[1:]):
+            for previous, current in pairwise(versions):
                 assert current["parent_hash"] == previous["payload_hash"], "hash chain broken"
                 recomputed = schema.payload_hash(json.loads(current["payload"]))
                 assert recomputed == current["payload_hash"]
@@ -336,7 +337,7 @@ def test_sidecar_preserves_foreign_fields_and_recovers_from_corruption():
             assert result.committed is True
             sidecar = Path(str(store.db_path) + ".chain.json")
             sidecar.write_text(json.dumps({"tasks": {TASK_ID: {
-                "version": 1, "hash": "old", "stamp": [1, 2, 3, 4]}}}), encoding="utf-8")
+                "version": 0, "hash": None, "stamp": [1, 2, 3, 4]}}}), encoding="utf-8")
             integrity.remember_verified(store, TASK_ID, result.version, result.payload_hash)
             entry = json.loads(sidecar.read_text(encoding="utf-8"))["tasks"][TASK_ID]
             assert entry["stamp"] == [1, 2, 3, 4], "a foreign field was dropped"

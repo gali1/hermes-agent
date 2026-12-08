@@ -51,7 +51,7 @@ def build_model_parser(
     # injected (falling back to a lazy import) so this module never imports main.
     if cmd_model_routing is None:
 
-        def _lazy_routing(args):  # noqa: ANN001 - injected handler shape
+        def _lazy_routing(args):
             from hermes_cli.main import cmd_model_routing as _handler
 
             return _handler(args)
@@ -229,6 +229,11 @@ def build_model_parser(
         help="Review and change every routing setting (interactive, or with flags)",
         description=(
             "Review the resolved settings and change them.\n\n"
+            "With no arguments this prints the numbered current-configuration "
+            "walkthrough: every\n"
+            "setting with the command that changes it, the selected models, "
+            "declared reliability,\n"
+            "candidate source and catalog state.\n\n"
             "In a terminal with no flags this runs the interactive flow: current\n"
             "state, enable/disable, all eligible models vs only your selected\n"
             "models, model selection through the normal picker, preferences,\n"
@@ -509,6 +514,460 @@ def _render_routing(report) -> str:
         # happen while the fan-out is running, and a reader must not take it as a prediction.
         lines.append("moa: active — routing is skipped while Mixture-of-Agents runs")
     return "\n".join(lines)
+
+# ---------------------------------------------------------------------------
+# `configure` — the numbered walkthrough and the token grammar
+# ---------------------------------------------------------------------------
+# One renderer for every surface: `/model-routing configure` with no arguments and
+# `hermes model routing configure` both print this, so the CLI cannot describe the
+# routing block differently from the command that writes it.
+
+_ROUTING_CONFIGURE_EXAMPLES = (
+    "Set one setting (positional grammar):",
+    "  /model-routing configure strategy cost                 automatic|cost|quality|tool_calls_only",
+    "  /model-routing configure threshold 0.1                 stability threshold (0-1)",
+    "  /model-routing configure models add a,b                append (priority order)",
+    "  /model-routing configure models remove b               drop from the list",
+    "  /model-routing configure models set a,b,c              replace the list",
+    "  /model-routing configure models clear                  empty it (catalog fallback)",
+    "  /model-routing configure cost off                      cost optimization",
+    "  /model-routing configure switch on                     mid-session cost switch",
+    "  /model-routing configure preferred-only on             preferred models only",
+    "  /model-routing configure reliability a=0.95,b=0.9      declared success rates",
+    "  /model-routing configure exclude add c                 never auto-select",
+    "Non-interactive flags (scriptable, no TTY needed):",
+    "  --strategy NAME --threshold N --add a,b --remove b --set-models a,b",
+    "  --cost-optimization on|off --switch-on-cost on|off --preferred-models-only on|off",
+    "  --reliability m=0.9 --exclude m --clear-exclude --dry-run --yes --json",
+)
+
+
+def routing_configure_examples() -> str:
+    return "\n".join(_ROUTING_CONFIGURE_EXAMPLES)
+
+
+def _yes_no(value) -> str:
+    return "yes" if value else "no"
+
+
+def routing_walkthrough(cfg: dict, block: dict) -> str:
+    """Every routing setting, numbered, with the command that changes it.
+
+    Read-only: it resolves the same objects ``status`` uses, so the numbers agree
+    with the behaviour the next turn will get.
+    """
+    from agent.model_router import RoutingConfig, catalog_state, declared_model_list
+    from hermes_cli.config import get_config_path
+
+    cfg = cfg if isinstance(cfg, dict) else {}
+    block = block if isinstance(block, dict) else {}
+    settings = RoutingConfig.from_dict(block)
+    model_section = cfg.get("model")
+    model_cfg = model_section if isinstance(model_section, dict) else {}
+    provider = str(model_cfg.get("provider") or "").strip()
+
+    names: list[str] = []
+    source = scope = ""
+    if provider:
+        try:
+            names, source, scope = declared_model_list(cfg, provider)
+        except Exception:
+            names, source, scope = [], "", ""
+
+    def _entry(rows: list[str], number: int, label: str, value: str, hint: str) -> None:
+        rows.append(f"{number:>3}. {label:<26} {value}")
+        rows.append(f"     {'':<26} → {hint}")
+
+    rows: list[str] = [
+        "Smart model routing — current configuration",
+        f"config: {get_config_path()}",
+        "",
+    ]
+    number = 0
+
+    number += 1
+    _entry(rows, number, "enabled", "on" if settings.enabled else "off",
+           "/model-routing on | off   (enabling previews first, then confirm)")
+
+    number += 1
+    _entry(rows, number, "strategy", settings.strategy,
+           "/model-routing configure strategy automatic|cost|quality|tool_calls_only")
+
+    number += 1
+    _entry(rows, number, "stability threshold",
+           f"{settings.stability_threshold:g}   (a rival must beat the current model by more)",
+           "/model-routing configure threshold 0.1")
+
+    number += 1
+    _entry(rows, number, "cost optimization", _yes_no(settings.cost_optimization),
+           "/model-routing configure cost on|off")
+
+    number += 1
+    _entry(rows, number, "mid-session cost switch", _yes_no(settings.switch_on_cost),
+           "/model-routing configure switch on|off   (a cheaper switch breaks the prompt cache)")
+
+    number += 1
+    _entry(rows, number, "preferred models only", _yes_no(settings.preferred_models_only),
+           "/model-routing configure preferred-only on|off")
+
+    number += 1
+    if names:
+        value = f"{len(names)} listed"
+        if source:
+            value += f"   (source: {source}"
+            value += f", scope: {'only these' if settings.preferred_models_only else (scope or 'preferred')})"
+        rows.append(f"{number:>3}. {'selected models':<26} {value}")
+        for index, name in enumerate(names, 1):
+            mark = "   ← current session" if str(model_cfg.get("default") or "") == name else ""
+            rows.append(f"     {index:>2}. {name}{mark}")
+        rows.append("     " + " " * 26 + "→ /model-routing configure models add a,b | remove b | set a,b | clear")
+    else:
+        _entry(rows, number, "selected models", "all eligible from the provider catalog",
+               "/model-routing configure models add a,b")
+
+    exclude = list(settings.exclude or ())
+    number += 1
+    _entry(rows, number, "never auto-select", ", ".join(exclude) if exclude else "(none)",
+           "/model-routing configure exclude add m | remove m | clear")
+
+    number += 1
+    rates = sorted((settings.reliability or {}).items())
+    if rates:
+        rows.append(f"{number:>3}. {'declared reliability':<26} {len(rates)} model(s)")
+        for name, rate in rates:
+            rows.append(f"     {name} = {rate:g}" if isinstance(rate, (int, float))
+                        else f"     {name} = {rate}")
+        rows.append("     " + " " * 26
+                    + "→ /model-routing configure reliability model=0.95 | reliability clear")
+    else:
+        _entry(rows, number, "declared reliability", "(none declared)",
+               "/model-routing configure reliability model=0.95 | reliability clear")
+
+    if settings.weights_explicit:
+        number += 1
+        weights = ", ".join(f"{k}={v:g}" if isinstance(v, (int, float)) else f"{k}={v}"
+                            for k, v in sorted((settings.weights or {}).items()))
+        _entry(rows, number, "scoring weights", weights,
+               "hermes model routing configure --weights capability=0.5")
+
+    number += 1
+    _entry(rows, number, "provider", provider or "(none configured)",
+           "hermes model   (choose the provider and default model)")
+
+    number += 1
+    _entry(rows, number, "candidate source",
+           f"{source or '(provider catalog)'}   ({len(names)} model(s))",
+           "hermes model routing refresh   (re-read the models.dev catalog)")
+
+    catalog = catalog_state() if not isinstance(block.get("catalog"), dict) else block["catalog"]
+    number += 1
+    detail = f" ({catalog['detail']})" if catalog.get("detail") else ""
+    _entry(rows, number, "catalog", f"{catalog.get('state') or 'unknown'}{detail}",
+           "status shows the decision for the next turn")
+
+    return "\n".join(rows)
+
+
+def _parse_bool_word(token: str):
+    value = str(token or "").strip().lower()
+    if value in ("on", "true", "yes", "1", "enable", "enabled"):
+        return True
+    if value in ("off", "false", "no", "0", "disable", "disabled"):
+        return False
+    return None
+
+
+def _model_entry_name(entry) -> str:
+    if isinstance(entry, str):
+        return entry.strip()
+    if isinstance(entry, dict):
+        for key in ("model", "name", "id"):
+            value = entry.get(key)
+            if isinstance(value, str) and value.strip():
+                return value.strip()
+    return ""
+
+
+def _split_model_tokens(tokens: list[str]) -> list[str]:
+    names: list[str] = []
+    for token in tokens:
+        names.extend(part.strip() for part in str(token).split(",") if part.strip())
+    return names
+
+
+def _edit_model_list(raw_entries: list, effective: list[str], operation: str,
+                     names: list[str]) -> tuple[list, list[str]]:
+    """Apply add/remove/set/clear to a model list, preserving dict specs when present."""
+    errors: list[str] = []
+    base = [entry for entry in (raw_entries or []) if _model_entry_name(entry)]
+    if not base:
+        base = list(effective or [])
+    lowered = {_model_entry_name(entry).lower() for entry in base}
+
+    if operation == "clear":
+        return [], errors
+    if operation == "set":
+        return list(names), errors
+    if operation == "add":
+        merged = list(base)
+        for name in names:
+            if name.lower() in lowered:
+                continue
+            merged.append(name)
+            lowered.add(name.lower())
+        return merged, errors
+    if operation == "remove":
+        wanted = {name.lower() for name in names}
+        missing = [name for name in names if name.lower() not in lowered]
+        for name in missing:
+            errors.append(f"models: {name!r} is not in the routing list")
+        return [entry for entry in base if _model_entry_name(entry).lower() not in wanted], errors
+    errors.append(f"models: unknown operation {operation!r} (use add, remove, set or clear)")
+    return list(base), errors
+
+
+def parse_routing_configure_tokens(tokens: list[str], block: dict,
+                                   effective_models: list[str] | None = None
+                                   ) -> tuple[dict, list[str]]:
+    """Turn ``configure`` tokens into ``(changes, errors)`` for ``merge_routing_config``.
+
+    Positional grammar (``configure strategy cost``) or flags
+    (``configure --strategy cost --threshold 0.1``).  Pure: it reads the block,
+    never writes.  Nothing is applied when *errors* is non-empty.
+    """
+    from agent.model_routing import ROUTING_STRATEGIES
+
+    block = block if isinstance(block, dict) else {}
+    effective = list(effective_models or [])
+    tokens = [str(token) for token in tokens if str(token).strip()]
+    changes: dict = {}
+    errors: list[str] = []
+    if not tokens:
+        return changes, errors
+
+    def _strategy(value: str) -> None:
+        value = str(value or "").strip().lower()
+        if value not in ROUTING_STRATEGIES:
+            errors.append(f"strategy must be one of {', '.join(ROUTING_STRATEGIES)} (got {value!r})")
+            return
+        changes["strategy"] = value
+
+    def _threshold(value: str) -> None:
+        try:
+            number = float(value)
+        except (TypeError, ValueError):
+            errors.append(f"threshold must be a number between 0 and 1 (got {value!r})")
+            return
+        if not 0.0 <= number <= 1.0:
+            errors.append(f"threshold must be between 0 and 1 (got {number:g})")
+            return
+        changes["stability_threshold"] = number
+
+    def _flag_bool(key: str, value: str) -> None:
+        parsed = _parse_bool_word(value)
+        if parsed is None:
+            errors.append(f"{key} must be on or off (got {value!r})")
+            return
+        changes[key] = parsed
+
+    def _reliability(values: list[str]) -> None:
+        if len(values) == 1 and values[0].lower() == "clear":
+            changes["reliability"] = {}
+            return
+        merged = dict(block.get("reliability") or {})
+        for item in _split_model_tokens(values):
+            if "=" not in item:
+                errors.append(f"reliability: expected model=rate (got {item!r})")
+                continue
+            name, _, raw = item.partition("=")
+            name = name.strip()
+            try:
+                rate = float(raw)
+            except ValueError:
+                errors.append(f"reliability: {name or '?'} needs a number 0-1 (got {raw!r})")
+                continue
+            if not name:
+                errors.append(f"reliability: missing model name in {item!r}")
+                continue
+            if not 0.0 <= rate <= 1.0:
+                errors.append(f"reliability: {name} must be between 0 and 1 (got {rate:g})")
+                continue
+            merged[name] = rate
+        changes["reliability"] = merged
+
+    def _exclude(values: list[str]) -> None:
+        if not values:
+            errors.append("exclude: expected add|remove|clear")
+            return
+        operation = values[0].lower()
+        names = _split_model_tokens(values[1:])
+        current = [str(name) for name in (block.get("exclude") or [])]
+        lowered = {name.lower() for name in current}
+        if operation == "clear":
+            changes["exclude"] = []
+            return
+        if operation == "add":
+            for name in names:
+                if name.lower() not in lowered:
+                    current.append(name)
+                    lowered.add(name.lower())
+            changes["exclude"] = current
+            return
+        if operation == "remove":
+            wanted = {name.lower() for name in names}
+            changes["exclude"] = [name for name in current if name.lower() not in wanted]
+            return
+        if operation == "set":
+            changes["exclude"] = names
+            return
+        errors.append(f"exclude: unknown operation {operation!r} (use add, remove, set or clear)")
+
+    def _models(values: list[str]) -> None:
+        if not values:
+            errors.append("models: expected add|remove|set|clear")
+            return
+        operation = values[0].lower()
+        names = _split_model_tokens(values[1:])
+        if operation not in ("add", "remove", "set", "clear"):
+            errors.append(f"models: unknown operation {operation!r} (use add, remove, set or clear)")
+            return
+        if operation in ("add", "remove", "set") and not names:
+            errors.append(f"models: {operation} needs at least one model id")
+            return
+        raw_entries = block.get("models")
+        if not isinstance(raw_entries, list):
+            raw_entries = block.get("candidates")
+        merged, list_errors = _edit_model_list(
+            raw_entries if isinstance(raw_entries, list) else [], effective, operation, names)
+        errors.extend(list_errors)
+        if not list_errors:
+            changes["models"] = merged
+
+    # ---- flags -------------------------------------------------------------
+    if tokens[0].startswith("-"):
+        index = 0
+        while index < len(tokens):
+            token = tokens[index]
+            value = None
+            if "=" in token and token.startswith("--"):
+                token, _, value = token.partition("=")
+            key = token.lstrip("-").lower().replace("-", "_")
+
+            def _next() -> str | None:
+                nonlocal index
+                if value is not None:
+                    return value
+                if index + 1 >= len(tokens):
+                    return None
+                index += 1
+                return tokens[index]
+
+            if key in ("strategy",):
+                raw = _next()
+                if raw is None:
+                    errors.append("--strategy needs a value")
+                else:
+                    _strategy(raw)
+            elif key in ("threshold", "stability_threshold"):
+                raw = _next()
+                if raw is None:
+                    errors.append("--threshold needs a value")
+                else:
+                    _threshold(raw)
+            elif key in ("add", "remove", "set_models", "models_add", "models_remove"):
+                raw = _next()
+                operation = "remove" if key in ("remove", "models_remove") else (
+                    "set" if key == "set_models" else "add")
+                if raw is None:
+                    errors.append(f"{token} needs model ids")
+                else:
+                    _models([operation, *_split_model_tokens([raw])])
+            elif key in ("clear_models", "all_models", "all_eligible"):
+                changes["models"] = []
+            elif key in ("cost_optimization", "cost", "optimize"):
+                raw = _next()
+                if raw is None:
+                    errors.append("--cost-optimization needs on|off")
+                else:
+                    _flag_bool("cost_optimization", raw)
+            elif key in ("switch_on_cost", "switch", "mid_session_switch"):
+                raw = _next()
+                if raw is None:
+                    errors.append("--switch-on-cost needs on|off")
+                else:
+                    _flag_bool("switch_on_cost", raw)
+            elif key in ("no_switch_on_cost",):
+                changes["switch_on_cost"] = False
+            elif key in ("preferred_models_only", "preferred_only"):
+                raw = _next()
+                if raw is None:
+                    errors.append("--preferred-models-only needs on|off")
+                else:
+                    _flag_bool("preferred_models_only", raw)
+            elif key in ("reliability",):
+                raw = _next()
+                if raw is None:
+                    errors.append("--reliability needs model=rate")
+                else:
+                    _reliability([raw])
+            elif key in ("clear_reliability",):
+                changes["reliability"] = {}
+            elif key in ("exclude",):
+                raw = _next()
+                if raw is None:
+                    errors.append("--exclude needs model ids")
+                else:
+                    _exclude(["add", *_split_model_tokens([raw])])
+            elif key in ("clear_exclude",):
+                changes["exclude"] = []
+            elif key in ("dry_run", "yes", "y", "json", "force"):
+                pass  # handled by the caller
+            else:
+                errors.append(f"unknown option {token!r}")
+            index += 1
+        return changes, errors
+
+    # ---- positional grammar ------------------------------------------------
+    key = tokens[0].lower().replace("-", "_")
+    rest = tokens[1:]
+    if key in ("strategy",):
+        if not rest:
+            errors.append("strategy needs a value")
+        else:
+            _strategy(rest[0])
+    elif key in ("threshold", "stability_threshold", "stability"):
+        if not rest:
+            errors.append("threshold needs a value")
+        else:
+            _threshold(rest[0])
+    elif key in ("models", "preferred", "candidates", "preferred_models"):
+        _models(rest)
+    elif key in ("cost", "cost_optimization", "optimize"):
+        if not rest:
+            errors.append("cost needs on or off")
+        else:
+            _flag_bool("cost_optimization", rest[0])
+    elif key in ("switch", "switch_on_cost", "mid_session", "mid_session_switch"):
+        if not rest:
+            errors.append("switch needs on or off")
+        else:
+            _flag_bool("switch_on_cost", rest[0])
+    elif key in ("preferred_only", "preferred_models_only"):
+        if not rest:
+            errors.append("preferred-only needs on or off")
+        else:
+            _flag_bool("preferred_models_only", rest[0])
+    elif key in ("reliability",):
+        _reliability(rest)
+    elif key in ("exclude",):
+        _exclude(rest)
+    elif key in ("enabled", "enable", "disable"):
+        errors.append("use /model-routing on|off for the enable switch "
+                      "(it previews and confirms before writing)")
+    else:
+        errors.append(f"unknown setting {tokens[0]!r}")
+    return changes, errors
+
 
 def write_routing_config(changes: dict) -> dict:
     """Apply *changes* to ``smart_model_routing`` and return the outcome.

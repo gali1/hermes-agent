@@ -34,9 +34,9 @@ _REPO_ROOT = Path(__file__).resolve().parents[2]
 if str(_REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(_REPO_ROOT))
 
-from agent.sssm import integrity as integrity_mod  # noqa: E402
-from agent.sssm import schema as schema_mod  # noqa: E402
-from agent.sssm import store as store_mod  # noqa: E402
+from agent.sssm import integrity as integrity_mod
+from agent.sssm import schema as schema_mod
+from agent.sssm import store as store_mod
 
 TASK_ID = "task-durability-0001"
 
@@ -506,10 +506,10 @@ def test_held_write_lock_becomes_a_conflict_not_an_exception():
                     TASK_ID,
                 ],
                 cwd=str(_REPO_ROOT),
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
+                capture_output=True,
                 text=True,
                 timeout=60,
+                check=False,
                 env={**os.environ, "PYTHONPATH": str(_REPO_ROOT)},
             )
         finally:

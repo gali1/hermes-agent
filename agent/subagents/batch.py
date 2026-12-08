@@ -58,6 +58,11 @@ class _Batch:
     # The delegation.auto_resume scheduler's continue: refused instead of run inline when it cannot detach (its
     # caller is not a turn, so a joined result would never reach the parent).
     detached_only: bool = False
+    # Background dispatch defers the expensive child-agent construction (a full agent, tools and
+    # plugin hooks per child) to the async runner, so the tool call returns before children exist.
+    # ``child_builder`` returns ``(children, error)``; the runner fills ``children`` and detaches
+    # them before running. None means the children were built synchronously (the classic path).
+    child_builder: Any = None
 
     def owner_kwargs(self) -> dict[str, Any]:
         """Steer/stop authority of the originating session, passed to every child run."""
@@ -404,7 +409,7 @@ _BACKGROUND_NOTES = {
 def _dispatched_payload(batch: _Batch, units: list[tuple[_Batch, str]]) -> dict:
     """Model-facing handle for an accepted background call: one entry per async unit."""
     goals = [t["goal"] for t in batch.task_list]
-    n = len(batch.children)  # running children; refused tasks are listed under "refused"
+    n = len(batch.children) or max(0, len(batch.task_list) - len(batch.refused))
     payload = {
         "status": "dispatched", "mode": "background", "count": n,
         "delegation_id": batch.live_deleg_id or units[0][1], "goals": goals,
@@ -433,6 +438,10 @@ def _units_of(batch: _Batch) -> list[_Batch]:
 
     Off by default (``delegation.independent_completions``): the whole call is ONE unit and returns as one message.
     A per-task flurry of completions (one new turn each) fragmented orchestrators that had no plan for it."""
+    if batch.child_builder is not None and not batch.children:
+        # Lazy background dispatch: the children do not exist yet, so per-group units cannot be
+        # carved. The call is one unit (independent completions are off by default anyway).
+        return [batch]
     from agent.subagents.config import _get_independent_completions
     if not _get_independent_completions():
         return [batch]
@@ -444,28 +453,65 @@ def _units_of(batch: _Batch) -> list[_Batch]:
     return [replace(batch, children=ch, group=(key[1] if key[0] == "g" else None)) for key, ch in members.items()]
 
 def _dispatch_unit(unit: _Batch, unit_id: Optional[str], slot_key: Optional[str], routing: dict) -> dict:
-    """Hand ONE unit to the async registry; the runner joins on that unit's children only."""
+    """Hand ONE unit to the async registry; the runner joins on that unit's children only.
+
+    A ``child_builder`` unit has no children yet: the expensive construction (a full agent,
+    tool registry and plugin hooks per child) runs on the worker, so the dispatch handle
+    returns before it. The builder runs inside the dispatching thread's contextvars snapshot,
+    which is the parent session's context.
+    """
     from agent.subagents.background import dispatch_async_delegation_batch
-    child_agents = [c for (_, _, c) in unit.children]
+    import contextvars
+
+    lazy = unit.child_builder is not None and not unit.children
+    child_agents = [] if lazy else [c for (_, _, c) in unit.children]
+    indexes = None if lazy else [i for (i, _, _) in unit.children]
+    transcripts = {
+        str(i): str(unit.live_writers[i].path)
+        for i in (indexes if indexes is not None else range(len(unit.task_list)))
+        if i < len(unit.live_writers) and unit.live_writers[i] is not None
+        and unit.live_writers[i].path is not None
+    }
+
+    stop_requested: list[str] = []
 
     def _interrupt():
+        stop_requested.append("stop")
         for c in child_agents:
             _signal_child_stop(c, "Async delegation cancelled")
 
+    def _run() -> dict:
+        if lazy:
+            children, err = unit.child_builder()
+            if err:
+                return {"results": [
+                    {"task_index": i, "status": "error", "summary": None, "error": err}
+                    for i in range(len(unit.task_list))
+                ]}
+            unit.children = children
+            child_agents.extend(c for (_, _, c) in children)
+            for _, _, child in children:
+                child._delegation_unit_id = unit.unit_id
+                _detach_child(unit.parent_agent, child)
+            if stop_requested:  # a stop that arrived while the children were being built
+                for c in child_agents:
+                    _signal_child_stop(c, "Async delegation cancelled")
+        return _execute_and_aggregate(unit, honor_parent_interrupt=False)
+
+    _ctx = contextvars.copy_context()
     return dispatch_async_delegation_batch(
         # Call-wide goals: completion formatting indexes them by task_index.
         goals=[t["goal"] for t in unit.task_list], context=unit.context,
         toolsets=None,  # metadata for the completion block only; subagents inherit the parent's toolsets
         # creds["model"] is None when delegation.model is blank (children inherit): report what the child runs on.
-        role=unit.top_role, model=unit.creds["model"] or next(
-            (getattr(c, "model", None) for c in child_agents if getattr(c, "model", None)), None),
-        runner=lambda: _execute_and_aggregate(unit, honor_parent_interrupt=False),
+        role=unit.top_role, model=unit.creds["model"] or (
+            getattr(unit.parent_agent, "model", None) if lazy else next(
+                (getattr(c, "model", None) for c in child_agents if getattr(c, "model", None)), None)),
+        runner=lambda: _ctx.run(_run),
         interrupt_fn=_interrupt, delegation_id=unit_id, slot_key=slot_key,
-        task_indexes=[i for (i, _, _) in unit.children] if len(unit.children) < len(unit.task_list) else None,
+        task_indexes=indexes if indexes is not None and len(indexes) < len(unit.task_list) else None,
         # Persist locators before starting workers; live_paths omits failed writers and can be compressed.
-        task_transcripts={str(i): str(unit.live_writers[i].path) for i, _, _ in unit.children
-                          if i < len(unit.live_writers) and unit.live_writers[i] is not None
-                          and unit.live_writers[i].path is not None},
+        task_transcripts=transcripts,
         progress_fn=lambda: _batch_progress_token(child_agents), **routing,
     )
 
@@ -495,7 +541,8 @@ def _dispatch_background(batch: _Batch) -> str:
         parent_session_id=getattr(parent_agent, "session_id", None), max_async_children=_get_max_async_children(),
     )
 
-    units = [replace(unit, refused=[]) for unit in _units_of(batch)]
+    units = ([replace(batch, refused=[])] if batch.child_builder is not None and not batch.children
+             else [replace(unit, refused=[]) for unit in _units_of(batch)])
     dispatched: list[tuple[_Batch, str]] = []
     inline_results: list[dict] = []
     slot_key: Optional[str] = None
@@ -519,6 +566,13 @@ def _dispatch_background(batch: _Batch) -> str:
         if not dispatched and batch.detached_only:
             return _refuse_detached_only(batch, f"the background pool is at capacity ({dispatch.get('error', 'rejected')})")
         if not dispatched:
+            if batch.child_builder is not None and not batch.children:
+                # Lazy dispatch: no children were built yet, so there is nothing to run inline.
+                # Return a retryable error instead of starting work whose result would be lost.
+                from tools.registry import tool_error
+                return tool_error(
+                    "Delegation not started: the background pool is at capacity "
+                    f"({dispatch.get('error', 'rejected')}). Retry when a running task finishes.")
             logger.info(
                 "delegate_task: async pool at capacity (%s); running the whole batch synchronously instead.",
                 dispatch.get("error", "rejected"),
@@ -546,7 +600,9 @@ def _run_batch(batch: _Batch, background: bool) -> str:
     from tools.delegate_task_tool import session_joins_delegation
     # Every unit of this call shares task_list, so its last joined unit emits the call's one row.
     begin_delegation_run(
-        batch.task_list, subagents=len(batch.children), depth=getattr(batch.parent_agent, "_delegate_depth", 0) + 1,
+        batch.task_list,
+        subagents=len(batch.children) or max(0, len(batch.task_list) - len(batch.refused)),
+        depth=getattr(batch.parent_agent, "_delegate_depth", 0) + 1,
     )
     if batch.detached_only or (background and not session_joins_delegation(batch.parent_agent)):
         return _dispatch_background(batch)

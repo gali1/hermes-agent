@@ -4,6 +4,59 @@ All notable changes to this project are documented here. Entries follow
 GitHub release-note style: feature, change, test, documentation and
 installation categories with a compare link per release.
 
+## 2026-12-07 — Runtime latency: incremental SSSM recovery, native accelerators, greeting fast path
+
+### Fixed
+
+- **A 33-second first turn was an SSSM full-chain walk, not model latency.** `integrity.recover()`
+  called `verify_chain(..., full=True)` on every session open; on the live store (4,723 versions)
+  that walked and decoded every payload before routing or the API call. Recovery now uses the
+  sidecar-aware incremental walk and re-verifies only the newest 8 rows before trusting the cached
+  head. A missing/stale/rewritten sidecar still forces the full walk, a tampered newest payload is
+  still caught, and the daily maintenance pass plus explicit `verify_task()` remain full-depth.
+- **Greeting/ack turns paid for work they do not need.** For exact trivial prompts the turn now
+  skips `pre_llm_call` plugin context, turn-start compaction, auto-title/session-row creation, and
+  SSSM state-block injection. `on_turn_complete` still observes and commits the turn, so the next
+  substantive turn sees the updated state.
+- **Stale-but-valid SSSM sidecar looked like corruption.** `sssmctl verify` and
+  `hermes-state-check` now report an older sidecar over a fully verified chain as a `stale` warning
+  (exit 0); same-version mismatch, newer-than-head, or a broken chain still fail. `--strict` restores
+  hard failure. `sssmctl sidecar-refresh` adds an atomic, dry-run-by-default repair with a timestamped
+  backup, and the live sidecar was refreshed (v4722 → v4723).
+- **`/model-routing configure … --json` never wrote.** Only `--dry-run` skips the write now; JSON
+  reports the saved block (`dry_run: false`) and a write failure is reported without corrupting the
+  file. The human output path is unchanged.
+- **Free-model fallback could target a free alias as "paid".** `big-pickle` and config-declared
+  free-list/routing rows are excluded from `_primary_paid_name`; the paid default path is unchanged.
+- **`libsql` fallback spam.** `storage.engine` is set to `sqlite3` on this host (the binding is not
+  installed); the probe no longer logs every five seconds.
+
+### Added
+
+- **Native `hermes_native` 0.3.0** (PyO3/abi3): `encode`, `decode`, `loads`, `bytes_saved`,
+  `blake2b_hex`, `payload_hash`, `verify_chain`, `canonical_json`, `estimate_tokens`,
+  `elision_marker`, `content_text`, `estimate_message_tokens`.
+  Wired with guarded fallback in `payload_codec`, `cache_stability.fingerprint`,
+  `sssm.integrity` (`payload_hash` fast path only when it matches the stored hash), and
+  `sssm.context_builder` (token/marker/message helpers; the window planner stays in Python).
+  Rollback: `HERMES_NATIVE=0`.
+- **`sssmctl`** — offline-safe `verify`, `recompress`, `prune`, and `sidecar-refresh` against a copy
+  of the store; dry-run by default, atomic writes with backup, `--strict` sidecar semantics.
+- **`hermes-state-check`** — read-only DB/sidecar/config checks with JSON output and clear exits.
+- `window_quantum` documented in `cli-config.yaml.example` (default 16, clamp 1..200) and covered by
+  boundary tests; parity scripts now honor `HERMES_NATIVE=1`/`0` for payload, integrity and context.
+  Rust `target/` directories are git-ignored per crate.
+- Token-reduction setup for this checkout: `.claudeignore`, `CLAUDE.md`, `.claude/` rules/lessons;
+  RTK 0.49.0 installed and `@RTK.md` wired into the global Claude instructions.
+
+### Tests
+
+- 332 focused tests pass (SSSM, cache, free-model guard, routing, native integration).
+- Native parity: 112 payload + 26 integrity + 55 context checks, each under `HERMES_NATIVE=1` and `0`.
+- 25 delegate batch/lifecycle tests pass; the remaining `tests/pm` and `test_subagent_worktree`
+  errors are host/environment failures (missing executables/worktree support), not these changes.
+- Live read-only check: sidecar `fresh`, 4/4 tasks, both Rust verifiers exit 0; no new watchdog event.
+
 ## 2026-12-02 — SSSM remediation: export safety, archived-only deletion, inventory and docs
 
 Follow-up to the SSSM release below, from the remediation audit. Additive; the subsystem

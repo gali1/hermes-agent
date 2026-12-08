@@ -7,6 +7,7 @@ Each test pins one promise the feature makes to the operator:
   * usage and switch events are written down
 """
 import json
+import time
 from datetime import datetime, timedelta
 
 import pytest
@@ -59,7 +60,6 @@ class TestExhaustion:
         assert guard.exhausted_models(CFG) == []
 
     def test_window_respects_reset_hour(self):
-        cfg = {"free_guard": {"enabled": True, "reset_hour": 2}}
         moment = datetime(2026, 11, 11, 1, 30)
         assert guard.window_key(moment, 2) == "2026-11-10"
         assert guard.window_key(moment, 0) == "2026-11-11"
@@ -110,6 +110,72 @@ class TestSwitch:
         assert switched and switched[0][0] == "paid-one"
         assert guard.is_exhausted("minimax-m3.1-flash-free", CFG) is True
 
+    def test_free_tier_flag_switches_nonsuffix_free_model(self, monkeypatch):
+        # ``big-pickle`` has no ``-free`` suffix but the provider's 429 is free-tier.
+        switched = []
+        monkeypatch.setattr("agent.agent_runtime_helpers.switch_model",
+                            lambda a, m, p=None: switched.append((m, p)))
+        monkeypatch.setattr(guard, "guard_config", lambda cfg=None: CFG["free_guard"])
+        agent = self._Agent("big-pickle")
+        agent._free_tier_limit_active = True
+
+        assert guard.switch_off_exhausted(agent, "model_entitlement") is True
+        assert switched and switched[0][0] == "paid-one"
+        assert guard.is_exhausted("big-pickle", CFG) is True
+
+    def test_implicit_fallback_prefers_primary_paid_model(self, monkeypatch):
+        # No explicit free_guard.fallback: never land on a free-ish alias like big-pickle.
+        switched = []
+        monkeypatch.setattr("agent.agent_runtime_helpers.switch_model",
+                            lambda a, m, p=None: switched.append(m))
+        monkeypatch.setattr(guard, "guard_config", lambda cfg=None: {"enabled": True})
+        monkeypatch.setattr(guard, "_primary_paid_name",
+                            lambda agent=None: "deepseek-v4.1-flash")
+        monkeypatch.setattr(guard, "_load_routing_models",
+                            lambda: ["big-pickle", "paid-two"])
+        agent = self._Agent("minimax-m3.1-flash-free")
+
+        assert guard.switch_off_exhausted(agent, "model_entitlement") is True
+        assert switched == ["deepseek-v4.1-flash"]
+
+    def test_free_alias_default_falls_back_to_configured_paid(self):
+        # ``big-pickle`` has no ``-free`` suffix, so the default check used to mistake it
+        # for the paid target. It must be skipped in favour of a real paid candidate.
+        agent = self._Agent("big-pickle")
+        agent.config = {"model": {"default": "big-pickle"},
+                        "smart_model_routing": {"models": ["big-pickle", "paid-two"]}}
+
+        assert guard._primary_paid_name(agent) == "paid-two"
+
+    def test_paid_default_is_returned_unchanged(self):
+        agent = self._Agent("big-pickle")
+        agent.config = {"model": {"default": "deepseek-v4.1-flash"},
+                        "smart_model_routing": {"models": ["big-pickle", "paid-two"]}}
+
+        assert guard._primary_paid_name(agent) == "deepseek-v4.1-flash"
+
+    def test_no_paid_target_leaves_agent_unchanged(self, monkeypatch):
+        switched = []
+        monkeypatch.setattr("agent.agent_runtime_helpers.switch_model",
+                            lambda a, m, p=None: switched.append(m))
+        monkeypatch.setattr(guard, "guard_config", lambda cfg=None: {"enabled": True})
+        monkeypatch.setattr(guard, "_load_routing_models", lambda: ["big-pickle"])
+        agent = self._Agent("big-pickle")
+        agent.config = {"model": {"default": "big-pickle"},
+                        "smart_model_routing": {"models": ["big-pickle"]}}
+        agent._free_tier_limit_active = True
+
+        assert guard.switch_off_exhausted(agent, "model_entitlement") is False
+        assert switched == []
+        assert agent.model == "big-pickle"
+
+    def test_routing_free_list_is_authoritative_for_unsuffixed_aliases(self):
+        cfg = {"smart_model_routing": {"models": ["odd-alias"],
+                                       "free_models": ["odd-alias"]}}
+        assert guard._is_known_free("odd-alias", cfg) is True
+        assert guard.is_free_model("odd-alias") is False
+
+
     def test_non_quota_reason_does_not_switch(self, monkeypatch):
         switched = []
         monkeypatch.setattr("agent.agent_runtime_helpers.switch_model",
@@ -154,3 +220,43 @@ class TestAccounting:
         assert status["exhausted"] == ["m-free"]
         assert status["usage"]["m-free"]["requests"] == 1
         assert status["resets_at"].endswith("00:00:00")
+
+
+class TestPreflight:
+    class _Agent:
+        def __init__(self, model, provider="p"):
+            self.model = model
+            self.provider = provider
+
+    def test_exact_reset_lifts_the_ban_early(self):
+        # The provider's reset epoch wins over the local midnight boundary.
+        guard.mark_exhausted("m-free", "p", "model_entitlement", CFG,
+                             until=time.time() - 1)
+        assert guard.is_exhausted("m-free", CFG) is False
+
+    def test_preflight_switches_benched_model_before_the_request(self, monkeypatch):
+        switched = []
+
+        def _switch(agent, model, provider=None):
+            switched.append((model, provider))
+            agent.model = model
+
+        monkeypatch.setattr("agent.agent_runtime_helpers.switch_model", _switch)
+        monkeypatch.setattr(guard, "guard_config", lambda cfg=None: CFG["free_guard"])
+        monkeypatch.setattr(guard, "_load_routing_models", lambda: CFG["models"])
+        guard.mark_exhausted("m-free", "p", "model_entitlement", CFG)
+        agent = self._Agent("m-free")
+
+        assert guard.preflight(agent) is True
+        assert switched == [("paid-one", "p")]
+        assert "out of free allowance" in agent._pending_fallback_notice
+
+    def test_preflight_leaves_healthy_model_alone(self, monkeypatch):
+        switched = []
+        monkeypatch.setattr("agent.agent_runtime_helpers.switch_model",
+                            lambda a, m, p=None: switched.append(m))
+        monkeypatch.setattr(guard, "guard_config", lambda cfg=None: CFG["free_guard"])
+        agent = self._Agent("paid-one")
+
+        assert guard.preflight(agent) is False
+        assert switched == []

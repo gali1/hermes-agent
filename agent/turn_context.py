@@ -284,6 +284,12 @@ def _maybe_title_session_at_turn_start(
             user_text = title_user_message.strip()
         if not user_text:
             return
+        # A bare greeting/ack does not need a title or a session-row write on the
+        # critical path; a later real turn will title it.
+        from agent.memory_provider import is_trivial_prompt
+
+        if is_trivial_prompt(user_text):
+            return
         # The session row is created lazily; force it now or the title write matches
         # zero rows.
         if not getattr(agent, "_session_db_created", False):
@@ -1316,6 +1322,14 @@ def build_turn_context(
     from tools.skill_provenance import set_review_attended
     set_review_attended(getattr(agent, "_review_attended", False))
     agent._restore_primary_runtime()
+    # A free model the guard already benched is left before this turn's first request: the
+    # provider would only return the same 429 after a long wait, and the switch would land
+    # mid-answer. The pending-notice block below announces the model that actually serves it.
+    try:
+        from agent import free_model_guard
+        free_model_guard.preflight(agent)
+    except Exception:
+        pass
     from agent.fallback_notice import fallback_notice_hidden, surface_hidden_fallback
     surface_hidden_fallback(agent)
     if getattr(agent, "_pending_fallback_notice", None) and not fallback_notice_hidden(agent):
@@ -1428,7 +1442,7 @@ def build_turn_context(
     # Before turn-start compaction: its summary request quotes recent user turns, this one included,
     # so a vetoed prompt skips it (the turn makes no model call at all).
     _blocks: list[str] = []
-    plugin_user_context = _collect_pre_llm_call_context(
+    plugin_user_context = "" if is_trivial_prompt(_preview_text) else _collect_pre_llm_call_context(
         agent, effective_task_id=effective_task_id, turn_id=turn_id,
         original_user_message=original_user_message, messages=messages,
         conversation_history=conversation_history, blocks=_blocks,
@@ -1437,7 +1451,7 @@ def build_turn_context(
     compaction = CompactionOutcome(
         messages=messages, active_system_prompt=active_system_prompt,
         conversation_history=conversation_history, current_turn_user_idx=current_turn_user_idx,
-    ) if plugin_block_message else run_turn_start_compaction(
+    ) if plugin_block_message or is_trivial_prompt(_preview_text) else run_turn_start_compaction(
         agent, messages=messages, system_message=system_message,
         active_system_prompt=active_system_prompt, conversation_history=conversation_history,
         current_turn_user_idx=current_turn_user_idx, user_message=user_message,
@@ -1449,23 +1463,31 @@ def build_turn_context(
     current_turn_user_idx = compaction.current_turn_user_idx
     # Every turn, not only on a prompt restore: a long-lived agent (CLI, TUI, Desktop) keeps its
     # prompt in memory for the whole conversation and would never re-check its skills index.
+    _phase_t = time.monotonic()
     stage_skills_index_note(agent, active_system_prompt, messages)
+    logger.debug("turn timing: skills=%.0fms", (time.monotonic() - _phase_t) * 1000)
+    _phase_t = time.monotonic()
     plugin_user_context = _merge_gateway_notes(
         agent, messages, current_turn_user_idx, plugin_user_context
     )
+    logger.debug("turn timing: notes=%.0fms", (time.monotonic() - _phase_t) * 1000)
     # The adaptive-skills (RUSIE) subsystem is stripped from this branch: there is no adaptive
     # context to append, so the gateway notes merged above are the whole plugin context.
 
     _bind_interrupt_scope(agent, ra)
     # A vetoed prompt never leaves the host: no external-memory prefetch, no titling call.
+    _phase_t = time.monotonic()
     ext_prefetch_cache = "" if plugin_block_message else _memory_turn_start_and_prefetch(
         agent, original_user_message, turn_author, previous_user_message)
+    logger.debug("turn timing: memory=%.0fms", (time.monotonic() - _phase_t) * 1000)
 
     # Title the session now: titling depends only on the user's ask (before any injected
     # context lands on list content), so it runs concurrently with the turn. Daemon thread,
     # no-op once titled; it ensures the session row itself.
     if not plugin_block_message:
+        _phase_t = time.monotonic()
         _maybe_title_session_at_turn_start(agent, messages, title_user_message)
+        logger.debug("turn timing: title=%.0fms", (time.monotonic() - _phase_t) * 1000)
 
     # Sidecar skipped for codex_app_server/MoA; list content carries its context as a part in every mode.
     if 0 <= current_turn_user_idx < len(messages) and messages[current_turn_user_idx].get("role") == "user":

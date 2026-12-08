@@ -16,8 +16,21 @@ over the canonical *plain* JSON, never over the stored bytes).
 from __future__ import annotations
 
 import json
+import os
 import zlib
 from typing import Any
+
+#: Native accelerator (rust/hermes_native).  Set ``HERMES_NATIVE=0`` to force
+#: the pure-Python path; any import/runtime problem falls back automatically.
+_NATIVE = os.environ.get("HERMES_NATIVE", "1") != "0"
+try:
+    if not _NATIVE:
+        raise ImportError
+    from hermes_native import decode as _native_decode
+    from hermes_native import encode as _native_encode
+    from hermes_native import bytes_saved as _native_bytes_saved
+except Exception:  # pragma: no cover - optional accelerator
+    _native_encode = _native_decode = _native_bytes_saved = None
 
 #: Distinguishes a compressed blob from a legacy plain-text payload.  SQLite
 #: stores it as a BLOB even though the column is declared TEXT, and Python
@@ -32,6 +45,11 @@ _LEVEL = 6
 
 def encode(text: str) -> bytes | str:
     """Return ``text`` compressed, or verbatim when compression does not pay."""
+    if _native_encode is not None:
+        try:
+            return _native_encode(text)
+        except Exception:  # pragma: no cover - accelerator fallback
+            pass
     raw = str(text).encode("utf-8", "replace")
     if len(raw) < MIN_BYTES:
         return text
@@ -48,6 +66,13 @@ def decode(value: Any) -> str:
     Never raises for an unknown shape: a corrupt blob raises ``ValueError`` so
     callers report corruption instead of silently returning empty state.
     """
+    if _native_decode is not None:
+        try:
+            return _native_decode(value)
+        except ValueError:
+            raise
+        except Exception:  # pragma: no cover - accelerator fallback
+            pass
     if value is None:
         return ""
     if isinstance(value, memoryview):
@@ -70,5 +95,10 @@ def loads(value: Any) -> Any:
 
 def bytes_saved(before: int, after: Any) -> int:
     """Convenience for maintenance reports."""
+    if _native_bytes_saved is not None:
+        try:
+            return _native_bytes_saved(before, after)
+        except Exception:  # pragma: no cover - accelerator fallback
+            pass
     size = len(after) if isinstance(after, (bytes, bytearray)) else len(str(after))
     return max(0, int(before) - size)

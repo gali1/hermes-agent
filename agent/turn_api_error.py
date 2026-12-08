@@ -321,6 +321,15 @@ def settle_unrecovered_error(
         )
     ) and not is_context_length_error
 
+    # A free-tier 429 is authoritative even when the model name lacks the ``-free``
+    # suffix (e.g. ``big-pickle``). Hand the marker to the free-model guard so it
+    # switches off the model and benches it for the window.
+    try:
+        _ftl_ctx = getattr(classified, "error_context", None) or {}
+        agent._free_tier_limit_active = bool(_ftl_ctx.get("free_tier_limit"))
+    except Exception:
+        pass
+
     if is_client_error:
         # A Codex ChatGPT-account entitlement 400 names the model: with nothing to rotate the
         # slug is dead for this account, so record it before the fallback walk runs (#106475).

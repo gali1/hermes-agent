@@ -334,7 +334,7 @@ class _Script:
 
 @pytest.fixture
 def interactive(monkeypatch):
-    import hermes_cli.main as main
+    from hermes_cli import main
 
     monkeypatch.setattr(main, "_routing_is_tty", lambda: True)
 
@@ -474,7 +474,8 @@ def test_status_shows_a_non_default_rule(home, capsys):
 
     assert cmd_model_routing(_ns(exclude=["model-c"], allow_unknown_metadata=False, yes=True)) == 0
     capsys.readouterr()
-    assert cmd_model_routing(_ns()) == 0
+    # `status` owns the compact view; `configure` with no flags now prints the walkthrough.
+    assert cmd_model_routing(_ns(routing_command="status")) == 0
     out = capsys.readouterr().out
     assert "never auto-select:        model-c" in out
     assert "unknown metadata:         strict" in out
@@ -484,7 +485,7 @@ def test_status_keeps_the_default_view_clean(home, capsys):
     """A default block must not grow rows that describe nothing."""
     from hermes_cli.main import cmd_model_routing
 
-    assert cmd_model_routing(_ns()) == 0
+    assert cmd_model_routing(_ns(routing_command="status")) == 0
     out = capsys.readouterr().out
     assert "never auto-select" not in out
     assert "unknown metadata" not in out

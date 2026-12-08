@@ -452,11 +452,20 @@ _ROUTING_MENU_ACTIONS = (
 
 _ROUTING_USAGE = (
     "Usage:",
-    "  /model-routing on          preview enabling",
-    "  /model-routing on confirm  enable",
-    "  /model-routing off         disable (single-model behaviour)",
-    "  /model-routing status      show the routing block",
+    "  /model-routing                     open the picker (status text without a TTY)",
+    "  /model-routing status              show the routing block",
+    "  /model-routing on                  preview enabling",
+    "  /model-routing on confirm          enable",
+    "  /model-routing off                 disable (single-model behaviour)",
+    "  /model-routing configure           show every setting, numbered",
+    "  /model-routing configure strategy cost",
+    "  /model-routing configure threshold 0.1",
+    "  /model-routing configure models add a,b | remove b | set a,b | clear",
+    "  /model-routing configure cost on|off | switch on|off | preferred-only on|off",
+    "  /model-routing configure reliability model=0.95 | exclude add model",
+    "  (flags: --strategy --threshold --add --remove --set-models --dry-run --json)",
 )
+
 
 
 def _routing_snapshot() -> tuple[dict, dict]:
@@ -1361,6 +1370,143 @@ class CLIModelSwitchMixin:
             _cprint("routing: use `hermes model routing configure --models a,b` or `/model` to change "
                     "the session model")
 
+    def _routing_change_summary(self, changes: dict, block: dict) -> str:
+        """``key: old → new`` lines for exactly the keys the operator named."""
+        def _fmt(value) -> str:
+            if isinstance(value, bool):
+                return "on" if value else "off"
+            if isinstance(value, (list, tuple)):
+                return ", ".join(str(item) for item in value) or "(empty)"
+            if isinstance(value, dict):
+                if not value:
+                    return "(empty)"
+                return ", ".join(
+                    f"{key}={val:g}" if isinstance(val, (int, float)) and not isinstance(val, bool)
+                    else f"{key}={val}" for key, val in sorted(value.items()))
+            return str(value)
+
+        lines = []
+        for key, value in changes.items():
+            lines.append(f"  {key}: {_fmt(block.get(key))} → {_fmt(value)}")
+        return "\n".join(lines)
+
+    def _routing_configure(self, tail: str, cfg: dict, block: dict) -> None:
+        """``/model-routing configure`` — the numbered walkthrough, or one setting at a time.
+
+        No arguments prints every setting with the command that changes it.  With arguments
+        it parses one setting (positional grammar or ``--flags``), validates before writing,
+        and persists through the shared ``write_routing_config`` writer — never by hand.
+        """
+        import json
+
+        from cli import _cprint
+        from hermes_cli.subcommands.model import (
+            parse_routing_configure_tokens, routing_configure_examples, routing_walkthrough,
+            write_routing_config)
+
+        tokens = tail.split()
+        dry_run = any(token in ("--dry-run",) for token in tokens)
+        as_json = any(token in ("--json",) for token in tokens)
+
+        if not tokens or tokens[0].lower() in ("show", "status", "list"):
+            _cprint(routing_walkthrough(cfg, block))
+            _cprint("")
+            _cprint(routing_configure_examples())
+            return
+
+        provider = ""
+        model_section = cfg.get("model")
+        model_section = model_section if isinstance(model_section, dict) else {}
+        provider = str(model_section.get("provider") or "").strip()
+        effective: list[str] = []
+        if provider:
+            try:
+                from agent.model_router import declared_model_list
+                effective = list(declared_model_list(cfg, provider)[0])
+            except Exception:
+                effective = []
+
+        changes, errors = parse_routing_configure_tokens(tokens, block, effective)
+        if errors:
+            for error in errors:
+                _cprint(f"routing: {error}")
+            _cprint("routing: nothing written")
+            _cprint("")
+            _cprint(routing_configure_examples())
+            return
+        if not changes:
+            _cprint(routing_walkthrough(cfg, block))
+            _cprint("")
+            _cprint(routing_configure_examples())
+            return
+
+        from agent.model_routing import merge_routing_config
+
+        merged = merge_routing_config(block, **changes)
+        if dry_run:
+            payload = {"dry_run": True, "changes": changes, "block": merged}
+            if as_json:
+                _cprint(json.dumps(payload, indent=2, sort_keys=True, default=str))
+            else:
+                _cprint("--- changes (not written) ---")
+                _cprint(self._routing_change_summary(changes, block))
+                _cprint("")
+                _cprint("routing: dry run — config.yaml unchanged (drop --dry-run to write)")
+            return
+
+        if as_json:
+            # ``--json`` is a reporting format, not a dry run: write first, then print the
+            # block read back from disk so the JSON can never claim a save that did not happen.
+            try:
+                result = write_routing_config(changes)
+            except Exception as exc:
+                _cprint(json.dumps(
+                    {"dry_run": False, "ok": False, "changes": changes,
+                     "error": f"{exc.__class__.__name__}: {exc}"},
+                    indent=2, sort_keys=True, default=str))
+                return
+            if not result["ok"]:
+                _cprint(json.dumps(
+                    {"dry_run": False, "ok": False, "changes": changes,
+                     "problems": list(result["problems"])},
+                    indent=2, sort_keys=True, default=str))
+                return
+            saved_raw = result.get("saved")
+            saved: dict = saved_raw if isinstance(saved_raw, dict) else {}
+            _cprint(json.dumps(
+                {"dry_run": False, "ok": True, "changes": changes, "block": saved,
+                 "warnings": list(result.get("warnings") or [])},
+                indent=2, sort_keys=True, default=str))
+            return
+
+        _cprint("--- changes ---")
+        _cprint(self._routing_change_summary(changes, block))
+
+        try:
+            result = write_routing_config(changes)
+        except Exception as exc:
+            _cprint(f"routing: write failed ({exc.__class__.__name__}: {exc}); previous config intact")
+            return
+        if not result["ok"]:
+            for problem in result["problems"]:
+                _cprint(f"routing: {problem}")
+            _cprint("routing: nothing written")
+            return
+
+        saved_raw = result.get("saved")
+        saved: dict = saved_raw if isinstance(saved_raw, dict) else {}
+        changed = [key for key in changes if block.get(key) != saved.get(key)]
+        _cprint(f"✅ Saved smart_model_routing (changed: {', '.join(changed) or 'nothing'})")
+        for warning in result.get("warnings") or []:
+            _cprint(f"routing: warning: {warning}")
+        try:
+            fresh = _routing_snapshot()[0]
+        except Exception:
+            fresh = cfg
+        _cprint("")
+        _cprint(routing_walkthrough(fresh, saved))
+        _cprint("\nverify: hermes model routing status")
+
     def _handle_model_routing_command(self, cmd_original: str):
         """/model-routing — inspect, preview/enable, or disable smart model routing.
 
@@ -1417,6 +1563,12 @@ class CLIModelSwitchMixin:
                 return True
             _cprint(_routing_preview_text(cfg, block))
             _cprint("\nReply `/model-routing on confirm` to apply. Nothing has been written.")
+            return True
+
+        if verb in ("configure", "config"):
+            raw = _slash_args(cmd_original)
+            tail = raw.split(" ", 1)[1] if " " in raw else ""
+            self._routing_configure(tail.strip(), cfg, block)
             return True
 
         _cprint(f"Unknown option {verb!r}.")

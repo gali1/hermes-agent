@@ -1056,6 +1056,16 @@ memory:
   # every N user turns. Set to 0 to disable. Only active when memory is enabled.
   nudge_interval: 10        # Nudge every 10 user turns (0 = disabled)
 
+  # SSSM (session state) tuning. Optional; omit the whole block for defaults.
+  sssm:
+    # Retained-context sliding window granularity, in messages. The assembler
+    # rounds the tail start UP to a multiple of this value (then to the next
+    # user turn) so the window moves in stable steps and the provider's prompt
+    # cache keeps matching instead of breaking on every turn. Rounding never
+    # drops below the mandatory keep_last_messages tail and never crosses the
+    # protected head. Default 16; clamped to 1..200. Set 1 for per-turn sliding.
+    window_quantum: 16
+
 # =============================================================================
 # Session Continuity (Messaging Platforms)
 # =============================================================================

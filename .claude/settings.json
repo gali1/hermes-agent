@@ -1,0 +1,36 @@
+{
+  "permissions": {
+    "deny": [
+      "Read(node_modules/**)",
+      "Read(dist/**)",
+      "Read(build/**)",
+      "Read(.next/**)",
+      "Read(__pycache__/**)",
+      "Read(coverage/**)",
+      "Read(*.lock)",
+      "Read(package-lock.json)",
+      "Read(yarn.lock)",
+      "Read(pnpm-lock.yaml)",
+      "Read(*.min.js)",
+      "Read(*.min.css)",
+      "Read(.venv/**)",
+      "Read(venv/**)",
+      "Read(.pytest_cache/**)",
+      "Read(.pytest-cache/**)",
+      "Read(.ruff_cache/**)",
+      "Read(.mypy_cache/**)",
+      "Read(.cache/**)",
+      "Read(htmlcov/**)",
+      "Read(*.pyc)",
+      "Read(*.pyo)",
+      "Read(*.log)",
+      "Read(logs/**)",
+      "Read(*.db)",
+      "Read(*.db-wal)",
+      "Read(*.db-shm)",
+      "Read(*.db.pre-*)",
+      "Read(*.db.chain.json)",
+      "Read(target/**)"
+    ]
+  }
+}

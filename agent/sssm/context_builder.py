@@ -21,12 +21,27 @@ from __future__ import annotations
 
 import json
 import logging
+import os
 from dataclasses import dataclass, field
 from typing import Any, Mapping, Sequence
 
 from .modes import MODES, Budget, config_value
 
 logger = logging.getLogger(__name__)
+
+#: Optional native accelerator (rust/hermes_native).  Set ``HERMES_NATIVE=0`` to
+#: force the pure-Python path; any import/runtime problem falls back below.
+_NATIVE = os.environ.get("HERMES_NATIVE", "1") != "0"
+try:
+    if not _NATIVE:
+        raise ImportError
+    from hermes_native import content_text as _native_content_text
+    from hermes_native import elision_marker as _native_elision_marker
+    from hermes_native import estimate_tokens as _native_estimate_tokens
+    from hermes_native import estimate_message_tokens as _native_estimate_message_tokens
+except Exception:  # pragma: no cover - optional accelerator
+    _native_content_text = _native_elision_marker = _native_estimate_tokens = None
+    _native_estimate_message_tokens = None
 
 CHARS_PER_TOKEN = 4
 MESSAGE_OVERHEAD_TOKENS = 4
@@ -65,10 +80,20 @@ def estimate_tokens(text: str | None) -> int:
     """
     if not text:
         return 0
+    if _native_estimate_tokens is not None:
+        try:
+            return int(_native_estimate_tokens(text))
+        except Exception:  # pragma: no cover - accelerator fallback
+            pass
     return (len(str(text)) + CHARS_PER_TOKEN - 1) // CHARS_PER_TOKEN
 
 
 def _content_text(content: Any) -> str:
+    if _native_content_text is not None:
+        try:
+            return _native_content_text(content)
+        except Exception:  # pragma: no cover - accelerator fallback
+            pass
     if content is None:
         return ""
     if isinstance(content, str):
@@ -92,6 +117,21 @@ def estimate_message_tokens(message: Mapping[str, Any]) -> int:
     """Estimate one message, charging role overhead and tool-call arguments."""
     if not isinstance(message, Mapping):
         return estimate_tokens(str(message))
+    if _native_estimate_message_tokens is not None:
+        try:
+            role = str(message.get("role") or "")
+            content_text = _content_text(message.get("content"))
+            tool_calls = message.get("tool_calls")
+            tool_calls_json = (
+                json.dumps(tool_calls, ensure_ascii=False, default=str)
+                if tool_calls
+                else ""
+            )
+            return int(
+                _native_estimate_message_tokens(role, content_text, tool_calls_json)
+            )
+        except Exception:  # pragma: no cover - accelerator fallback
+            pass
     total = MESSAGE_OVERHEAD_TOKENS
     total += estimate_tokens(str(message.get("role") or ""))
     total += estimate_tokens(_content_text(message.get("content")))
@@ -454,6 +494,19 @@ def _elision_marker_text(
     count: int, *, turns: int = 0, evidence_ids: Sequence[str] = ()
 ) -> str:
     """One explicit, greppable marker for the dropped span."""
+    if (
+        _native_elision_marker is not None
+        and isinstance(count, int)
+        and not isinstance(count, bool)
+        and isinstance(turns, int)
+        and not isinstance(turns, bool)
+    ):
+        try:
+            return _native_elision_marker(
+                count, turns=turns, evidence_ids=evidence_ids
+            )
+        except Exception:  # pragma: no cover - accelerator fallback
+            pass
     head = (
         f"{ELISION_MARKER_PREFIX} {count} earlier message"
         f"{'' if count == 1 else 's'}"
@@ -806,6 +859,20 @@ def build_active_context(
         )
         if last_user is not None:
             tail_start = last_user
+
+    # Move the window in steps, not every turn. Sliding it by a couple of messages per turn
+    # rewrites every byte after the elision marker, so the provider cache only matches the
+    # system prompt. Round the final tail start UP to a multiple of the quantum (dropping at
+    # most a few more old messages, never the mandatory keep_last tail) and land on a user
+    # turn. ``window_quantum: 1`` restores per-turn sliding.
+    window_quantum = _clamp_int(config_value(config, "window_quantum", 16), 1, 200, 16)
+    if window_quantum > 1 and tail_start > head_limit:
+        rounded = -(-tail_start // window_quantum) * window_quantum
+        bound = max(head_limit, len(rest) - keep_last_count)
+        while rounded < bound and rest[rounded].get("role") != "user":
+            rounded += 1
+        if rounded <= bound and rest[rounded].get("role") == "user":
+            tail_start = rounded
 
     evidence_message = _evidence_message(evidence_slices, evidence_ids)
     evidence_injected = (

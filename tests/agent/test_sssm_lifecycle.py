@@ -32,14 +32,14 @@ _REPO_ROOT = Path(__file__).resolve().parents[2]
 if str(_REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(_REPO_ROOT))
 
-from agent.sssm import compaction as compaction_mod  # noqa: E402
-from agent.sssm import engine as engine_mod  # noqa: E402
-from agent.sssm.bridge import EngineStateBridge  # noqa: E402
-from agent.sssm.config import DEFAULTS, load_config  # noqa: E402
-from agent.sssm.engine import build_engine  # noqa: E402
-from agent.sssm.manager import SemanticStateManager  # noqa: E402
-from agent.sssm.schema import REQUIREMENT_STATUS  # noqa: E402
-from agent.sssm.store import SSSMStore  # noqa: E402
+from agent.sssm import compaction as compaction_mod
+from agent.sssm import engine as engine_mod
+from agent.sssm.bridge import EngineStateBridge
+from agent.sssm.config import DEFAULTS, load_config
+from agent.sssm.engine import build_engine
+from agent.sssm.manager import SemanticStateManager
+from agent.sssm.schema import REQUIREMENT_STATUS
+from agent.sssm.store import SSSMStore
 
 
 # --------------------------------------------------------------------------- #
@@ -515,7 +515,7 @@ def test_save_records_the_committed_head():
     """``save()`` remembers the row it committed before the next load reads it."""
     home = _home()
     engine = _engine(home)
-    import agent.sssm.integrity as integrity
+    from agent.sssm import integrity
 
     seen = []
     original = integrity.remember_verified
@@ -541,15 +541,15 @@ def test_save_records_the_committed_head():
 
 
 def test_commit_then_verify_uses_the_remembered_head():
-    """A save leaves the sidecar head current, so the next verify is one indexed read."""
+    """A save leaves the head in the process cache; a cold sidecar may tail-walk only new rows."""
     home = _home()
     engine = _engine(home)
     engine.on_turn_complete([{"role": "user", "content": "Objective: keep the load cheap."}])
     store = _store(home)
     task_id = _task_id(store)
-    import agent.sssm.integrity as integrity
+    from agent.sssm import integrity
 
-    integrity._CHAIN_CACHE.clear()  # force the sidecar path, not the process cache
+    integrity._CHAIN_CACHE.clear()  # force the sidecar path: a cold start
     queries: list[str] = []
     original = store.read_sql
 
@@ -560,7 +560,13 @@ def test_commit_then_verify_uses_the_remembered_head():
     store.read_sql = _spy
     ok, broken = integrity.verify_chain(store, task_id)
     assert ok and broken is None, (ok, broken)
-    assert not any("ORDER BY version ASC" in sql for sql in queries), queries
+    full_walk = [
+        sql for sql in queries
+        if "FROM sssm_versions" in sql
+        and "version > ?" not in sql
+        and "version DESC LIMIT 1" not in sql
+    ]
+    assert not full_walk, queries
 
 
 def test_session_start_defers_the_store_open_on_a_running_loop():

@@ -18,12 +18,29 @@ import os
 import sqlite3
 import tempfile
 import threading
+import time
 from contextlib import suppress
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from typing import Any, Callable, Mapping, Sequence
 
 from . import payload_codec
+
+#: Optional native accelerator (rust/hermes_native).  ``HERMES_NATIVE=0`` forces
+#: the pure-Python path; any import/runtime problem falls back automatically.
+#: Only ``payload_hash`` is used here: ``verify_chain`` returns just an ok/version
+#: verdict, while ``_walk``/``_walk_from`` must also return the verifying rows
+#: (``recover`` consumes them) and may start from a known ``prev_hash`` (tail
+#: walk) on rows whose payloads are still compressed blobs.  Forcing it would
+#: change those semantics, so the walk stays Python and only the expensive
+#: per-row hash recomputation is accelerated.
+_NATIVE = os.environ.get("HERMES_NATIVE", "1") != "0"
+try:
+    if not _NATIVE:
+        raise ImportError
+    from hermes_native import payload_hash as _native_payload_hash
+except Exception:  # pragma: no cover - optional accelerator
+    _native_payload_hash = None
 from .store import (
     SCHEMA_VERSION,
     CorruptionError,
@@ -130,6 +147,20 @@ def _version_rows(store: Any, task_id: str) -> list[dict]:
 
 
 def _row_hash(row: Mapping[str, Any]) -> str | None:
+    # Native ``payload_hash`` consumes the *plain JSON text*.  ``payload_codec.decode``
+    # is the same decompression the Python path performs, so hashing the decoded
+    # document is byte-identical.  We only take the native result when it agrees
+    # with the stored hash: that is the common valid-row fast path.  Any native
+    # error, or a disagreement (tampering *or* the documented Rust/Python float
+    # formatting gap, e.g. ``1e-07`` vs ``1e-7``), falls through to Python, which
+    # stays authoritative.  Stored bytes, hash format and chain order are unchanged.
+    if _native_payload_hash is not None:
+        try:
+            native = _native_payload_hash(payload_codec.decode(row["payload"]))
+        except Exception:  # pragma: no cover - accelerator fallback
+            native = None
+        if native is not None and native == row.get("payload_hash"):
+            return native
     try:
         payload = payload_codec.loads(row["payload"])
     except (TypeError, ValueError, KeyError):
@@ -183,6 +214,10 @@ def _walk(rows: Sequence[Mapping[str, Any]]) -> tuple[list[dict], int | None]:
 _CHAIN_CACHE_LOCK = threading.Lock()
 _CHAIN_CACHE: dict[tuple[str, str], tuple[int, str | None]] = {}
 _SIDECAR_SUFFIX = ".chain.json"
+# Commit-time remembers update the in-process cache immediately but hit the disk at most this
+# often per (db, task). A stale sidecar only costs a short tail walk on the next cold start.
+_SIDECAR_MIN_INTERVAL = 5.0
+_SIDECAR_LAST: dict[tuple[str, str], float] = {}
 
 
 def _sidecar_path(db_path: str) -> str:
@@ -244,12 +279,20 @@ def _head(store: Any, task_id: str) -> tuple[int, str | None]:
     return int(rows[0]["version"]), rows[0]["payload_hash"]
 
 
-def _remember(store: Any, task_id: str, version: int, head_hash: str | None) -> None:
+def _remember(
+    store: Any, task_id: str, version: int, head_hash: str | None, *, flush: bool = True
+) -> None:
     db_path = getattr(store, "db_path", None)
     if not db_path:
         return
+    key = (str(db_path), task_id)
     with _CHAIN_CACHE_LOCK:
-        _CHAIN_CACHE[(str(db_path), task_id)] = (int(version), head_hash)
+        _CHAIN_CACHE[key] = (int(version), head_hash)
+        now = time.monotonic()
+        last = _SIDECAR_LAST.get(key)
+        if not flush and last is not None and now - last < _SIDECAR_MIN_INTERVAL:
+            return
+        _SIDECAR_LAST[key] = now
     _sidecar_write(str(db_path), task_id, version, head_hash)
 
 
@@ -272,17 +315,56 @@ def _recall(store: Any, task_id: str) -> tuple[int, str | None] | None:
 
 
 def remember_verified(store: Any, task_id: str, version: int, head_hash: str | None) -> None:
-    """Record a version this process just committed (its hash was computed at write time).
+    """Record a version this process just committed when its parent was already trusted.
 
-    Without this, each load re-walked the rows written since the last verified head: 24 versions
-    of ~240 KB payload each cost ~2.5 s of canonical JSON + SHA-256 on the gateway event loop,
-    every turn. A commit already proves the row hashes to ``head_hash`` and chains onto its
-    parent (``commit_state`` enforces the CAS), so the new head is verified by construction.
+    A commit proves the new row hashes to ``head_hash`` and chains onto the CAS parent, but the
+    cached head is only safe to advance when the sidecar/cache already held that parent. A cold
+    sidecar, a foreign writer or a recovery commit falls back to the normal tail/full walk.
     """
     try:
-        _remember(store, task_id, int(version), head_hash)
-    except (OSError, TypeError, ValueError):
+        version = int(version)
+        known = _recall(store, task_id)
+        rows = store.read_sql(
+            "SELECT parent_hash, payload_hash FROM sssm_versions "
+            "WHERE task_id = ? AND version = ?",
+            (task_id, version),
+        )
+        if not rows or rows[0]["payload_hash"] != head_hash:
+            return
+        parent = rows[0]["parent_hash"] or None
+        if known is None:
+            trusted = version == 1 and parent is None
+        else:
+            trusted = known[0] == version - 1 and (known[1] or None) == parent
+        # Only extend a chain this process already verified. A cold sidecar, a foreign writer or a
+        # recovery commit (parent != previous head) falls back to the normal tail/full walk.
+        if trusted:
+            _remember(store, task_id, version, head_hash, flush=False)
+    except (OSError, TypeError, ValueError, KeyError, sqlite3.Error):
         pass
+
+
+def _recent_rows_verified(store: Any, task_id: str, limit: int = 8) -> bool:
+    """Recompute the newest rows even when the sidecar head is trusted.
+
+    Cheap (a handful of rows) and catches a tampered newest payload before the
+    session serves it; older history remains covered by the daily full verify and
+    explicit ``verify_task`` deep checks.
+    """
+    try:
+        rows = store.read_sql(
+            "SELECT version, parent_hash, payload, payload_hash, quarantined, kind "
+            "FROM sssm_versions WHERE task_id = ? AND COALESCE(quarantined, 0) = 0 "
+            "ORDER BY version DESC LIMIT ?",
+            (task_id, max(1, int(limit))),
+        )
+    except Exception:
+        return False
+    if not rows:
+        return True
+    window = list(reversed(rows))
+    _good, broken = _walk_from(window, window[0]["parent_hash"] or None)
+    return broken is None
 
 
 def verify_chain(store: Any, task_id: str, *, full: bool = False) -> tuple[bool, int | None]:
@@ -507,7 +589,12 @@ def recover(store: Any, task_id: str, *, config: Any = None) -> RecoveryReport:
     if task is None:
         return RecoveryReport(task_id, None, "corrupt", None, None, [], ["task_not_found"])
 
-    ok, broken = verify_chain(store, task_id, full=True)
+    # Sidecar-aware incremental walk plus a cheap re-check of the newest rows:
+    # a tampered latest payload is caught even when its stored hash is unchanged.
+    # Older history is covered by the daily full verify and explicit verify_task().
+    ok, broken = verify_chain(store, task_id)
+    if ok and not _recent_rows_verified(store, task_id):
+        ok, broken = False, None
     if ok:
         payload = _safe_read(store, task_id, int(task["current_version"]))
         if payload is not None:

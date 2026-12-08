@@ -30,6 +30,11 @@ logger = logging.getLogger(__name__)
 
 DEFAULT_RESET_HOUR = 0
 _FREE_SUFFIXES = ("-free", ":free", "_free")
+# Free tiers whose model name carries no canonical suffix. ``big-pickle`` is
+# OpenCode Zen's free alias; treating it as paid sends the rescue straight back
+# into the allowance that just ran out.
+_KNOWN_FREE_ALIASES = frozenset({"big-pickle"})
+_FREE_LIST_KEYS = ("free_models", "free_tier_models", "free_list")
 # ``model_entitlement`` is what the classifier returns for a free-tier 429
 # (``free_tier_limit=True``); treating it as a quota reason makes the mid-turn
 # rescue switch to the paid fallback instead of re-selecting the exhausted model.
@@ -53,11 +58,10 @@ def guard_config(config: Optional[dict[str, Any]] = None) -> dict[str, Any]:
             return block
         if block is not None:
             return {}
-        # No ``free_guard`` key: on by default, with the first paid model as the target.
-        # A free model that stops mid-task is a cost problem the operator asked us to stop.
-        models = source.get("models")
-        return {"enabled": True,
-                "fallback": _first_paid(models) if isinstance(models, (list, tuple)) else ""}
+        # No ``free_guard`` key: on by default. The target is resolved at switch time
+        # (explicit ``fallback`` -> configured primary model -> first paid routing model),
+        # so an unset fallback never resolves to a free-ish alias like ``big-pickle``.
+        return {"enabled": True}
 
     if isinstance(config, dict):
         nested = config.get("smart_model_routing")
@@ -94,12 +98,158 @@ def configured_fallback(cfg: Optional[dict[str, Any]] = None) -> str:
     return str(guard_config(cfg).get("fallback") or "").strip()
 
 
-def _first_paid(models: Sequence[Any]) -> str:
+def _model_key(name: Any) -> str:
+    """Comparison key for a model name: lowercase, provider prefix removed."""
+    text = str(name or "").strip().lower()
+    return text.rsplit("/", 1)[-1] if "/" in text else text
+
+
+def _config_free_names(cfg: Optional[dict[str, Any]]) -> set[str]:
+    """Free names the config itself declares (routing/free_guard lists and model rows).
+
+    An operator or provider sync can publish a free list beside ``models``; when it is
+    present it is authoritative even for aliases whose name has no ``-free`` suffix.
+    """
+    names: set[str] = set()
+    if not isinstance(cfg, dict):
+        return names
+
+    def _add(value: Any) -> None:
+        if isinstance(value, dict):
+            value = value.get("name") or value.get("model")
+        text = _model_key(value)
+        if text:
+            names.add(text)
+
+    def _scan(block: Optional[dict[str, Any]]) -> None:
+        if not isinstance(block, dict):
+            return
+        for key in _FREE_LIST_KEYS:
+            values = block.get(key)
+            if isinstance(values, (list, tuple, set, frozenset)):
+                for value in values:
+                    _add(value)
+        free_guard = block.get("free_guard")
+        if isinstance(free_guard, dict):
+            for key in _FREE_LIST_KEYS:
+                values = free_guard.get(key)
+                if isinstance(values, (list, tuple, set, frozenset)):
+                    for value in values:
+                        _add(value)
+        models = block.get("models")
+        if isinstance(models, (list, tuple)):
+            for entry in models:
+                if not isinstance(entry, dict):
+                    continue
+                marked = (entry.get("free") is True or entry.get("is_free") is True
+                          or str(entry.get("tier") or "").strip().lower() == "free"
+                          or str(entry.get("billing_mode") or "").strip().lower() == "free")
+                if marked:
+                    _add(entry)
+
+    _scan(cfg.get("smart_model_routing"))
+    _scan(cfg)
+    return names
+
+
+def _is_known_free(name: Any, cfg: Optional[dict[str, Any]] = None,
+                   agent: Any = None) -> bool:
+    """True when *name* is a free tier by suffix, known alias, config list, or provider data.
+
+    Kept separate from :func:`is_free_model` so the public suffix contract does not change.
+    """
+    text = str(name or "").strip()
+    if not text:
+        return False
+    if is_free_model(text):
+        return True
+    key = _model_key(text)
+    if key in _KNOWN_FREE_ALIASES or key in _config_free_names(cfg):
+        return True
+    base_url = str(getattr(agent, "base_url", "") or "").strip() if agent is not None else ""
+    if base_url:
+        try:
+            from agent.credits_tracker import is_free_tier_model
+            if is_free_tier_model(text, base_url):
+                return True
+        except Exception:
+            pass
+    return False
+
+
+def _configured_paid_candidates(cfg: Optional[dict[str, Any]]) -> list[str]:
+    """Configured fallback/credential candidates in preference order."""
+    found: list[str] = []
+    if not isinstance(cfg, dict):
+        return found
+
+    def _add(value: Any) -> None:
+        if isinstance(value, dict):
+            value = value.get("model") or value.get("name") or value.get("default")
+        text = str(value or "").strip()
+        if text and text not in found:
+            found.append(text)
+
+    model_cfg = cfg.get("model")
+    if isinstance(model_cfg, dict):
+        _add(model_cfg.get("default"))
+        _add(model_cfg.get("fallback"))
+    fallback = cfg.get("fallback_model")
+    if isinstance(fallback, (list, tuple)):
+        for entry in fallback:
+            _add(entry)
+    else:
+        _add(fallback)
+    routing = cfg.get("smart_model_routing")
+    if isinstance(routing, dict):
+        models = routing.get("models")
+        if isinstance(models, (list, tuple)):
+            for entry in models:
+                _add(entry)
+        free_guard = routing.get("free_guard")
+        if isinstance(free_guard, dict):
+            _add(free_guard.get("fallback"))
+    return found
+
+
+def _first_paid(models: Sequence[Any], cfg: Optional[dict[str, Any]] = None) -> str:
     for entry in models:
         name = entry.get("name") if isinstance(entry, dict) else entry
         name = str(name or "").strip()
-        if name and not is_free_model(name):
+        if name and not _is_known_free(name, cfg):
             return name
+    return ""
+
+
+def _primary_paid_name(agent: Any = None) -> str:
+    """The configured primary model when it is not a free tier (the safest paid target).
+
+    Falls back to other configured candidates (``model.fallback`` / ``fallback_model`` /
+    routing pool) when the primary itself is free-ish, so an alias like ``big-pickle`` can
+    never be handed back as the "paid" rescue target.
+    """
+    try:
+        cfg = getattr(agent, "config", None)
+        if not isinstance(cfg, dict):
+            from hermes_cli.config import load_config
+            cfg = load_config() or {}
+        default = str((cfg.get("model") or {}).get("default") or "").strip()
+        if isinstance((cfg.get("model") or {}).get("default"), dict):
+            raw = (cfg.get("model") or {}).get("default")
+            default = str(raw.get("model") or raw.get("default") or "").strip()
+        current = str(getattr(agent, "model", "") or "").strip()
+        if (default and not _is_known_free(default, cfg, agent)
+                and not is_exhausted(default, cfg)):
+            return default
+        for candidate in _configured_paid_candidates(cfg):
+            if not candidate or candidate == default or candidate == current:
+                continue
+            if (_is_known_free(candidate, cfg, agent)
+                    or is_exhausted(candidate, cfg)):
+                continue
+            return candidate
+    except Exception:
+        pass
     return ""
 
 
@@ -194,6 +344,12 @@ def _current(state: dict[str, Any], cfg: Optional[dict[str, Any]]) -> dict[str, 
         state["models"] = {}
     if not isinstance(state.get("models"), dict):
         state["models"] = {}
+    # The provider's exact reset can arrive before the local window boundary; lift those
+    # bans as soon as the recorded timestamp passes instead of holding them to midnight.
+    for entry in state["models"].values():
+        if isinstance(entry, dict) and _entry_expired(entry):
+            for flag in ("exhausted_at", "reason", "until", "reset_at"):
+                entry.pop(flag, None)
     return state
 
 
@@ -218,6 +374,23 @@ def record_usage(model: Any, provider: Any, tokens: int = 0,
         logger.debug("free-model guard: usage record failed", exc_info=True)
 
 
+def _entry_expired(entry: Any, now: Optional[float] = None) -> bool:
+    """True when an entry's recorded reset has passed (exact epoch, else its ISO deadline)."""
+    if not isinstance(entry, dict):
+        return False
+    moment = time.time() if now is None else now
+    reset_at = entry.get("reset_at")
+    if isinstance(reset_at, (int, float)):
+        return float(reset_at) <= moment
+    until = entry.get("until")
+    if until:
+        try:
+            return datetime.fromisoformat(str(until)).timestamp() <= moment
+        except (TypeError, ValueError, OSError, OverflowError):
+            return False
+    return False
+
+
 def is_exhausted(model: Any, cfg: Optional[dict[str, Any]] = None) -> bool:
     name = str(model or "").strip()
     if not name:
@@ -225,21 +398,27 @@ def is_exhausted(model: Any, cfg: Optional[dict[str, Any]] = None) -> bool:
     try:
         state = _current(_read_state(), cfg)
         entry = state["models"].get(name)
-        return bool(isinstance(entry, dict) and entry.get("exhausted_at"))
+        if not isinstance(entry, dict) or not entry.get("exhausted_at"):
+            return False
+        return not _entry_expired(entry)
     except Exception:
         return False
 
 
 def mark_exhausted(model: Any, provider: Any, reason: str,
-                   cfg: Optional[dict[str, Any]] = None) -> bool:
+                   cfg: Optional[dict[str, Any]] = None, *,
+                   free_tier: bool = False, until: Any = None) -> bool:
     """Ban a FREE model until the window rolls. Returns True when this call set the flag.
 
     Paid models are deliberately out of scope: their rate limits are transient and the
     existing cooldown/failover machinery already handles them. Only a free tier has a
-    daily allowance that is genuinely gone until the reset.
+    daily allowance that is genuinely gone until the reset. ``free_tier=True`` lets the
+    caller ban a model the provider declared free-tier even if its name lacks ``-free``.
+    ``until`` is the provider's exact reset epoch (from ``retry-after`` / the 429 body);
+    when present it wins over the local window boundary so the ban lifts on time.
     """
     name = str(model or "").strip()
-    if not name or not is_free_model(name):
+    if not name or not (free_tier or is_free_model(name)):
         return False
     try:
         state = _current(_read_state(), cfg)
@@ -249,6 +428,14 @@ def mark_exhausted(model: Any, provider: Any, reason: str,
         entry["exhausted_at"] = datetime.now(UTC).isoformat(timespec="seconds")
         entry["reason"] = str(reason or "quota")
         entry["until"] = window_end(hour=reset_hour(cfg))
+        entry.pop("reset_at", None)
+        if until is not None:
+            try:
+                epoch = float(until)
+                entry["reset_at"] = epoch
+                entry["until"] = datetime.fromtimestamp(epoch, UTC).isoformat(timespec="seconds")
+            except (TypeError, ValueError, OSError, OverflowError):
+                entry.pop("reset_at", None)
         _write_state(state)
         if not already:
             _event("exhausted", model=name, provider=provider, reason=reason,
@@ -286,7 +473,7 @@ def reset_exhaustion(provider: Any = None, cfg: Optional[dict[str, Any]] = None)
                 continue
             if provider_name and str(entry.get("provider") or "").strip().lower() != provider_name:
                 continue
-            for key in ("exhausted_at", "reason", "until"):
+            for key in ("exhausted_at", "reason", "until", "reset_at"):
                 entry.pop(key, None)
             count += 1
             _event("reset", model=name, provider=entry.get("provider"))
@@ -316,29 +503,46 @@ def filter_exhausted(options: Sequence[Any],
     return kept, dropped
 
 
-def switch_off_exhausted(agent: Any, reason: Any = None) -> bool:
+def switch_off_exhausted(agent: Any, reason: Any = None, reset_at: Any = None) -> bool:
     """Mid-turn rescue: the current (free) model just failed — move to the paid fallback.
 
     Called from the failover path with the provider's classification, so it never fires on
-    a slow response. Returns True when it actually moved the agent.
+    a slow response. ``reset_at`` is the provider's exact reset epoch, carried onto the ban
+    so the model comes back on time rather than at the local window boundary. Returns True
+    when it actually moved the agent.
     """
     cfg: Optional[dict[str, Any]] = None
     try:
         name = str(getattr(agent, "model", "") or "").strip()
         provider = str(getattr(agent, "provider", "") or "").strip()
-        if not is_free_model(name) or not guard_enabled(cfg):
+        # The provider's free-tier 429 is authoritative even when the model name lacks
+        # the ``-free`` suffix (e.g. ``big-pickle``); the error handler sets this flag.
+        # A model already recorded as exhausted by this guard is free-tier by construction,
+        # so the turn-start preflight can rescue non-suffix names too.
+        free_tier = (is_free_model(name)
+                     or bool(getattr(agent, "_free_tier_limit_active", False))
+                     or is_exhausted(name, cfg))
+        try:
+            agent._free_tier_limit_active = False
+        except Exception:
+            pass
+        if not free_tier or not guard_enabled(cfg):
             return False
         reason_text = getattr(reason, "value", reason)
         reason_text = str(reason_text or "").strip().lower()
         if reason_text not in _QUOTA_REASONS:
             return False
-        target = configured_fallback(cfg) or _first_paid(_load_routing_models())
+        # Prefer the operator's explicit fallback, then the configured primary model
+        # (never a free-ish alias like ``big-pickle``), then the first paid routing model.
+        target = (configured_fallback(cfg) or _primary_paid_name(agent)
+                  or _first_paid(_load_routing_models(), getattr(agent, "config", None)))
         if not target or target == name:
             # No paid target configured: record the exhaustion so routing stops choosing the
             # free model, but let the normal fallback chain decide what happens next.
-            mark_exhausted(name, provider, reason_text, cfg)
+            mark_exhausted(name, provider, reason_text, cfg, free_tier=free_tier,
+                           until=reset_at)
             return False
-        mark_exhausted(name, provider, reason_text, cfg)
+        mark_exhausted(name, provider, reason_text, cfg, free_tier=free_tier, until=reset_at)
         from agent.agent_runtime_helpers import switch_model
         switch_model(agent, target, provider or None)
         _event("switch", model=target, provider=provider, reason=reason_text,
@@ -349,6 +553,65 @@ def switch_off_exhausted(agent: Any, reason: Any = None) -> bool:
     except Exception:
         logger.debug("free-model guard: mid-turn switch failed", exc_info=True)
         return False
+
+
+def preflight(agent: Any, cfg: Optional[dict[str, Any]] = None) -> bool:
+    """Turn-start rescue for a model already known to be exhausted.
+
+    The mid-turn hook can only fire after the provider's 429, so the next turn re-attempted a
+    benched free model and waited out a request that could only fail. Leaving it before the
+    turn's first request keeps the flow natural: the query runs on the accessible model from
+    its first token, and the status rail names the model actually answering.
+    """
+    try:
+        name = str(getattr(agent, "model", "") or "").strip()
+        if not name or not guard_enabled(cfg):
+            return False
+        if not (is_exhausted(name, cfg)
+                or bool(getattr(agent, "_free_tier_limit_active", False))):
+            return False
+        if not switch_off_exhausted(
+                agent, "model_entitlement", reset_at=_stored_reset_at(name, cfg)):
+            return False
+        target = str(getattr(agent, "model", "") or "").strip()
+        entry = _current(_read_state(), cfg).get("models", {}).get(name, {})
+        epoch = entry.get("reset_at") if isinstance(entry, dict) else None
+        if isinstance(epoch, (int, float)):
+            until = datetime.fromtimestamp(float(epoch)).astimezone().isoformat(timespec="minutes")
+        else:
+            until = entry.get("until") if isinstance(entry, dict) else None
+            until = until or window_end(hour=reset_hour(cfg))
+        try:
+            agent._pending_fallback_notice = (
+                f"⚡ {name} is out of free allowance until {until}; continuing on {target} "
+                f"via {getattr(agent, 'provider', '') or 'the primary provider'}."
+            )
+        except Exception:
+            pass
+        return True
+    except Exception:
+        logger.debug("free-model guard: preflight failed", exc_info=True)
+        return False
+
+
+def _stored_reset_at(model: Any, cfg: Optional[dict[str, Any]] = None) -> Optional[float]:
+    """The exact reset epoch already recorded for *model*, else its ISO deadline as an epoch."""
+    try:
+        entry = _current(_read_state(), cfg).get("models", {}).get(str(model or "").strip(), {})
+        if not isinstance(entry, dict):
+            return None
+        value = entry.get("reset_at")
+        if isinstance(value, (int, float)):
+            return float(value)
+        until = entry.get("until")
+        if until:
+            try:
+                return datetime.fromisoformat(str(until)).timestamp()
+            except (TypeError, ValueError, OSError, OverflowError):
+                return None
+    except Exception:
+        pass
+    return None
 
 
 def _load_routing_models() -> list[Any]:
@@ -371,12 +634,14 @@ def status(cfg: Optional[dict[str, Any]] = None) -> dict[str, Any]:
         "enabled": guard_enabled(cfg),
         "window": state.get("window") or window_key(hour=reset_hour(cfg)),
         "resets_at": window_end(hour=reset_hour(cfg)),
-        "fallback": configured_fallback(cfg),
+        "fallback": configured_fallback(cfg) or _primary_paid_name(),
         "exhausted": sorted(n for n, e in models.items() if e.get("exhausted_at")),
         "usage": {n: {"requests": int(e.get("requests") or 0),
                       "tokens": int(e.get("tokens") or 0),
                       "last_used": e.get("last_used"),
-                      "exhausted_at": e.get("exhausted_at")}
+                      "exhausted_at": e.get("exhausted_at"),
+                      "until": e.get("until"),
+                      "reset_at": e.get("reset_at")}
                   for n, e in sorted(models.items())},
         "events_path": str(events_path()),
     }

@@ -79,6 +79,22 @@ class CLIStreamMixin:
                 return
             if not text:
                 return
+            stripped = text.lstrip()
+            if stripped.startswith("\u21c4 routing:") and "\u2192" in stripped:
+                # The routing switch line is the live notice; mirror its destination onto the
+                # status bar immediately so the footer never disagrees with the model answering.
+                try:
+                    new_model = stripped.split("\u2192", 1)[1].split("\u00b7", 1)[0].strip()
+                    if new_model:
+                        self.model = new_model
+                        agent = getattr(self, "agent", None)
+                        if agent is not None:
+                            agent.model = new_model
+                        invalidate = getattr(self, "_invalidate", None)
+                        if callable(invalidate):
+                            invalidate()
+                except Exception:
+                    pass
             level = getattr(notice, "level", "info") or "info"
             from gateway.warning_notifications import is_diagnostic_notice, render_notification
             def queue_notice():

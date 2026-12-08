@@ -166,7 +166,7 @@ def test_root_help_mentions_routing():
 def test_model_help_still_lists_routing():
     from hermes_cli.main import _build_cli_parser
 
-    parser, sub = _build_cli_parser()
+    _parser, sub = _build_cli_parser()
     # `hermes model --help` renders the model subparser; `routing` must stay a row.
     model_parser = sub.choices["model"]
     model_sub = next(a for a in model_parser._actions if isinstance(a, argparse._SubParsersAction))
@@ -246,7 +246,10 @@ def test_flag_path_without_changes_is_read_only(home, capsys):
     before = _config_text(home)
     assert cmd_model_routing(_ns()) == 0
     out = capsys.readouterr().out
-    assert "Dynamic model selection: OFF" in out
+    # `configure` with no flags now prints the numbered walkthrough — every setting
+    # with the command that edits it — instead of the compact status block.
+    assert "Smart model routing — current configuration" in out
+    assert "1. enabled" in out and "strategy" in out
     assert "Nothing to change" in out
     assert _config_text(home) == before
 
@@ -341,7 +344,7 @@ class _Script:
 @pytest.fixture
 def interactive(monkeypatch):
     """Force the TTY branch and route every prompt through a script."""
-    import hermes_cli.main as main
+    from hermes_cli import main
 
     monkeypatch.setattr(main, "_routing_is_tty", lambda: True)
     scripts: dict = {}

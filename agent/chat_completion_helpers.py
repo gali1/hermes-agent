@@ -1987,7 +1987,7 @@ def try_activate_fallback(agent, reason: FailoverReason | None = None, reset_at=
     # paid model now and block the free one for the rest of the window.
     try:
         from agent import free_model_guard
-        if free_model_guard.switch_off_exhausted(agent, reason):
+        if free_model_guard.switch_off_exhausted(agent, reason, reset_at=reset_at):
             return True
     except Exception:
         logger.debug("free-model guard: failover hook failed", exc_info=True)

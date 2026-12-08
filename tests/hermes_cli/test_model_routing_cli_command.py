@@ -8,6 +8,7 @@ was printed and what landed in ``config.yaml``.
 
 from __future__ import annotations
 
+import json
 import sys
 import types
 
@@ -224,3 +225,126 @@ def test_a_skill_that_extends_a_command_name_names_the_command(cli_obj):
     assert instance._skill_shadows_command("unrelated-skill-name") is None
     # The command itself is dispatched, never treated as a shadowing skill.
     assert instance._skill_shadows_command("model-routing") is None
+
+
+# ---------------------------------------------------------------------------
+# /model-routing configure — the in-depth surface
+# ---------------------------------------------------------------------------
+
+def test_configure_without_arguments_prints_the_numbered_walkthrough(
+        cli_obj, home, capsys):
+    assert cli_obj().process_command("/model-routing configure") is True
+    out = capsys.readouterr().out
+    assert "Smart model routing — current configuration" in out
+    for label in ("1. enabled", "strategy", "stability threshold", "cost optimization",
+                  "mid-session cost switch", "preferred models only", "selected models",
+                  "declared reliability", "candidate source", "catalog"):
+        assert label in out
+    assert "model-a" in out and "model-b" in out
+    assert "/model-routing configure models add" in out
+    assert _config_text(home) == CONFIG, "the walkthrough is read-only"
+
+
+def test_configure_sets_one_setting_and_prints_the_read_back(cli_obj, home, capsys):
+    assert cli_obj().process_command("/model-routing configure strategy quality") is True
+    out = capsys.readouterr().out
+    assert "✅ Saved smart_model_routing (changed: strategy)" in out
+    assert "strategy: quality" in _config_text(home)
+    assert "2. strategy" in out and "quality" in out
+
+
+def test_configure_dry_run_writes_nothing(cli_obj, home, capsys):
+    assert cli_obj().process_command(
+        "/model-routing configure --strategy quality --dry-run") is True
+    out = capsys.readouterr().out
+    assert "dry run" in out and "config.yaml unchanged" in out
+    assert "strategy: quality" not in _config_text(home)
+
+
+def test_configure_json_writes_the_config_then_reports_the_saved_block(
+        cli_obj, home, capsys):
+    assert cli_obj().process_command(
+        "/model-routing configure strategy quality --json") is True
+    out = capsys.readouterr().out
+    payload = json.loads(out)
+    assert payload["dry_run"] is False, "json is a report, not an implicit dry run"
+    assert payload["ok"] is True
+    assert payload["changes"] == {"strategy": "quality"}
+    assert payload["block"]["strategy"] == "quality"
+    assert payload["warnings"] == []
+    assert "strategy: quality" in _config_text(home), "the file must actually change"
+
+
+def test_configure_json_dry_run_still_writes_nothing(cli_obj, home, capsys):
+    assert cli_obj().process_command(
+        "/model-routing configure strategy quality --json --dry-run") is True
+    out = capsys.readouterr().out
+    payload = json.loads(out)
+    assert payload["dry_run"] is True
+    assert payload["block"]["strategy"] == "quality"
+    assert _config_text(home) == CONFIG, "--json --dry-run must stay read-only"
+
+
+def test_configure_json_write_failure_reports_not_saved(cli_obj, home, capsys, monkeypatch):
+    from hermes_cli.subcommands import model as model_cmd
+
+    def _boom(_changes):
+        raise OSError("disk full")
+
+    # The handler imports ``write_routing_config`` from this module at call time.
+    monkeypatch.setattr(model_cmd, "write_routing_config", _boom)
+
+    assert cli_obj().process_command(
+        "/model-routing configure strategy quality --json") is True
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["dry_run"] is False
+    assert payload["ok"] is False
+    assert "disk full" in payload["error"]
+    assert _config_text(home) == CONFIG
+
+
+def test_configure_adds_and_removes_models(cli_obj, home, capsys):
+    assert cli_obj().process_command("/model-routing configure models add model-c") is True
+    capsys.readouterr()
+    assert "- model-c" in _config_text(home)
+
+    assert cli_obj().process_command("/model-routing configure models remove model-c") is True
+    capsys.readouterr()
+    assert "- model-c" not in _config_text(home)
+    assert "- model-a" in _config_text(home) and "- model-b" in _config_text(home)
+
+
+def test_configure_sets_booleans_and_declared_reliability(cli_obj, home, capsys):
+    assert cli_obj().process_command("/model-routing configure cost off") is True
+    capsys.readouterr()
+    assert "cost_optimization: false" in _config_text(home)
+
+    assert cli_obj().process_command(
+        "/model-routing configure reliability model-a=0.9,model-b=0.8") is True
+    capsys.readouterr()
+    text = _config_text(home)
+    assert "model-a: 0.9" in text and "model-b: 0.8" in text
+
+    assert cli_obj().process_command("/model-routing configure reliability clear") is True
+    capsys.readouterr()
+    assert "reliability" not in _config_text(home) or "model-a: 0.9" not in _config_text(home)
+
+
+def test_configure_rejects_bad_values_and_writes_nothing(cli_obj, home, capsys):
+    assert cli_obj().process_command("/model-routing configure strategy vibes") is True
+    out = capsys.readouterr().out
+    assert "strategy must be one of" in out and "nothing written" in out
+    assert _config_text(home) == CONFIG
+
+    assert cli_obj().process_command("/model-routing configure threshold 2") is True
+    out = capsys.readouterr().out
+    assert "between 0 and 1" in out and "nothing written" in out
+    assert _config_text(home) == CONFIG
+
+
+def test_usage_lists_configure_with_examples(cli_obj, home, capsys):
+    assert cli_obj().process_command("/model-routing status") is True
+    out = capsys.readouterr().out
+    assert "/model-routing configure" in out
+    assert "configure models add" in out
+    assert "reliability" in out

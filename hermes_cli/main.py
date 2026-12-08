@@ -2067,23 +2067,26 @@ def _routing_configure_common(args, config):
 
     as_json = bool(getattr(args, "json", False))
     if not changes:
-        # Nothing to change: report the state and stay read-only (no lone-block
-        # write, no empty `update_routing` call).
-        settings = router.routing_settings(config)
+        # Nothing to change: report every setting, numbered, with the command that edits it.
+        # The walkthrough is shared with `/model-routing configure`, so the two surfaces
+        # describe the same block with the same numbers.
+        from hermes_cli.subcommands.model import routing_configure_examples, routing_walkthrough
+
         if as_json:
             import json as _json
 
             print(_json.dumps(
-                {"written": False, "changed": [], "settings": settings},
+                {"written": False, "changed": [], "settings": router.routing_settings(config)},
                 indent=2, sort_keys=True))
             return 0
-        _print_routing_status(config)
+        block = config.get("smart_model_routing")
+        print(routing_walkthrough(config, block if isinstance(block, dict) else {}))
+        print()
+        print(routing_configure_examples())
         print(
-            "  Nothing to change. Pass --enable/--disable, --models/--all-models,\n"
-            "  --strategy, --stability-threshold, --cost-optimization, --exclude,\n"
-            "  --allow-unknown-metadata, --switch-on-cost, --weights, --reliability,\n"
-            "  or run `hermes model routing configure` with no flags in a terminal\n"
-            "  for the interactive flow.\n"
+            "\n  Nothing to change yet.  Pass one of the flags above for a scripted edit,\n"
+            "  use `/model-routing configure ...` in the interactive CLI, or run this\n"
+            "  command with no flags in a terminal for the interactive flow.\n"
         )
         return 0
 
