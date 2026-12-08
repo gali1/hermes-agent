@@ -142,7 +142,14 @@ class TestActiveTurnRedirect:
         agent._model_request_active.set()
 
         assert agent.redirect("use Postgres") is True
-        assert agent._pending_redirect == "use Postgres"
+        pending = agent._pending_redirect
+        # A redirect must never arrive bare: unlabelled, the newest user message reads as a
+        # new task and the work in progress is abandoned. The first correction carries the
+        # label; the user's own words are preserved verbatim at the end.
+        assert pending.startswith("[Correction to the task already in progress]")
+        assert "not a new task" in pending
+        assert "CONTINUE" in pending
+        assert pending.rstrip().endswith("use Postgres")
         assert agent._interrupt_requested is True
         assert agent._interrupt_message is None
 
