@@ -472,6 +472,10 @@ def slack_subcommand_map() -> dict[str, str]:
     mapping: dict[str, str] = {
         name: f"/{name}"
         for cmd in _gateway_available_commands() for name in (cmd.name, *cmd.aliases)}
+    # ``/hermes model_routing`` must reach ``/model-routing``: the registry normalizes ``_`` onto
+    # ``-`` at lookup, and Telegram/Slack users can only type the underscore form.
+    for name, target in list(mapping.items()):
+        mapping.setdefault(name.replace("-", "_"), target)
     for name, _description, _args_hint in _iter_plugin_command_entries():
         mapping.setdefault(name, f"/{name}")
     for name in RETIRED_COMMANDS:

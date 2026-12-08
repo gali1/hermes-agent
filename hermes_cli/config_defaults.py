@@ -268,6 +268,16 @@ DEFAULT_CONFIG = {
         # Model name (any reasonable spelling) -> effort level; overrides agent.reasoning_effort
         # when the current model matches. Edit in config.yaml (no CLI support: dots in keys).
         "reasoning_overrides": {},
+        # Dynamic reasoning: absent (default) = "manual", the fixed agent.reasoning_effort level,
+        # exactly as before; "auto" = each turn seeds the effort from cheap signals (short
+        # confirmation lowers it, a long multi-step request or a previous tool error raises it)
+        # and the model may call set_reasoning_effort to move it mid-conversation. Never exceeds
+        # the route's supported levels or reasoning_dynamic_clamp. Mirror key (config only):
+        # model_routing.dynamic_reason. Read by agent/reasoning_dynamic.py; deliberately not
+        # seeded here so "absent" stays distinguishable from an explicit "manual".
+        # Optional ceiling for dynamic reasoning ("high" = auto may escalate to high, not above).
+        # Empty = no extra ceiling; the route's own supported levels still apply.
+        "reasoning_dynamic_clamp": "",
         # Stored reasoning is replayed to every provider that can read it by default. This flag
         # only adds the must-echo " " pad on reasoning-less tool-call turns, which DeepSeek,
         # Kimi/Moonshot and Xiaomi MiMo require (auto-detected by provider name/host). Set

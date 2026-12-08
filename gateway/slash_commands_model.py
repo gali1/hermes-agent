@@ -1084,6 +1084,42 @@ class GatewayModelCommandsMixin:
             return None  # Picker sent — adapter handles the response
         return t("gateway.reasoning.status", level=level, scope=scope, display=display_state)
 
+    async def _handle_reasoning_dynamic_command(self, event: MessageEvent) -> Optional[str]:
+        """Handle /reasoning-dynamic [enable|disable|status] [--global].
+
+        ``enable`` = auto (the model seeds and changes its own effort), ``disable`` = manual
+        (today's fixed level). Session-scoped unless ``--global``, which persists
+        ``agent.reasoning_dynamic`` — the same shape as /reasoning.
+        """
+        from agent.reasoning_dynamic import CONFIG_KEY, normalize_dynamic_mode, resolve_dynamic_mode
+        from gateway.run import _load_gateway_config
+
+        args, persist_global = self._parse_reasoning_command_args(event.get_command_args().strip())
+        source = await asyncio.to_thread(self._normalize_source_for_session_key, event.source)
+        session_key = self._session_key_for_source(source)
+        state = self._session_state(session_key)
+        override = normalize_dynamic_mode(state.conversation.dynamic_reason_override)
+        usage = t("gateway.reasoning.dynamic_usage")
+        if not args or args == "status":
+            if override is not None:
+                return t("gateway.reasoning.dynamic_status", mode=override,
+                         scope=t("gateway.reasoning.dynamic_scope_session"))
+            mode = resolve_dynamic_mode(_load_gateway_config(config_path=self.config_path))
+            return t("gateway.reasoning.dynamic_status", mode=mode,
+                     scope=t("gateway.reasoning.dynamic_scope_global"))
+        mode = normalize_dynamic_mode(args)
+        if mode is None:
+            return t("gateway.reasoning.unknown_arg", arg=args) + "\n" + usage
+        if persist_global:
+            if not self._save_gateway_config_key(CONFIG_KEY, mode):
+                return t("gateway.reasoning.dynamic_save_failed")
+            state.conversation.dynamic_reason_override = None  # config is the source again
+            self._evict_cached_agent(session_key)
+            return t("gateway.reasoning.dynamic_set_global", mode=mode)
+        state.conversation.dynamic_reason_override = mode
+        self._evict_cached_agent(session_key)
+        return t("gateway.reasoning.dynamic_set_session", mode=mode)
+
     def _apply_fast_selection(self, session_key: str, value: str, persist: bool = False) -> str:
         """Apply a /fast argument (typed or picked) and return the reply."""
         selection = _FAST_SELECTIONS.get(value)

@@ -23,6 +23,7 @@ _HERMES_CORE_TOOLS = [
     "todo_list", "memory",
     "session_search",
     "clarify",
+    "set_reasoning_effort",  # dynamic reasoning only (check_fn gates it on agent.reasoning_dynamic=auto)
     "execute_code", "delegate_task",
     "cronjob_manage",
     # Cross-platform messaging (gated on gateway running via check_fn)

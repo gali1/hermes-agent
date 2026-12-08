@@ -307,6 +307,13 @@ gateway:
     set_global: "🧠 ✓ Reasoning effort set to `{effort}` (saved to config)\n_(takes effect on next message)_"
     set_global_save_failed: "🧠 ✓ Reasoning effort set to `{effort}` (session only — config save failed)\n_(takes effect on next message)_"
     set_session: "🧠 ✓ Reasoning effort set to `{effort}` (session only — add `--global` to persist)\n_(takes effect on next message)_"
+    dynamic_status: "🧠 **Dynamic reasoning:** `{mode}` ({scope})\n\n_Auto lets the model seed and change its own effort per task, bounded by this route's levels and your clamp._"
+    dynamic_set_global: "🧠 ✓ Dynamic reasoning set to `{mode}` (saved to config)\n_(takes effect on next message)_"
+    dynamic_set_session: "🧠 ✓ Dynamic reasoning set to `{mode}` (session only — add `--global` to persist)\n_(takes effect on next message)_"
+    dynamic_save_failed: "⚠️ Dynamic reasoning changed for this session only — config save failed."
+    dynamic_scope_session: "session override"
+    dynamic_scope_global: "global config"
+    dynamic_usage: "Usage: `/reasoning-dynamic [enable|disable|status] [--global]`"
     quote_label_discord: "-# 💭 Reasoning"
     quote_label_md: "> 💭 **Reasoning:**"
     more_lines: "\n_... ({count} more lines)_"
@@ -1685,6 +1692,8 @@ slash:
     description: "Show or set the persistent dangerous-command approval mode"
   reasoning:
     description: "Manage reasoning effort and display"
+  reasoning-dynamic:
+    description: "Enable or disable dynamic reasoning"
   fast:
     description: "Fast mode — OpenAI Priority Processing / Anthropic Fast Mode (normal/fast/auto/cold/ultrafast)"
   skin:
@@ -2832,6 +2841,12 @@ cli:
       valid_display: "Display:      show, hide"
       valid_scope: "Scope:        session-scoped by default, --global to persist"
       effort_set: "✓ Reasoning effort set to '{effort}' {scope}"
+    reasoning_dynamic:
+      usage: "Usage: /reasoning-dynamic [enable|disable|status] [--global]"
+      status: "Dynamic reasoning: {mode}"
+      set: "✓ Dynamic reasoning set to '{mode}' {scope}"
+      note_auto: "The model seeds its own effort per task and may change it mid-conversation."
+      note_manual: "A fixed reasoning level; no automatic changes."
     indicator:
       usage: "Usage: /statusbar indicator [{styles}]"
       status: "Busy-indicator style: {style}"

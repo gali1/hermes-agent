@@ -741,6 +741,9 @@ class CLIAgentSetupMixin:
             # ``cli._active_agent_ref`` None forever — so memory shutdown never ran on /exit (#49287).
             import cli as _cli
             _cli._active_agent_ref = self.agent
+            # A session-scoped /reasoning-dynamic (no --global) rides the agent; without this it
+            # would be lost on every rebuild (/model, /fast, a route change). None = read config.
+            self.agent.reasoning_dynamic = getattr(self, "reasoning_dynamic", None)
             self.agent.control_update_callback = self._mark_automation_stale
             # Seed the agent's once-per-lifecycle auto_load cache with the bytes the preload
             # thread rendered, so the shared prompt path never re-reads config or skill files.

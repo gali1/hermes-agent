@@ -24,8 +24,8 @@ PRE_ARGPARSE_INHERITED_FLAGS: list[tuple[str, bool]] = [("--profile", True), ("-
 # test_top_level_value_flags_parity.py fails CI if the parser grows a value-taking flag this
 # snapshot lacks AND derivation regresses.
 _VALUE_FLAGS_FALLBACK: frozenset[str] = frozenset({
-    "-z", "--oneshot", "-m", "--model", "--provider", "--reasoning", "-t", "--toolsets",
-    "-r", "--resume", "-s", "--skills", "--usage-file", "--in", "--cpu-profile",
+    "-z", "--oneshot", "-m", "--model", "--provider", "--reasoning", "--reasoning-dynamic",
+    "-t", "--toolsets", "-r", "--resume", "-s", "--skills", "--usage-file", "--in", "--cpu-profile",
 })
 _OPTIONAL_VALUE_FLAGS_FALLBACK: frozenset[str] = frozenset({"-c", "--continue"})
 
@@ -192,6 +192,12 @@ def _add_top_level_flags(parser: argparse.ArgumentParser) -> None:
         "high, xhigh, max, or ultra. Overrides agent.reasoning_effort in "
         "config.yaml for this run only; the persistent level lives there "
         "(or per-model under agent.reasoning_overrides)."))
+    inherited(parser, "--reasoning-dynamic", dest="reasoning_dynamic", default=None,
+              choices=["enable", "disable", "status"], metavar="{enable,disable,status}", help=(
+        "Dynamic reasoning. 'enable' lets the model pick and change its own reasoning effort per "
+        "task ('auto'); 'disable' restores a fixed level ('manual'); 'status' prints the current "
+        "mode. enable/disable are applied to config.yaml before the session starts, so the "
+        "running session honors the value."))
     add("-t", "--toolsets", default=None,
         help="Comma-separated toolsets to enable for this invocation. Applies to -z/--oneshot and --tui.")
     add("--resume", "-r", metavar="SESSION", default=None, help=(
@@ -296,6 +302,10 @@ def _build_chat_parser(subparsers) -> argparse.ArgumentParser:
         "Reasoning effort for this session: none, minimal, low, medium, "
         "high, xhigh, max, or ultra. Overrides agent.reasoning_effort for "
         "this run only (same levels as the /reasoning slash command)."))
+    inherited(chat_parser, "--reasoning-dynamic", dest="reasoning_dynamic", default=SUPPRESS,
+              choices=["enable", "disable", "status"], metavar="{enable,disable,status}", help=(
+        "Dynamic reasoning (enable = auto, disable = manual, status = print). enable/disable "
+        "persist agent.reasoning_dynamic before the session starts."))
     inherited(chat_parser, "-s", "--skills", action="append", default=SUPPRESS,
               help="Preload one or more skills for the session (repeat flag or comma-separate)")
     inherited(chat_parser, "--keep-skill-artifacts", action=_KeepArtifactsAction, nargs=0,
