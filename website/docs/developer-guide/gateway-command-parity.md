@@ -86,6 +86,7 @@ handler does; `client-local (cli_only)` commands are terminal/UI features of a c
 | `/queue` (/q) | refused | HermesCLI._cmd_queue | local | action: queue | prompt.submit |  |
 | `/quit` (/exit) | refused | HermesCLI._cmd_exit | local | unavailable: terminal | slash.exec: refused | client-local (cli_only) |
 | `/reasoning` | control | HermesCLI._handle_reasoning_command | canonical route | action: reasoning | slash.exec | per-session setting (gateway handler) |
+| `/reasoning-dynamic` | control | HermesCLI._handle_reasoning_dynamic_command | canonical route | action: reasoning-dynamic | slash.exec | per-session setting (gateway handler); `--global` writes agent.reasoning_dynamic |
 | `/redraw` | refused | HermesCLI._cmd_redraw | local | unavailable: terminal | slash.exec: refused | client-local (cli_only) |
 | `/refine` | control | HermesCLI._handle_refine_command | slash.exec | slash.exec | slash.exec |  |
 | `/reload` | refused | HermesCLI._cmd_reload | canonical route | unavailable: advanced | slash.exec: refused |  |

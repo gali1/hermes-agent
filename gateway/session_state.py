@@ -69,6 +69,7 @@ class ConversationState:
     model_override: Optional[dict[str, Any]] = None  # /model per-session override
     one_turn_restore: Optional[dict[str, Any]] = None  # /model --once snapshot
     reasoning_override: Optional[dict[str, Any]] = None  # /reasoning override
+    dynamic_reason_override: Optional[str] = None  # /reasoning-dynamic session mode ("auto"/"manual")
     service_tier_override: Any = _UNSET_TIER  # /fast: "priority" or None; _UNSET_TIER = absent
     last_resolved_model: str = ""  # last successfully-resolved non-empty model
     queued_events: list[Any] = field(default_factory=list)  # /queue overflow FIFO (head in adapter)

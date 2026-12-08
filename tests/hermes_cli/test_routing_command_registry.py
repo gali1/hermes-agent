@@ -1,23 +1,39 @@
-"""The routing command must be discoverable and reachable under both spellings.
+"""The routing command must be discoverable and reachable under its canonical name.
 
 Telegram's command menu accepts only ``[a-z0-9_]``, so the menu registers ``model_routing``
-while users type ``/model-routing``. Both must resolve to the same command, and ``/model``
-must keep resolving to itself.
+(sanitized from ``model-routing``) while users type ``/model-routing``. The registry normalizes
+``_`` to ``-`` before lookup, so both spellings reach one command WITHOUT a declared alias —
+the earlier redundant ``aliases=("model_routing",)`` is gone, and this file pins that.
 """
 
 from __future__ import annotations
 
-from hermes_cli.commands import resolve_command
+from hermes_cli.commands import COMMAND_REGISTRY, resolve_command
 from hermes_cli.commands_platforms import telegram_bot_commands
 
 import cli  # imported here, before any fixture rewires HERMES_HOME (hermes_bootstrap reads the install root)
 
 
-def test_both_spellings_resolve_to_the_routing_command():
-    for typed in ("model-routing", "model_routing", "MODEL-ROUTING"):
-        cmd = resolve_command(typed)
-        assert cmd is not None, typed
-        assert cmd.name == "model-routing"
+def test_the_canonical_spelling_resolves_to_the_routing_command():
+    cmd = resolve_command("model-routing")
+    assert cmd is not None
+    assert cmd.name == "model-routing"
+    assert cmd.description
+
+
+def test_model_routing_is_no_longer_a_declared_alias():
+    """The alias was redundant: normalization already maps ``_`` onto ``-`` at lookup time."""
+    cmd = resolve_command("model-routing")
+    assert "model_routing" not in cmd.aliases
+    assert not [defn.name for defn in COMMAND_REGISTRY if "model_routing" in defn.aliases]
+
+
+def test_underscore_spelling_still_dispatches_through_name_normalization():
+    """Telegram can only send ``_``; folding it onto ``-`` must keep the command reachable."""
+    cmd = resolve_command("model_routing")
+    assert cmd is not None and cmd.name == "model-routing"
+    handler = cli.HermesCLI._slash_handler(cmd.name)
+    assert handler is not None and handler[0] == "_handle_model_routing_command"
 
 
 def test_model_is_unaffected():
@@ -49,17 +65,16 @@ def test_menu_description_is_not_empty():
 def test_every_command_available_on_the_cli_has_a_cli_handler():
     """No declaration alone satisfies this: a name must reach *something* that answers it.
 
-    The contract is checked on the canonical name because ``process_command`` resolves an alias
-    to its ``CommandDef.name`` before looking for a handler, so ``/q`` -> ``/queue`` is covered by
-    the ``queue`` row. Three documented exits are accepted, each naming where the name *is*
-    answered:
+    The contract is checked on the canonical name because ``process_command`` resolves the
+    typed name before looking for a handler, so aliases are covered by their canonical row.
+    Three documented exits are accepted, each naming where the name *is* answered:
 
     * ``gateway_cli_commands.REFUSED`` — a named refusal the CLI prints itself;
     * ``commands.RETIRED_COMMANDS`` — ``cli.py`` prints ``retired_command_notice`` for it
       (``/sessions`` -> ``/resume``, ``/codex-runtime`` -> ``/model --runtime``);
     * ``gateway_only`` — deliberately messaging-only, diverted with ``messaging_only_line``.
     """
-    from hermes_cli.commands import COMMAND_REGISTRY, retired_command_notice
+    from hermes_cli.commands import retired_command_notice
     from hermes_cli.gateway_cli_commands import REFUSED
 
     missing = []
