@@ -4,6 +4,20 @@ All notable changes to this project are documented here. Entries follow
 GitHub release-note style: feature, change, test, documentation and
 installation categories with a compare link per release.
 
+## 2026-12-08 — Busy input: steer by default, every correction labelled
+
+### Fixed
+
+- **An interruption could be read as a new task.** `redirect()` labelled only later
+  corrections; the first one was injected bare, so the model read it as the newest task and
+  abandoned the work in progress. The first correction is now prefixed with
+  `[Correction to the task already in progress] Apply this change and then CONTINUE the
+  original objective`, so a steer can never be taken for a new task.
+- **Default busy mode is `steer`.** `display.busy_input_mode` is `steer` (was `interrupt`),
+  and the framework fallback for non-TUI surfaces in `session_busy_mode()` changed from
+  `interrupt` to `steer`, so a profile without the key cannot reintroduce the
+  cancel-and-new-turn behaviour (the TUI keeps `queue`).
+
 ## 2026-12-07 — Runtime latency: incremental SSSM recovery, native accelerators, greeting fast path
 
 ### Fixed

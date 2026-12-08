@@ -31,11 +31,12 @@ def session_busy_mode(runner, live):
         return value
     from gateway.session_policy import policy_for_source
     policy = policy_for_source(runner, live.source)
-    # Main's TUI defaulted to ``queue`` (``ui-tui/src/app/useConfigSync.ts`` TUI_BUSY_DEFAULT): in a
-    # full-screen composer the next prompt is authored while the agent streams, and an unintended
-    # interrupt loses work. Only an explicit ``display.busy_input_mode`` overrides it; every other
-    # surface keeps the framework default ``interrupt``.
-    fallback = 'queue' if policy is not None and getattr(policy, 'source', None) == 'tui' else 'interrupt'
+    # Only an explicit ``display.busy_input_mode`` overrides it; every other surface keeps
+    # the framework default. That default is ``steer``: an interrupting message is delivered
+    # into the running turn as a labelled correction, so the task continues. It used to be
+    # ``interrupt``, which cancelled the model request and turned the correction into a new
+    # user turn — the agent then abandoned the work in progress (observed in the field).
+    fallback = 'queue' if policy is not None and getattr(policy, 'source', None) == 'tui' else 'steer'
     if policy is None:
         return runner._effective_busy_input_mode(live.source)
     value = (policy.config().get('display') or {}).get('busy_input_mode') or fallback
