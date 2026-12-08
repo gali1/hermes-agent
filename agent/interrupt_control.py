@@ -366,8 +366,17 @@ class InterruptControlMixin:
             existing = _ic_slot(self, "_pending_redirect_lock", "_pending_redirect")
             if self._interrupt_requested and not existing:
                 return False
+            # A correction must never arrive bare: unlabelled, the model reads the newest
+            # user message as a NEW task and abandons the work in progress (observed on
+            # a live instance: a capability grant in a steer permanently dropped the mission).
+            first = (
+                "[Correction to the task already in progress] Apply this change and then CONTINUE "
+                "the original objective. This message is not a new task, and it is not a completion: "
+                "finish the work that was underway.\n"
+                f"{cleaned}"
+            )
             self._pending_redirect = (
-                f"{existing}\n\n[Additional user correction]\n{cleaned}" if existing else cleaned
+                f"{existing}\n\n[Additional user correction]\n{cleaned}" if existing else first
             )
             self._interrupt_requested = True
             self._interrupt_message = None

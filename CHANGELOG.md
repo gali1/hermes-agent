@@ -4,6 +4,23 @@ All notable changes to this project are documented here. Entries follow
 GitHub release-note style: feature, change, test, documentation and
 installation categories with a compare link per release.
 
+## 2026-12-08 — A correction is never a new task
+
+Messaging an agent while it works cancelled the model request and delivered the text as a
+brand-new user turn on every surface except the TUI. A capability grant ("you may use WSL")
+therefore displaced the mission in progress: a live instance abandoned a DVD-to-Plex audit at
+iteration 5 of 150 and reported the helper file it had just written as completion.
+
+### 🔧 Changed
+
+- **Default busy-input mode is `steer`** (`gateway/session_setting_commands.py`): a message that
+  arrives mid-turn is delivered into the running turn instead of cancelling it. `queue` stays the
+  TUI default, and an explicit `display.busy_input_mode` still wins.
+- **Every correction is labelled** (`agent/interrupt_control.py`): the first redirect used to be
+  injected bare, and only later ones carried `[Additional user correction]`. The first now states
+  that it is a correction to the task already in progress and must be followed by continuing that
+  task, so the newest user message cannot be read as a new task or as a completion signal.
+
 ## 2026-11-29 — Execution integrity guard, memory provenance, and `hermes integrity`
 
 Consequential tool calls are now screened at the tool boundary by a deterministic,
