@@ -4,6 +4,35 @@ All notable changes to this project are documented here. Entries follow
 GitHub release-note style: feature, change, test, documentation and
 installation categories with a compare link per release.
 
+## 2026-12-08 — Dynamic reasoning
+
+Reasoning effort was a single fixed level chosen by the user and applied to every turn. It can now
+be decided per turn — by the model itself and by the shape of the request — and switched mid-
+conversation, without touching a provider's wire format by hand.
+
+### ✨ Added
+
+- **`agent.reasoning_dynamic` = `auto` | `manual`** (default `manual`). `manual` returns the
+  configured reasoning config unchanged, so existing behaviour is byte-identical. The mirror key
+  `model_routing.dynamic_reason` accepts `true`/`false` or `auto`/`manual`, so the setting is
+  reachable from model routing as well; `agent.reasoning_dynamic_clamp` caps the ceiling.
+- **`/reasoning-dynamic [enable|disable|status] [--global]`** — `enable` is Automatic, `disable`
+  returns to Manual. Registered once and dispatched in the CLI and the gateway, so messaging
+  platforms get it with `/reasoning`.
+- **`hermes --reasoning-dynamic enable|disable|status`** applies and persists before the session
+  is built, then continues; the value is read back from the live session, not just the config file.
+- **`set_reasoning_effort`** — an agent-callable tool exposed only while `auto` is active, so the
+  model can raise or lower its own effort mid-conversation. It is bounded by the route's supported
+  efforts and the user's clamp; a request above the clamp is capped and says so.
+- Per-turn seeding from cheap signals: a short confirmation steps down, a previous tool error or a
+  long multi-step request steps up — always inside `route_supported_efforts()` and `clamp_effort()`.
+
+### 🔧 Changed
+
+- The redundant `model_routing` alias is gone from the `/model-routing` command definition. Command
+  lookup already folds `_` onto `-`, so `/model_routing` still resolves while the registry carries
+  one name.
+
 ## 2026-12-08 — Busy input: steer by default, every correction labelled
 
 ### Fixed

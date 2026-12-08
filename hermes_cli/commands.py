@@ -194,17 +194,16 @@ COMMAND_REGISTRY: list[CommandDef] = [
                args_hint="[model|reset] [--provider name] [--reasoning level] [--global|--session] [--refresh] | --runtime [auto|codex_app_server]",
                folded_hints=(("model-runtime", "--runtime [auto|codex_app_server]"),),
                busy_policy="reject", busy_handler="model", desktop="hidden"),
-    # Registered under both spellings: Telegram's menu accepts only [a-z0-9_] so it shows
-    # ``model_routing``, while users type ``/model-routing``. Hyphens are NOT folded by
-    # ``get_command``, so both spellings must resolve to this one CommandDef — and
-    # ``_command_handler_table`` maps ``-`` -> ``_``, so both reach one handler on the gateway.
-    # The CLI satisfies the same contract differently: it resolves an alias to this def's
-    # ``name`` first and then dispatches ``model-routing`` through ``HermesCLI._SLASH_DISPATCH``
-    # (``tests/hermes_cli/test_routing_command_registry.py`` pins that a declared command has a
-    # handler, so the spelling cannot drift ahead of the surface again).
+    # One definition, both spellings: ``_COMMAND_LOOKUP`` keys through
+    # ``normalize_command_name`` (``_`` spelled ``-``), so Telegram's menu name
+    # ``model_routing`` and a typed ``/model_routing`` resolve here without a declared
+    # alias. ``_command_handler_table`` maps ``-`` -> ``_``, so both reach one handler on
+    # the gateway. The CLI resolves the name first and then dispatches ``model-routing``
+    # through ``HermesCLI._SLASH_DISPATCH`` (``tests/hermes_cli/test_routing_command_registry.py``
+    # pins that a declared command has a handler, so the spelling cannot drift ahead of the
+    # surface again).
     CommandDef("model-routing", "Inspect, enable, disable or configure smart model routing",
                "Configuration",
-               aliases=("model_routing",),
                args_hint=("[status|on [confirm]|off|enable|disable|"
                           "configure [strategy|threshold|models|cost|switch|preferred-only|"
                           "reliability|exclude] ...]"),
@@ -245,6 +244,10 @@ COMMAND_REGISTRY: list[CommandDef] = [
     CommandDef("reasoning", "Manage reasoning effort and display", "Configuration",
                args_hint="[level|show|hide|full|clamp] [--global]",
                subcommands=("none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra", "show", "hide", "on", "off", "full", "clamp", "--global")),
+    CommandDef("reasoning-dynamic", "Enable or disable dynamic reasoning", "Configuration",
+               args_hint="[enable|disable] [--global]",
+               subcommands=("enable", "disable", "status", "--global"),
+               desktop="advanced"),
     CommandDef("fast", "Fast mode — OpenAI Priority Processing / Anthropic Fast Mode (normal/fast/auto/cold/ultrafast)", "Configuration",
                args_hint="[normal|fast|auto|cold|ultrafast|status] [--global]",
                subcommands=("normal", "fast", "auto", "cold", "ultrafast", "ultra", "status", "on", "off", "--global"),

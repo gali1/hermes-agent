@@ -1692,6 +1692,16 @@ def _run_conversation_turn(
     agent._last_compression_attempt_in_place = None
     begin_fast_mode_turn(agent, conversation_history)
 
+    # Dynamic reasoning (agent.reasoning_dynamic: auto): seed this turn's effort from cheap
+    # signals — a bare "ok" lowers it, a long multi-step request or the previous turn's tool
+    # error raises it — bounded by the route and the user's clamp. Manual mode is a no-op.
+    try:
+        from agent.reasoning_dynamic import apply_turn_effort
+
+        apply_turn_effort(agent, user_message, conversation_history)
+    except Exception:  # health: allow BLE001 -- effort seeding must never break a turn
+        logger.debug("dynamic reasoning seed failed", exc_info=True)
+
     # Adopt ~/.hermes/.env credential/base-url edits made since the last turn — a
     # Settings save updates .env, not this worker's client (#67821). No-op if unchanged.
     try:

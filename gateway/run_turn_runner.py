@@ -565,6 +565,10 @@ class TurnRunner(GatewayTurnProgressMixin, GatewaySessionAgentMixin):
         from gateway.session_usage import idle_usage_publisher  # kept past the turn: keep-alives fire between turns
         agent.prompt_cache_callback = idle_usage_publisher(self._approval_owner, agent) if local_viewer_turn(self) else None
         agent.reasoning_config, agent.service_tier = reasoning_config, turn_route.get("service_tier")
+        # /reasoning-dynamic: a session override rides the cached agent; None falls back to config.
+        _dyn_state = runner._peek_session_state(ctx.session_key) if hasattr(runner, "_peek_session_state") else None
+        agent.reasoning_dynamic = getattr(getattr(_dyn_state, "conversation", None),
+                                          "dynamic_reason_override", None)
         _load_daybreak = getattr(runner, "_load_daybreak", None)  # absent on minimal test runners
         agent.daybreak = callable(_load_daybreak) and _load_daybreak(ctx.source) is True
         _surface = getattr(runner, "_daybreak_surface", None)  # read by Daybreak delegation routes

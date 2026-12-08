@@ -351,6 +351,10 @@ _RAW_INLINE_TOOL_EXECUTORS: dict[str, InlineToolExecutor] = {
         ("accent", "accent"), ("mode", "mode"), ("layout", "layout"), ("picker", "picker"),
     ),
     "setup_beat": _setup_beat,
+    "set_reasoning_effort": _tool(
+        "tools.reasoning_dynamic_tool", "set_reasoning_effort",
+        ("effort", "effort", ""), ("reason", "reason", ""), agent=lambda agent, ctx: agent,
+    ),
     "manage_connections": _manage_connections,
     "manage_catalog": _manage_catalog,
     "setup_mcp": _setup_mcp_shim,

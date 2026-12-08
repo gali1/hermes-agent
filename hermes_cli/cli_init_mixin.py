@@ -399,6 +399,11 @@ class CLIInitMixin:
                 self._explicit_reasoning = str(reasoning).strip()
         self.service_tier = _parse_service_tier_config(CLI_CONFIG["agent"].get("service_tier", ""))
 
+        # ``agent.reasoning_dynamic``: "auto" enables per-task effort seeding and the
+        # ``set_reasoning_effort`` tool; "manual" (default) is today's fixed level.
+        from agent.reasoning_dynamic import resolve_dynamic_mode
+        self.reasoning_dynamic = resolve_dynamic_mode(CLI_CONFIG)
+
         pr = CLI_CONFIG.get("provider_routing", {}) or {}
         self._provider_sort = pr.get("sort")
         self._providers_only = pr.get("only")

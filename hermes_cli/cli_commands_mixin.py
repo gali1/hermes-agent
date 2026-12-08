@@ -1929,6 +1929,35 @@ class CLICommandsMixin(CLICommandsSessionToolsMixin, CLIHandoffMixin):
         _cp(_accent_line(_t("reasoning.effort_set", effort=effort_display_label(arg, *_route),
                             scope=_scope_outcome(explicit_global, saved))))
 
+    def _handle_reasoning_dynamic_command(self, cmd: str):
+        """Handle /reasoning-dynamic [enable|disable|status] [--global] — auto lets the model seed
+        and change its own effort per task; manual is the fixed-level behaviour. Session-scoped by
+        default; ``--global`` persists ``agent.reasoning_dynamic`` to config.yaml."""
+        from agent.reasoning_dynamic import CONFIG_KEY, normalize_dynamic_mode, resolve_dynamic_mode
+        from cli import CLI_CONFIG
+        raw = _command_arg(cmd, lower=True)
+        arg, explicit_global = _split_scope_flags(raw)
+        current = normalize_dynamic_mode(getattr(self, "reasoning_dynamic", None)) or resolve_dynamic_mode(CLI_CONFIG)
+        usage = _dim_line(_t("reasoning_dynamic.usage"))
+        if not arg or arg == "status":
+            return _cp(_accent_line(_t("reasoning_dynamic.status", mode=current)),
+                       _dim_line(_t(f"reasoning_dynamic.note_{current}")), usage)
+        mode = normalize_dynamic_mode(arg)
+        if mode is None:
+            return _cp(_dim_line(_t("shared.unknown_argument", arg=arg)), usage)
+        self.reasoning_dynamic = mode
+        saved = explicit_global and _save(CONFIG_KEY, mode)
+        if saved:
+            if not isinstance(CLI_CONFIG.get("agent"), dict):
+                CLI_CONFIG["agent"] = {}
+            CLI_CONFIG["agent"]["reasoning_dynamic"] = mode
+        # The per-turn seeder reads this attribute off the live agent, so no rebuild is needed.
+        if getattr(self, "agent", None) is not None:
+            self.agent.reasoning_dynamic = mode
+        _cp(_accent_line(_t("reasoning_dynamic.set", mode=mode,
+                            scope=_scope_outcome(explicit_global, saved))),
+            _dim_line(_t(f"reasoning_dynamic.note_{mode}")))
+
     def _handle_busy_command(self, cmd: str):
         """Handle /busy [status|queue|steer|interrupt] — what Enter does while Hermes is working."""
         arg = _command_arg(cmd, lower=True)

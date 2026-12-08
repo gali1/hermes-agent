@@ -1495,6 +1495,7 @@ def cmd_chat(args):
         from hermes_cli.gateway_chat_startup import launch_gateway_chat
         sys.exit(launch_gateway_chat(args))
     _apply_safe_mode(args)
+    _apply_reasoning_dynamic_flag(args)
     _apply_user_config_bypass(args)
     _guard_noninteractive_user_config(args)
     use_tui = _resolve_use_tui(args)
@@ -3718,6 +3719,50 @@ def _apply_safe_mode(args) -> None:
     os.environ["HERMES_IGNORE_RULES"] = "1"
 
 
+def _apply_reasoning_dynamic_flag(args) -> None:
+    """Apply ``--reasoning-dynamic enable|disable|status`` NOW, then let the launch continue.
+
+    The value is persisted to ``agent.reasoning_dynamic`` (canonical, see
+    agent/reasoning_dynamic.py) before the session is built, so this run's agent resolves it —
+    the failure this repo hit before was a flag that was parsed and then ignored by the launch.
+    ``status`` only prints. A config-bypass launch (--safe-mode / --ignore-user-config) has no
+    user config to write, so the flag reports that instead of pretending to have saved.
+    """
+    raw = getattr(args, "reasoning_dynamic", None)
+    if not raw or getattr(args, "_reasoning_dynamic_applied", False):
+        return
+    args._reasoning_dynamic_applied = True
+    from agent.reasoning_dynamic import CONFIG_KEY, normalize_dynamic_mode, resolve_dynamic_mode
+
+    arg = str(raw).strip().lower()
+    bypass = bool(getattr(args, "safe_mode", False) or getattr(args, "ignore_user_config", False))
+    if arg in {"status", "?"}:
+        try:
+            from hermes_cli.config import load_config_readonly
+            mode = resolve_dynamic_mode(load_config_readonly())
+        except Exception:  # health: allow BLE001 -- a status print must not break the launch
+            mode = "manual"
+        print(f"Dynamic reasoning: {mode}")
+        return
+    mode = normalize_dynamic_mode(arg)
+    if mode is None:  # argparse choices make this unreachable; never guess a value anyway
+        print(f"Ignoring --reasoning-dynamic {raw!r}: use enable, disable or status.", file=sys.stderr)
+        return
+    if bypass:
+        print(f"Dynamic reasoning: {mode} (session only — user config is bypassed)", file=sys.stderr)
+        return
+    try:
+        from hermes_constants import get_hermes_home, mkdir_under_hermes_home
+        from hermes_cli.config_backend import write_config_key
+
+        config_path = get_hermes_home() / "config.yaml"
+        mkdir_under_hermes_home(config_path.parent)
+        write_config_key(config_path, CONFIG_KEY, mode)
+        print(f"Dynamic reasoning: {mode} (saved to {config_path})")
+    except Exception as exc:  # health: allow BLE001 -- a failed save must not kill the launch
+        print(f"Could not save {CONFIG_KEY}={mode!r}: {exc}", file=sys.stderr)
+
+
 def _apply_user_config_bypass(args) -> None:
     """Apply the explicit config bypass before any startup config reads."""
     if getattr(args, "ignore_user_config", False):
@@ -4322,6 +4367,10 @@ def main():
     # (hooks list, cron list, gateway status, ...) pay no discovery cost and
     # trigger no consent prompts for hooks the user is still inspecting.
     _prepare_agent_startup(args)
+
+    # --reasoning-dynamic enable|disable|status lands in config before any session is built
+    # (including -z/--oneshot, which bypasses cmd_chat) — the value is never silently dropped.
+    _apply_reasoning_dynamic_flag(args)
 
     if getattr(args, "oneshot", None):
         _run_oneshot_from_args(args)
