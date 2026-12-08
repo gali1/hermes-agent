@@ -45,7 +45,7 @@ _CONFIRMATIONS = frozenset({
     "ok go", "okay go", "sounds good", "perfect", "great", "thanks", "thank you", "sure thing",
 })
 _MULTISTEP_CUES = re.compile(
-    r"\b(then|after that|afterwards|finally|first|second|third|next step|step \d+|lastly)\b", re.I)
+    r"\b(then|after that|afterwards|finally|first|second|third|next step|step \d+|lastly)\b", re.IGNORECASE)
 _LIST_LINE = re.compile(r"(?m)^\s*(?:\d+[.)]|[-*])\s+\S")
 
 
@@ -119,7 +119,7 @@ def last_tool_error(messages: Any) -> bool:
         try:
             payload = json.loads(text)
         except ValueError:
-            return bool(re.match(r"\s*(error|exception|traceback)\b", text, re.I)) or '"error"' in text[:400]
+            return bool(re.match(r"\s*(error|exception|traceback)\b", text, re.IGNORECASE)) or '"error"' in text[:400]
         if not isinstance(payload, dict):
             return False
         return bool(payload.get("error") or payload.get("is_error") or payload.get("success") is False)
