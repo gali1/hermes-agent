@@ -11,6 +11,33 @@ titles that are stored in full (up to `MAX_TITLE_LENGTH` = 100). Doubled to 52 a
 header and rule widths widened to match. No other surface changed: the status-bar badge, the TUI
 picker and `sessions show` keep their existing limits.
 
+## 2026-12-08 — Background review interval
+
+The automatic post-turn memory/skill review can now run on a schedule instead of after every
+turn: `post_turn` (today's behaviour), `interval` (every N completed turns) or `session_end`.
+
+### ✨ Added
+
+- **`auxiliary.background_review.trigger`** = `post_turn` | `interval` | `session_end` (default
+  `interval`), **`interval`** (5–30, default 10) and **`min_turns`** (1..interval, default 5).
+  `enabled` stays the master switch: `false` means no trigger mode runs.
+- A review is due only on a **completed turn** — one user request and the response that answers
+  it, however many tool calls it made. Tool results, shell commands and intermediate messages
+  never advance the counter.
+- `interval` mode reviews only the turns since the last **successful** review: the checkpoint
+  advances on success, and a failed or preempted review leaves it where it was so the next
+  attempt covers the missed turns. The reviewer is told earlier turns were already reviewed, so
+  it does not duplicate memory or skill writes.
+- `hermes config set` refuses invalid values before writing, leaving the config untouched:
+  `interval` outside 5–30, an unknown `trigger`, or `min_turns` above `interval`. An invalid
+  `trigger` already in a config file falls back to `interval` at load time with a warning.
+
+### 🧪 Test
+
+- `tests/agent/test_background_review_interval.py`: per-trigger spawn counts, a 20-tool-call turn
+  counting as exactly one turn, checkpoint retention after a failed review, `enabled: false`, and
+  the load-time fallback for an unknown trigger.
+
 ## 2026-12-08 — Dynamic reasoning
 
 Reasoning effort was a single fixed level chosen by the user and applied to every turn. It can now

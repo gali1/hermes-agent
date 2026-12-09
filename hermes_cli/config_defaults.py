@@ -836,7 +836,15 @@ DEFAULT_CONFIG = {
         # conversation's reasoning config verbatim so its request bytes keep the parent's warm
         # prompt-cache prefix (#30532). Set provider/model below to route the review to another model
         # if you want a different effort level; a one-time warning says so when the key is set.
-        "background_review": {"enabled": True, **_aux(120)},
+        # trigger: when the automatic review runs. "post_turn" = after every completed turn
+        # (interval/min_turns ignored); "interval" = once `interval` completed turns accumulated
+        # since the last SUCCESSFUL review (`min_turns` is the floor of new turns a review needs,
+        # default 5, never above interval); "session_end" = once, when the session ends.
+        # `interval` is 5..30. A "turn" is one completed user request -> one assistant response:
+        # tool calls, shell commands and intermediate tool messages never count.
+        "background_review": {
+            "enabled": True, "trigger": "interval", "interval": 10, "min_turns": 5, **_aux(120),
+        },
         # No reasoning_effort on MoA blocks by design — configured PER SLOT in the preset
         # (moa.presets.<name>.reference_models[].reasoning_effort / aggregator.reasoning_effort).
         "moa_reference": _aux(900, reasoning_effort=False),

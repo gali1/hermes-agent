@@ -83,20 +83,33 @@ def _run_finalize(agent: AIAgent) -> None:
 
 
 
-def test_finalize_turn_skips_review_when_flag_set() -> None:
+def _install_post_turn_policy(monkeypatch, tmp_path) -> None:
+    """Run this finalizer test on the ``post_turn`` schedule: its subject is the
+    ``skip_background_review`` flag, not the (now default) ``interval`` cadence."""
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    monkeypatch.setattr(
+        "hermes_cli.config.load_config_readonly",
+        lambda: {"auxiliary": {"background_review": {
+            "enabled": True, "trigger": "post_turn", "interval": 10, "min_turns": 5}}},
+    )
+
+
+def test_finalize_turn_skips_review_when_flag_set(monkeypatch, tmp_path) -> None:
     """finalize_turn must NOT call _spawn_background_review when skip_background_review=True.
 
     Exercises the actual finalizer call path (not a duplicated guard expression)
     so it catches divergence between the production guard and the test.
     """
+    _install_post_turn_policy(monkeypatch, tmp_path)
     agent = _make_agent(skip_background_review=True)
     _stub_agent_for_finalize(agent)
     _run_finalize(agent)
     agent._spawn_background_review.assert_not_called()
 
 
-def test_finalize_turn_fires_review_when_flag_unset() -> None:
+def test_finalize_turn_fires_review_when_flag_unset(monkeypatch, tmp_path) -> None:
     """Counterpart: with the flag off, finalize_turn DOES call _spawn_background_review."""
+    _install_post_turn_policy(monkeypatch, tmp_path)
     agent = _make_agent(skip_background_review=False)
     _stub_agent_for_finalize(agent)
     _run_finalize(agent)

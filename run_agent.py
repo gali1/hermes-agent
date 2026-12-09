@@ -982,6 +982,16 @@ class AIAgent(
         """Release every resource this agent holds (idempotent); each phase is guarded so one failure never
         blocks the rest."""
         session_messages = getattr(self, "_session_messages", None)
+        # trigger: session_end — the automatic review for the whole session is spawned HERE, the
+        # point where this agent hands its transcript over and ends its own session row (before
+        # the memory provider and clients are torn down). A no-op for every other trigger mode,
+        # for delegated children and for review/refine forks (_end_session_on_close False), so a
+        # fork or a delegate never ends its parent's schedule.
+        from agent.background_review import maybe_spawn_session_end_review
+        _quietly(
+            maybe_spawn_session_end_review, self,
+            session_messages if isinstance(session_messages, list) else None,
+        )
         _quietly(self.shutdown_memory_provider, session_messages if isinstance(session_messages, list) else None)
         from agent.prompt_cache_lifecycle import cancel_prompt_cache_warming
         _quietly(cancel_prompt_cache_warming, self, "agent_close")
