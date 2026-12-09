@@ -3070,6 +3070,47 @@ def _looks_structured_value(value: str) -> bool:
     return False
 
 
+_BACKGROUND_REVIEW_KEY = "auxiliary.background_review."
+
+
+def _background_review_interval_on_disk(user_config: dict[str, Any]) -> int:
+    """The effective ``interval`` on disk (or the default) for the ``min_turns`` guard."""
+    from agent.background_review import REVIEW_DEFAULT_INTERVAL, REVIEW_MAX_INTERVAL, REVIEW_MIN_INTERVAL
+
+    value = _get_nested(user_config, "auxiliary.background_review.interval")
+    if isinstance(value, int) and not isinstance(value, bool) and REVIEW_MIN_INTERVAL <= value <= REVIEW_MAX_INTERVAL:
+        return value
+    return REVIEW_DEFAULT_INTERVAL
+
+
+def _validate_background_review_setting(key: str, value: Any, user_config: dict[str, Any]) -> None:
+    """Refuse an invalid ``auxiliary.background_review.{trigger,interval,min_turns}`` BEFORE
+    anything is written, so a rejected value leaves the config untouched. The runtime applies the
+    same limits (``agent.background_review.load_review_policy``); this is only the write-time gate.
+    """
+    if not key.startswith(_BACKGROUND_REVIEW_KEY):
+        return
+    field = key[len(_BACKGROUND_REVIEW_KEY):]
+    if field == "trigger":
+        if value not in ("post_turn", "interval", "session_end"):
+            _exit_invalid(
+                "Error: auxiliary.background_review.trigger must be one of: post_turn, interval, session_end.")
+        return
+    if field == "interval":
+        if isinstance(value, bool) or not isinstance(value, int) or not 5 <= value <= 30:
+            _exit_invalid(
+                "Error: auxiliary.background_review.interval must be an integer between 5 and 30.")
+        return
+    if field == "min_turns":
+        interval = _background_review_interval_on_disk(user_config)
+        if isinstance(value, bool) or not isinstance(value, int) or value < 1:
+            _exit_invalid(
+                f"Error: auxiliary.background_review.min_turns must be an integer between 1 and {interval}.")
+        if value > interval:
+            _exit_invalid(
+                f"Error: auxiliary.background_review.min_turns must not exceed interval ({interval}).")
+
+
 def _coerce_config_set_value(key: str, value: str) -> Any:
     """Auto-coerce a ``hermes config set`` string to bool/None/int/float/list/dict.
     String-typed settings (per ``DEFAULT_CONFIG``) are preserved verbatim so enum members such as
@@ -3347,6 +3388,7 @@ def set_config_value(key: str, value: str, force: bool = False):
     config_path = get_config_path()
     user_config = require_readable_config_before_write(config_path)
     value = _coerce_config_set_value(key, value)
+    _validate_background_review_setting(key, value, user_config)
     # A scalar ``model`` shorthand must become a dict before writing sub-keys, or _set_nested
     # replaces it with an empty dict and the model id is lost.
     _model_val = user_config.get("model")

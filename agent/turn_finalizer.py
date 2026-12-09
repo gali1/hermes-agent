@@ -635,6 +635,10 @@ def _mirror_turn_to_memory(
     # user's task. Suppressed by skip_background_review (e.g. cron): the fork costs
     # ~30K tokens / event with no human-in-the-loop benefit. Best-effort; the review
     # clones the snapshot structurally so its sanitizers can't reach the live transcript.
+    # This is also the SINGLE turn-counting point: one finalised user request -> one assistant
+    # response is one turn, however many tool calls it made, and
+    # schedule_turn_review() decides from auxiliary.background_review.trigger whether this
+    # turn is the one that spawns the review (post_turn / interval / session_end).
     if (
         final_response
         and not interrupted
@@ -642,9 +646,10 @@ def _mirror_turn_to_memory(
         and (review_memory or review_skills)
     ):
         with suppress(Exception):
-            agent._spawn_background_review(
-                messages_snapshot=list(messages), review_memory=review_memory,
-                review_skills=review_skills,
+            from agent.background_review import schedule_turn_review
+
+            schedule_turn_review(
+                agent, list(messages), review_memory=review_memory, review_skills=review_skills,
             )
 
 
