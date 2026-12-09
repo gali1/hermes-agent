@@ -53,6 +53,7 @@ from tools.terminal_tool_backends import (
     _REQUIREMENT_CHECKERS, _VERCEL_SANDBOX_DEFAULT_CWD, _check_plugin_requirements,
     _record_unavailable_reason, terminal_backend_unavailable_reason,
 )
+from tools.terminal_command_log import audit_enabled, exit_code_from_result, record_command
 # display_hermes_home imported lazily at call site (stale-module safety during hermes update)
 from tools.tool_backend_helpers import coerce_modal_mode, managed_nous_tools_enabled
 
@@ -1701,6 +1702,8 @@ def terminal_tool(
                 # caller could not have meant for a foreground call, and the two are exclusive anyway.
                 background, notify_on_complete, watch_patterns = True, True, None
             if background:
+                # Background submissions record their own audit row (spawn_background_process),
+                # which also covers direct callers of that helper.
                 result = spawn_background_process(
                     command=command, env=env, env_type=env_type, effective_task_id=effective_task_id,
                     task_id=task_id, session_key=session_key, cwd_key=cwd_key, workdir=workdir, cwd=cwd,
@@ -1712,16 +1715,38 @@ def terminal_tool(
                     heartbeat_seconds=heartbeat,
                     persist_on_release=persist_on_release,
                     auto_backgrounded=auto_bg is not None and plan.promoted_from_foreground_timeout is None,
+                    session_id=session_id,
                 )
                 if plan.promoted_from_foreground_timeout is not None:
                     result = _with_promoted_note(result, plan.promoted_from_foreground_timeout)
                 return _metered(None if _host_local else plan, result)
-            return _metered(None if _host_local else plan, _run_foreground(
+            # `command_log` audit row (default disabled): stored once the command finishes so
+            # exit_code/duration_ms are real. Reached only after every guard/approval check
+            # passed; best-effort, so a broken sink can never fail the tool call.
+            _audit_cwd = plan.cwd
+            if audit_enabled():
+                with _quiet("command_log cwd resolution failed"):
+                    _audit_cwd = _resolve_command_cwd(
+                        workdir=workdir, default_cwd=plan.cwd, session_key=cwd_key,
+                        env_type=env_type,
+                        mounted_host=getattr(env, "host_cwd", None) or getattr(plan, "host_cwd", None),
+                        env=env,
+                    )
+            _audit_started = time.monotonic()
+            _fg_result = _run_foreground(
                 command, env, plan,
                 task_id=task_id, session_id=session_id, session_key=session_key, cwd_key=cwd_key,
                 workdir=workdir, approval_note=verdict.note, clear_interrupt=verdict.approved_run,
                 metered=not _host_local,
-            ))
+            )
+            if audit_enabled():
+                with _quiet("command_log insert failed"):
+                    record_command(
+                        command, cwd=_audit_cwd, env_type=env_type, session_key=session_key,
+                        session_id=session_id, exit_code=exit_code_from_result(_fg_result),
+                        duration_ms=int((time.monotonic() - _audit_started) * 1000),
+                    )
+            return _metered(None if _host_local else plan, _fg_result)
     except _Rejected as r:
         return r.result_json
     except EnvironmentConnectionError as e:

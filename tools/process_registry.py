@@ -173,6 +173,9 @@ class ProcessSession:
     # Session-db id of the spawning conversation; lets the gateway drop completions whose
     # session was closed at a user boundary (/new) instead of injecting into the NEW one.
     parent_session_id: str = ""
+    # `command_log` audit row for this spawn (0 = logging off/unavailable); the completion
+    # path fills in exit_code/duration_ms once the process ends.
+    command_log_id: int = 0
     notify_on_complete: bool = False            # Queue agent notification on exit
     completion_output_chars: int = 0            # Output chars the completion carries; 0 = COMPLETION_OUTPUT_CHARS
     watch_patterns: list[str] = field(default_factory=list)
@@ -1162,6 +1165,19 @@ class ProcessRegistry(ProcessTerminationMixin, ProcessCheckpointMixin, ProcessOu
     def _publish_finished(self, session: ProcessSession, was_running: bool) -> None:
         self._release_finished_handles(session)
         self._write_checkpoint()
+        if was_running and session.command_log_id:
+            # `command_log` audit row: fill in exit_code/duration_ms now that the process ended.
+            # Best-effort — a locked state.db must never delay or fail completion publishing.
+            try:
+                from tools.terminal_command_log import finish_command
+
+                finish_command(
+                    session.command_log_id,
+                    exit_code=session.exit_code,
+                    duration_ms=int(max(0.0, session.exited_at - session.started_at) * 1000),
+                )
+            except Exception:
+                logger.debug("command_log completion update failed", exc_info=True)
         if was_running and session.notify_on_complete:
             notification = {
                 "type": "completion",

@@ -387,6 +387,18 @@ DEFAULT_CONFIG = {
         "persistent_shell": True,
     },
 
+    # Opt-in audit trail for commands run by the terminal tool (tools/terminal_command_log.py).
+    # Default OFF: nothing is recorded until `hermes config set command_log.enabled true`.
+    # Rows go to a dedicated `command_log` table in the profile's state.db (JOIN sessions for
+    # source/started_at); `path` is only the fallback used when that DB is unwritable.
+    # redact masks secret VALUES (API_KEY=, TOKEN=, SECRET=, PASSWORD=, --password, --token,
+    # Bearer ...) in the STORED text only; the executed command is never rewritten.
+    "command_log": {
+        "enabled": False,
+        "path": "~/.hermes/logs/commands.log",
+        "redact": True,
+    },
+
     "web": {
         "backend": "",           # shared fallback — applies to both search and extract
         "search_backend": "",    # per-capability override for web_search (e.g. "searxng")
