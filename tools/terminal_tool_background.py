@@ -160,11 +160,15 @@ def spawn_background_process(
     persist_on_release: bool = False,
     mounted_host: Optional[str] = None,
     auto_backgrounded: bool = False,
+    session_id: Optional[str] = None,
 ) -> str:
     """Spawn *command* as a tracked background process and return the JSON result.
 
     ``auto_backgrounded`` marks a trailing-`&` conversion: the result carries the conversion note
     and skips the silent-background hint, whose "re-launch" advice would start a second copy.
+
+    ``session_id`` is the calling conversation's ``sessions.id``; it is recorded on the
+    ``command_log`` audit row (when that log is enabled) so the row can JOIN ``sessions``.
 
     Never inline-polls ``is_interrupted()``: the spawn detaches and returns
     exit_code 0 immediately, so the stale-interrupt kill cannot occur here.
@@ -186,6 +190,18 @@ def spawn_background_process(
             effective_pty=effective_pty, persist_on_release=persist_on_release,
             allow_cwd_fallback=not workdir,  # a named workdir is refused, never swapped for a parent
         )
+        # `command_log` audit row (default disabled): inserted now so the submission is on record
+        # even if the process never reports back; the registry fills in exit_code/duration when it
+        # finishes (ProcessSession.command_log_id). Best-effort — never fails the spawn.
+        from tools.terminal_command_log import record_command
+
+        try:
+            proc_session.command_log_id = record_command(
+                command, cwd=effective_cwd, env_type=env_type, session_key=session_key,
+                session_id=session_id or proc_session.parent_session_id or None,
+            ) or 0
+        except Exception:  # record_command already swallows; belt and braces
+            logger.debug("command_log insert failed (background)", exc_info=True)
         result_data = {"output": "Background process started", "session_id": proc_session.id,
                        "pid": proc_session.pid, "exit_code": 0, "error": None}
         if persist_on_release:
