@@ -326,6 +326,288 @@ def load_background_review_settings() -> tuple[bool, dict[str, Any]]:
         return True, {}
 
 
+# --- Review scheduling: auxiliary.background_review.{trigger,interval,min_turns} ---------------
+REVIEW_TRIGGERS = ("post_turn", "interval", "session_end")
+REVIEW_DEFAULT_TRIGGER = "interval"
+REVIEW_DEFAULT_INTERVAL = 10
+REVIEW_DEFAULT_MIN_TURNS = 5
+REVIEW_MIN_INTERVAL, REVIEW_MAX_INTERVAL = 5, 30
+
+# Appended to the review prompt when the snapshot starts at the checkpoint: earlier turns were
+# reviewed already, and re-saving them duplicates memory entries and skill rules.
+_REVIEW_INCREMENTAL_NOTE = (
+    "\n\nOnly the turns since the previous review are included above; earlier turns of this "
+    "session were already reviewed. Do not duplicate what that review already saved — capture "
+    "only new instructions, corrections, repeated mistakes, working approaches or information "
+    "that is not already in memory or the skill library."
+)
+
+
+@dataclass(frozen=True)
+class ReviewPolicy:
+    """When the automatic review runs, resolved from ``auxiliary.background_review``.
+
+    ``post_turn`` reviews after every completed turn (``interval``/``min_turns`` ignored — today's
+    behaviour). ``interval`` reviews once ``interval`` completed turns accumulated since the last
+    successful review (``min_turns`` is the floor of new turns a review needs). ``session_end``
+    reviews once, when the session ends (``interval`` ignored). One TURN is one completed user
+    request and the assistant response that answers it; tool calls, shell commands and
+    intermediate tool messages never count as turns.
+    """
+
+    enabled: bool
+    trigger: str
+    interval: int
+    min_turns: int
+
+
+def _policy_int(task: dict[str, Any], key: str, default: int, low: int, high: int) -> int:
+    """One integer setting, clamped into ``low..high`` with a warning (default when unusable)."""
+    raw = task.get(key)
+    value: Optional[int]
+    try:
+        value = None if isinstance(raw, bool) else int(raw)  # type: ignore[arg-type]
+    except (TypeError, ValueError):
+        value = None
+    if value is None:
+        if raw not in (None, ""):
+            logger.warning("auxiliary.background_review.%s %r is not an integer — using %d", key, raw, default)
+        return default
+    if not low <= value <= high:
+        clamped = min(max(value, low), high)
+        logger.warning(
+            "auxiliary.background_review.%s %d is outside %d..%d — using %d", key, value, low, high, clamped)
+        return clamped
+    return value
+
+
+def load_review_policy(task_cfg: Optional[dict[str, Any]] = None) -> ReviewPolicy:
+    """Resolve ``auxiliary.background_review`` into a :class:`ReviewPolicy`.
+
+    An unknown ``trigger`` already in the config file is INVALID, not silently accepted: it falls
+    back to the default ``interval`` and logs a warning (``hermes config set`` refuses it at write
+    time, but a hand-edited or older file must not slip through). Out-of-range ``interval`` /
+    ``min_turns`` are clamped with a warning, and ``min_turns`` never exceeds ``interval``.
+    """
+    from utils import is_truthy_value
+
+    task = _background_review_task_config(task_cfg)
+    raw_trigger = task.get("trigger")
+    trigger = raw_trigger.strip().lower() if isinstance(raw_trigger, str) else ""
+    if trigger not in REVIEW_TRIGGERS:
+        logger.warning(
+            "auxiliary.background_review.trigger %r is not one of: %s — falling back to %r",
+            raw_trigger, ", ".join(REVIEW_TRIGGERS), REVIEW_DEFAULT_TRIGGER)
+        trigger = REVIEW_DEFAULT_TRIGGER
+    interval = _policy_int(task, "interval", REVIEW_DEFAULT_INTERVAL, REVIEW_MIN_INTERVAL, REVIEW_MAX_INTERVAL)
+    min_turns = _policy_int(task, "min_turns", REVIEW_DEFAULT_MIN_TURNS, 1, interval)
+    return ReviewPolicy(
+        enabled=is_truthy_value(task.get("enabled"), default=True),
+        trigger=trigger, interval=interval, min_turns=min_turns,
+    )
+
+
+# --- Per-session review checkpoint ------------------------------------------------------------
+# Persistence: the gateway's ``gateway/session_state.py`` container is process-local and only
+# reachable from the GatewayRunner, and the session store exposes no per-session key/value API for
+# auxiliary feature state — so the checkpoint is one small JSON file under the session's own state
+# directory (``<hermes home>/state/background_review/<session id>.json``), keyed by session id.
+# It survives agent eviction/resume, needs no schema, and is written atomically.
+_REVIEW_STATE_LOCK = threading.Lock()
+_REVIEW_STATE_DIRNAME = "background_review"
+
+
+@dataclass
+class _ReviewCheckpoint:
+    """Completed turns since the last SUCCESSFUL review, and the transcript index it reached."""
+
+    turns_since_review: int = 0
+    message_index: int = 0
+
+
+def _review_state_path(agent: Any) -> Optional[Any]:
+    """``<hermes home>/state/background_review/<session id>.json`` for ``agent``'s session."""
+    session_id = str(getattr(agent, "session_id", "") or "").strip()
+    if not session_id:
+        return None
+    try:
+        from pathlib import Path
+
+        from hermes_constants import get_hermes_home
+        safe = "".join(ch if ch.isalnum() or ch in "-_." else "_" for ch in session_id)[-120:]
+        return Path(get_hermes_home()) / "state" / _REVIEW_STATE_DIRNAME / f"{safe}.json"
+    except Exception:
+        return None
+
+
+def _load_review_checkpoint(agent: Any) -> _ReviewCheckpoint:
+    """The agent's cached checkpoint, hydrated once from its session's state file."""
+    cached = getattr(agent, "_background_review_checkpoint", None)
+    if isinstance(cached, _ReviewCheckpoint):
+        return cached
+    checkpoint = _ReviewCheckpoint()
+    path = _review_state_path(agent)
+    if path is not None:
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+            if isinstance(data, dict):
+                checkpoint = _ReviewCheckpoint(
+                    turns_since_review=max(0, int(data.get("turns_since_review") or 0)),
+                    message_index=max(0, int(data.get("message_index") or 0)),
+                )
+        except FileNotFoundError:
+            pass
+        except Exception:
+            logger.debug("Background review checkpoint unreadable (%s)", path, exc_info=True)
+    agent._background_review_checkpoint = checkpoint
+    return checkpoint
+
+
+def _store_review_checkpoint(agent: Any, checkpoint: _ReviewCheckpoint) -> None:
+    """Cache the checkpoint on the agent and mirror it to the session's state file (best-effort)."""
+    agent._background_review_checkpoint = checkpoint
+    path = _review_state_path(agent)
+    if path is None:
+        return
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = path.with_name(path.name + ".tmp")
+        tmp.write_text(json.dumps({
+            "turns_since_review": checkpoint.turns_since_review,
+            "message_index": checkpoint.message_index,
+        }), encoding="utf-8")
+        os.replace(tmp, path)
+    except Exception:
+        logger.debug("Background review checkpoint write failed (%s)", path, exc_info=True)
+
+
+def note_completed_turn(agent: Any) -> int:
+    """Count ONE completed user turn for this session and return the new count.
+
+    This is the single increment point, called from the turn finalizer: one user request plus the
+    assistant response that answers it, however many tool calls and intermediate tool messages the
+    turn used. Never call it per tool result, per assistant message or per history entry.
+    """
+    with _REVIEW_STATE_LOCK:
+        previous = _load_review_checkpoint(agent)
+        checkpoint = _ReviewCheckpoint(previous.turns_since_review + 1, previous.message_index)
+        _store_review_checkpoint(agent, checkpoint)
+        return checkpoint.turns_since_review
+
+
+def review_due_now(agent: Any, policy: Optional[ReviewPolicy] = None) -> bool:
+    """Whether this completed turn should spawn a review under ``policy.trigger``.
+
+    ``post_turn`` is always due; ``interval`` once the completed-turn count reaches ``interval``
+    and at least ``min_turns`` new turns accumulated; ``session_end`` is never due here — it is
+    spawned by :func:`maybe_spawn_session_end_review` when the session ends.
+    """
+    policy = policy or load_review_policy()
+    if not policy.enabled:
+        return False
+    if policy.trigger == "post_turn":
+        return True
+    if policy.trigger != "interval":
+        return False
+    turns = _load_review_checkpoint(agent).turns_since_review
+    return turns >= max(policy.interval, policy.min_turns)
+
+
+def review_messages_since_checkpoint(agent: Any, messages: list[dict]) -> tuple[list[dict], bool]:
+    """``(snapshot, incremental)``: the transcript from the last successful review onward.
+
+    ``incremental`` is True when earlier turns were already reviewed (the reviewer is told so, so
+    it does not duplicate their memory/skill writes). Falls back to the whole transcript when there
+    is no checkpoint, when the checkpoint no longer lines up with this transcript (compaction
+    rewrote it), or when nothing accumulated since it.
+    """
+    msgs = list(messages or [])
+    start = _load_review_checkpoint(agent).message_index
+    if start <= 0 or start >= len(msgs):
+        return msgs, False
+    # Open on a user message: a snapshot must never begin mid tool sequence.
+    while start > 0 and not (isinstance(msgs[start], dict) and msgs[start].get("role") == "user"):
+        start -= 1
+    if start <= 0:
+        return msgs, False
+    return msgs[start:], True
+
+
+def note_review_success(agent: Any, message_index: Optional[int] = None) -> None:
+    """Advance the checkpoint after a SUCCESSFUL review: this resets the turn counter.
+
+    A failed review (exception, API error, timeout) never calls this, so the next attempt still
+    covers the turns it missed.
+    """
+    with _REVIEW_STATE_LOCK:
+        previous = _load_review_checkpoint(agent)
+        index = previous.message_index if message_index is None else max(0, int(message_index))
+        _store_review_checkpoint(agent, _ReviewCheckpoint(0, index))
+
+
+def schedule_turn_review(
+    agent: Any, messages: list[dict], *, review_memory: bool, review_skills: bool,
+) -> bool:
+    """Count this completed turn and spawn the automatic review when the policy says so.
+
+    Called once per finalised turn from ``agent.turn_finalizer._mirror_turn_to_memory`` — the
+    single natural increment point, because the finalizer runs once per completed user request no
+    matter how many tool calls the turn made. Returns True when a review was spawned.
+    """
+    policy = load_review_policy()
+    note_completed_turn(agent)  # exactly once per completed turn — never per tool call/message
+    if not review_due_now(agent, policy):
+        return False
+    if policy.trigger == "post_turn":
+        # Today's behaviour: replay the whole transcript (warm prompt cache).
+        snapshot, incremental = list(messages), False
+    else:
+        snapshot, incremental = review_messages_since_checkpoint(agent, messages)
+    # Read synchronously by ``spawn_background_review_thread`` at spawn time, so a later turn can
+    # never rewrite them under a running review.
+    agent._background_review_incremental = incremental
+    agent._background_review_checkpoint_end = len(messages)
+    try:
+        agent._spawn_background_review(
+            messages_snapshot=snapshot, review_memory=review_memory, review_skills=review_skills)
+    finally:
+        agent._background_review_incremental = False
+        agent._background_review_checkpoint_end = None
+    return True
+
+
+def maybe_spawn_session_end_review(agent: Any, messages: Optional[list[dict]] = None) -> bool:
+    """``trigger: session_end`` — spawn one review as the session ends.
+
+    Called from ``AIAgent.close()`` before the memory provider is shut down: the point where an
+    agent hands its transcript over and ends its own session row. Never fires for a delegated
+    child or for a review/refine fork (``_end_session_on_close`` False), and never for the other
+    trigger modes. Returns True when a review was spawned.
+    """
+    if getattr(agent, "_delegate_depth", 0) > 0 or getattr(agent, "_end_session_on_close", True) is False:
+        return False
+    policy = load_review_policy()
+    if not policy.enabled or policy.trigger != "session_end":
+        return False
+    transcript = list(messages or getattr(agent, "_session_messages", None) or [])
+    if not transcript:
+        return False
+    review_memory = bool(getattr(agent, "_memory_enabled", False) or getattr(agent, "_user_profile_enabled", False))
+    review_skills = "skill_manage" in (getattr(agent, "valid_tool_names", None) or set())
+    if not (review_memory or review_skills):
+        return False
+    snapshot, incremental = review_messages_since_checkpoint(agent, transcript)
+    agent._background_review_incremental = incremental
+    agent._background_review_checkpoint_end = len(transcript)
+    try:
+        agent._spawn_background_review(
+            messages_snapshot=snapshot, review_memory=review_memory, review_skills=review_skills)
+    finally:
+        agent._background_review_incremental = False
+        agent._background_review_checkpoint_end = None
+    return True
+
+
 def _resolve_review_runtime(agent: Any, task_cfg: Optional[dict[str, Any]] = None) -> dict[str, Any]:
     """Resolve provider/model/credentials for the review fork. Default (auto / unset / same as
     parent): the parent's live runtime with ``routed=False`` (codex_app_server -> codex_responses
@@ -1358,12 +1640,14 @@ def _publish_review_summary(agent: Any, actions: list[str]) -> None:
 def _run_review_in_thread(
     agent: Any, messages_snapshot: list[dict], prompt: str,
     task_cfg: Optional[dict[str, Any]] = None, review_run: Optional[_BackgroundReviewRun] = None,
-    review_memory: bool = False, explicit: bool = False,
+    review_memory: bool = False, explicit: bool = False, checkpoint_index: Optional[int] = None,
 ) -> None:
     """Daemon-thread worker: build the fork, run the prompt, surface the action summary via
     ``agent._safe_print`` / ``background_review_callback``. ``review_run`` (from
     :func:`prepare_background_review_run`) cancelled before the first provider call aborts
-    without entering ``run_conversation()``.
+    without entering ``run_conversation()``. ``checkpoint_index`` (an automatic scheduled review
+    only) is where the session's review checkpoint advances once the provider phase SUCCEEDED; a
+    failed or cancelled review leaves it untouched so the next attempt covers the missed turns.
 
     See #84423.
     """
@@ -1402,6 +1686,13 @@ def _run_review_in_thread(
         from tools.skills_tool import bind_turn_secret_capture
         with thread_scoped_silence(), bind_turn_secret_capture(_bg_review_skip_secret):
             _run_review_fork(agent, messages_snapshot, prompt, task_cfg, review_run, st, review_memory, explicit)
+        # The provider phase returned without raising and was not preempted: this review
+        # SUCCEEDED, so the turns it covered are done. The ``except`` path below never reaches
+        # this, so a failed review leaves the checkpoint where it was and the next one retries
+        # the missed turns.
+        if checkpoint_index is not None and not (
+                review_run is not None and review_run.cancel_requested.is_set()):
+            note_review_success(agent, checkpoint_index)
         # A buggy/legacy tool response shape must NOT take down the whole review (the outer
         # except would discard every action the fork DID complete), so coerce to an empty list.
         try:
@@ -1479,11 +1770,20 @@ def spawn_background_review_thread(
             f"{prompt}\n\nThe user explicitly requested this review with the following "
             f"focus — prioritize it over the general instructions above:\n{focus}"
         )
+    # Automatic scheduled reviews set these synchronously right before the spawn
+    # (:func:`schedule_turn_review` / :func:`maybe_spawn_session_end_review`): the snapshot starts
+    # at the last successful review's checkpoint, and the checkpoint advances only on success.
+    # /refine and other explicit reviews never touch the schedule.
+    incremental = bool(getattr(agent, "_background_review_incremental", False)) and not explicit
+    checkpoint_index = None if explicit or focus else getattr(agent, "_background_review_checkpoint_end", None)
+    if incremental:
+        prompt += _REVIEW_INCREMENTAL_NOTE
 
     def _target() -> None:  # resolves _run_review_in_thread at call time (tests patch it)
+        scheduled = {"checkpoint_index": checkpoint_index} if checkpoint_index is not None else {}
         _run_review_in_thread(
             agent, messages_snapshot, prompt, task_cfg=task_cfg, review_run=review_run,
-            review_memory=review_memory, explicit=explicit)
+            review_memory=review_memory, explicit=explicit, **scheduled)
 
     return _target, prompt
 
@@ -1492,8 +1792,16 @@ __all__ = [
     "_COMBINED_REVIEW_PROMPT",
     "_MEMORY_REVIEW_PROMPT",
     "_SKILL_REVIEW_PROMPT",
+    "ReviewPolicy",
     "build_memory_write_metadata",
     "load_background_review_settings",
+    "load_review_policy",
+    "maybe_spawn_session_end_review",
+    "note_completed_turn",
+    "note_review_success",
+    "review_due_now",
+    "review_messages_since_checkpoint",
+    "schedule_turn_review",
     "spawn_background_review_thread",
     "summarize_background_review_actions",
 ]
