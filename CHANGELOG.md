@@ -4,6 +4,13 @@ All notable changes to this project are documented here. Entries follow
 GitHub release-note style: feature, change, test, documentation and
 installation categories with a compare link per release.
 
+## 2026-12-08 — Wider titles in `hermes sessions list`
+
+The title column was cut at 26 characters (with a workspace) and 30 (without), which truncated
+titles that are stored in full (up to `MAX_TITLE_LENGTH` = 100). Doubled to 52 and 60, with the
+header and rule widths widened to match. No other surface changed: the status-bar badge, the TUI
+picker and `sessions show` keep their existing limits.
+
 ## 2026-12-08 — Dynamic reasoning
 
 Reasoning effort was a single fixed level chosen by the user and applied to every turn. It can now
