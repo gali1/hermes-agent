@@ -35,10 +35,17 @@ def home(tmp_path, monkeypatch):
 
 
 def _write_config(home, command_log: dict) -> None:
-    import yaml
-
-    body = "command_log:\n" + textwrap.indent(yaml.safe_dump(command_log, sort_keys=False), "  ")
-    (home / "config.yaml").write_text(body, encoding="utf-8")
+    # Written by hand, not through PyYAML: the repo does not guarantee yaml is
+    # installed (Bender's venv has no 'yaml' module) and the values here are only
+    # booleans and plain strings, so a dependency would buy nothing.
+    lines = ["command_log:"]
+    for key, value in command_log.items():
+        if isinstance(value, bool):
+            rendered = "true" if value else "false"
+        else:
+            rendered = str(value)
+        lines.append(f"  {key}: {rendered}")
+    (home / "config.yaml").write_text("\n".join(lines) + "\n", encoding="utf-8")
 
 
 def _enable(home, **overrides):
