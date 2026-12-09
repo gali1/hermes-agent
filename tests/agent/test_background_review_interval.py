@@ -14,9 +14,9 @@ import os
 from pathlib import Path
 
 import pytest
-import yaml
 
-import agent.background_review as background_review
+import hermes_yaml as yaml
+from agent import background_review
 from agent.turn_finalizer import _mirror_turn_to_memory
 
 
@@ -158,7 +158,7 @@ def test_interval_reviews_only_turns_since_the_last_successful_review(monkeypatc
     background_review.note_review_success(agent, len(first))
     assert _checkpoint(agent).turns_since_review == 0
 
-    second = _turns(agent, 5, start=6)
+    _turns(agent, 5, start=6)
     assert len(agent.spawned) == 2
     snapshot = [m["content"] for m in agent.spawned[1]["messages"] if m["role"] == "user"]
     assert snapshot == [f"user request {i}" for i in range(6, 11)], "review must start at the checkpoint"
