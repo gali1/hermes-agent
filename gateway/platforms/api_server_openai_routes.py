@@ -1009,59 +1009,64 @@ class OpenAICompatRoutesMixin:
 
         async def _compute_completion():
             return await self._run_agent(**run_kwargs)
-        outcome, err = await self._run_idempotent(
+
+        async def _build_completion(result, usage):
+            """Chat Completions body for one turn (also the stored replay of a keyed job)."""
+            presentation_muted = result.get("_notification_presentation_suppressed") is True
+            final_response = _resolve_media_to_data_urls(result.get("final_response") or "")
+            completed, is_partial, is_failed, err_msg = _result_flags(result)
+            if err_msg:
+                err_msg = _redact_api_error_text(err_msg)
+            budget_exhausted = _budget_exhausted(result)
+            finish_reason = _finish_reason(completed, is_partial, is_failed, err_msg, budget_exhausted=budget_exhausted)
+            # Same #13437 identity contract as the SSE path: an explicit-header client is echoed
+            # the stable id it sent; a fingerprint-derived (header-less) turn keeps reporting the
+            # id the agent actually resolved, so headerless clients still learn where the turn went.
+            response_headers = {"X-Hermes-Session-Id": (provided_session_id or result.get("session_id", session_id))}
+            if gateway_session_key:
+                response_headers["X-Hermes-Session-Key"] = gateway_session_key
+            # Hard fail (no usable text AND a real failure) -> 502 OpenAI error envelope so SDK
+            # clients raise instead of rendering the failure string as message.content.
+            if not final_response and (is_failed or is_partial):
+                err_body = _openai_error(
+                    "" if presentation_muted else (err_msg or "Agent run did not produce a response."), err_type="server_error",
+                    code="agent_incomplete")
+                err_body["error"]["hermes"] = {
+                    "completed": completed, "partial": is_partial, "failed": is_failed}
+                response_headers["X-Hermes-Completed"] = "false"
+                response_headers["X-Hermes-Partial"] = "true" if is_partial else "false"
+                return web.json_response(err_body, status=502, headers=response_headers)
+            # Soft partial (some text, run incomplete): 200 + finish_reason="length"/Hermes extras.
+            response_data = {
+                "id": completion_id, "object": "chat.completion", "created": created,
+                "model": model_name,
+                "choices": [{"index": 0, "message": {"role": "assistant", "content": "" if presentation_muted else final_response},
+                             "finish_reason": finish_reason}],
+                "usage": _chat_usage_payload(usage)}
+            # Non-streaming twin of ``delta.reasoning_content`` (#99552).
+            reasoning_text = _turn_reasoning_text(history, user_message, result)
+            if reasoning_text and not presentation_muted:
+                response_data["choices"][0]["message"]["reasoning_content"] = reasoning_text
+            if is_partial or is_failed or not completed:
+                response_data["hermes"] = _hermes_extras(
+                    completed, is_partial, is_failed, "" if presentation_muted else err_msg, finish_reason,
+                    budget_exhausted=budget_exhausted)
+                response_headers["X-Hermes-Completed"] = "false"
+                response_headers["X-Hermes-Partial"] = "true" if is_partial else "false"
+                if err_msg and not presentation_muted:
+                    response_headers["X-Hermes-Error"] = _redact_api_error_text(err_msg, limit=200)
+            return web.json_response(response_data, headers=response_headers)
+
+        outcome, response = await self._run_idempotent(
             request, body, _compute_completion, log_label="chat completions",
             fingerprint_keys=["model", "provider", "model_options", "messages", "tools", "tool_choice", "stream",
                               "hermes_notification_category"],
-            route="chat_completions",
+            route="chat_completions", session_id=session_id, build_body=_build_completion,
         )
-        if err is not None:
-            return err
+        if response is not None:
+            return response
         result, usage = outcome
-        presentation_muted = result.get("_notification_presentation_suppressed") is True
-        final_response = _resolve_media_to_data_urls(result.get("final_response") or "")
-        completed, is_partial, is_failed, err_msg = _result_flags(result)
-        if err_msg:
-            err_msg = _redact_api_error_text(err_msg)
-        budget_exhausted = _budget_exhausted(result)
-        finish_reason = _finish_reason(completed, is_partial, is_failed, err_msg, budget_exhausted=budget_exhausted)
-        # Same #13437 identity contract as the SSE path: an explicit-header client is echoed
-        # the stable id it sent; a fingerprint-derived (header-less) turn keeps reporting the
-        # id the agent actually resolved, so headerless clients still learn where the turn went.
-        response_headers = {"X-Hermes-Session-Id": (provided_session_id or result.get("session_id", session_id))}
-        if gateway_session_key:
-            response_headers["X-Hermes-Session-Key"] = gateway_session_key
-        # Hard fail (no usable text AND a real failure) -> 502 OpenAI error envelope so SDK
-        # clients raise instead of rendering the failure string as message.content.
-        if not final_response and (is_failed or is_partial):
-            err_body = _openai_error(
-                "" if presentation_muted else (err_msg or "Agent run did not produce a response."), err_type="server_error",
-                code="agent_incomplete")
-            err_body["error"]["hermes"] = {
-                "completed": completed, "partial": is_partial, "failed": is_failed}
-            response_headers["X-Hermes-Completed"] = "false"
-            response_headers["X-Hermes-Partial"] = "true" if is_partial else "false"
-            return web.json_response(err_body, status=502, headers=response_headers)
-        # Soft partial (some text, run incomplete): 200 + finish_reason="length"/Hermes extras.
-        response_data = {
-            "id": completion_id, "object": "chat.completion", "created": created,
-            "model": model_name,
-            "choices": [{"index": 0, "message": {"role": "assistant", "content": "" if presentation_muted else final_response},
-                         "finish_reason": finish_reason}],
-            "usage": _chat_usage_payload(usage)}
-        # Non-streaming twin of ``delta.reasoning_content`` (#99552).
-        reasoning_text = _turn_reasoning_text(history, user_message, result)
-        if reasoning_text and not presentation_muted:
-            response_data["choices"][0]["message"]["reasoning_content"] = reasoning_text
-        if is_partial or is_failed or not completed:
-            response_data["hermes"] = _hermes_extras(
-                completed, is_partial, is_failed, "" if presentation_muted else err_msg, finish_reason,
-                budget_exhausted=budget_exhausted)
-            response_headers["X-Hermes-Completed"] = "false"
-            response_headers["X-Hermes-Partial"] = "true" if is_partial else "false"
-            if err_msg and not presentation_muted:
-                response_headers["X-Hermes-Error"] = _redact_api_error_text(err_msg, limit=200)
-        return web.json_response(response_data, headers=response_headers)
+        return await _build_completion(result, usage)
 
     def _chat_request_id(self, request: web.Request) -> Optional[str]:
         """Durable admission identity of a Chat Completions Idempotency-Key. It carries the
@@ -1106,9 +1111,17 @@ class OpenAICompatRoutesMixin:
 
     async def _run_idempotent(
         self, request: web.Request, body: dict[str, Any], compute, *,
-        log_label: str, fingerprint_keys: list[str], route: str) -> tuple:
-        """Run ``compute()`` once per (principal scope, logical route, Idempotency-Key) + body fingerprint
-        -> ``((result, usage), None)`` or ``(None, 500 response)``.
+        log_label: str, fingerprint_keys: list[str], route: str,
+        session_id: Optional[str] = None, build_body=None) -> tuple:
+        """Run ``compute()`` once per (principal scope, logical route, Idempotency-Key) + body
+        fingerprint -> ``((result, usage), None)``, ``(None, replay_response)`` or ``(None, error)``.
+
+        With *build_body* (both HTTP doors pass it) a keyed request is a durable job in
+        ``RunIdempotencyStore``: the key is reserved before the turn starts, the exact HTTP
+        response is stored when it settles, and a duplicate replays that response, reports
+        ``202`` with its queue position, or gets ``410 job_expired`` when the owner died —
+        never a second turn. Without a body builder the historical in-memory cache still
+        dedupes, so direct callers keep their shape.
 
         ``_idem_cache`` is process-global: under ``gateway.multiplex_profiles`` every profile's
         ``/p/<profile>/v1/...`` mirror shares it, so the key carries ``_run_idempotency_scope`` (the same
@@ -1117,9 +1130,21 @@ class OpenAICompatRoutesMixin:
         ``route`` is the logical endpoint (``/v1/...`` and its ``/p/<profile>/v1/...`` alias are the same
         route), folded into the key because the store keeps the fingerprint only as the slot's value.
         """
-        from gateway.platforms.api_server import _error_response, _idem_cache, _make_request_fingerprint
+        from gateway.platforms.api_server import (
+            _error_response, _idem_cache, _make_request_fingerprint, _openai_error)
+        from gateway.platforms import api_server_turn_jobs as jobs
         from persistence import AuthorityRefusal
-        idempotency_key = request.headers.get("Idempotency-Key")
+        idempotency_key = request.headers.get("Idempotency-Key", "")
+        if jobs.wants_async(request) and not idempotency_key:
+            # An accepted-async answer is only resolvable by polling the same key, so the
+            # preference without one would hand the caller a 202 it can never settle.
+            return None, _error_response(
+                "Prefer: respond-async requires an Idempotency-Key so the result can be polled.",
+                400, code="idempotency_key_required")
+        if idempotency_key and build_body is not None:
+            return await self._run_durable_job(
+                request, body, compute, build_body=build_body, log_label=log_label,
+                fingerprint_keys=fingerprint_keys, route=route, session_id=session_id)
         try:
             # Durable /v1/runs admissions own idempotency under session authority; the in-memory
             # cache only serves the pre-authority path.
@@ -1132,13 +1157,140 @@ class OpenAICompatRoutesMixin:
                 result, usage = await compute()
             return (result, usage), None
         except AuthorityRefusal as exc:
-            from gateway.platforms.api_server import _openai_error
             from gateway.platforms.api_server_authority_runs import store_error_response
             return None, store_error_response(_openai_error, exc)
         except Exception as e:
             logger.error("Error running agent for %s: %s", log_label, e, exc_info=True)
             message = "" if getattr(e, "_notification_presentation_suppressed", False) is True else f"Internal server error: {e}"
             return None, _error_response(message, 500, err_type="server_error")
+
+    async def _run_durable_job(
+        self, request: web.Request, body: dict[str, Any], compute, *,
+        build_body, log_label: str, fingerprint_keys: list[str], route: str,
+        session_id: Optional[str]) -> tuple:
+        """The keyed HTTP door: one durable job per (scope, route, key), never two turns."""
+        from gateway.platforms.api_server import _error_response, _openai_error
+        from gateway.platforms import api_server_turn_jobs as jobs
+        idempotency_key = request.headers.get("Idempotency-Key", "")
+        scope = self._run_idempotency_scope(request)
+        fingerprint = jobs.fingerprint(body, fingerprint_keys)
+        target_digest = jobs.target(request)
+
+        def _begin():
+            return jobs.begin(
+                self, scope=scope, route=route, idempotency_key=idempotency_key,
+                fingerprint=fingerprint, session_id=session_id, target_digest=target_digest)
+
+        def _safe_begin():
+            """A store failure must not fail a request that could still run the turn."""
+            try:
+                return _begin()
+            except Exception:
+                logger.warning("[api_server] idempotency store unavailable for keyed %s; "
+                               "running without a job record", route, exc_info=True)
+                return "disabled", "", {}, 0, 0
+
+        outcome, job_id, status, turns_ahead, _depth = _safe_begin()
+        if outcome == "conflict":
+            # Same key, different payload is NOT a retry of this key's request: the endpoints'
+            # long-standing contract runs it (under session authority the admission refuses its
+            # own key conflicts). The stale row is replaced so the latest payload's retries
+            # replay it, exactly as the pre-authority cache overwrote its slot.
+            jobs.forget(self, scope=scope, route=route, idempotency_key=idempotency_key,
+                        target_digest=target_digest)
+            outcome, job_id, status, turns_ahead, _depth = _safe_begin()
+            if outcome == "conflict":
+                return None, _error_response(
+                    "Idempotency-Key was already used with a different request payload",
+                    409, code="admission_conflict")
+        if outcome == "expired":
+            return None, jobs.expired_response(_openai_error, job_id, status)
+        if outcome == "disabled":
+            # No idempotency store on this adapter (bare test double): run, don't reserve.
+            return await self._compute_job(jobs, job_id=None, status={}, compute=compute,
+                                           log_label=log_label)
+        if outcome == "reused":
+            stored = status.get("status")
+            if stored in jobs.TERMINAL_STATUSES:
+                if status.get("body") is not None and status.get("http_status"):
+                    return None, jobs.replay_response(status)
+                return None, _error_response(
+                    "The earlier attempt with this Idempotency-Key settled without a stored result; "
+                    "resubmit with a new Idempotency-Key.",
+                    409, code="unknown_execution")
+            if jobs.async_requested(self, request, turns_ahead=jobs.turns_ahead(self, status, job_id)):
+                return None, jobs.accepted_response(self, job_id, status, replayed=True)
+            if jobs.waiter_if_any(self, job_id) is None:
+                # Its owner lives in another process: report the state instead of hanging.
+                return None, jobs.accepted_response(self, job_id, status, replayed=True)
+            try:
+                await jobs.wait_for_owner(self, job_id)
+            except jobs.JobAborted:
+                return None, _error_response(
+                    "The in-flight turn behind this Idempotency-Key ended without an answer; "
+                    "poll again with the same key.", 503, err_type="server_error",
+                    code="job_aborted", headers={"Retry-After": "1"})
+            settled = jobs.read(self, scope=scope, route=route, idempotency_key=idempotency_key,
+                                fingerprint=fingerprint, target_digest=target_digest)
+            if settled is not None and settled.get("body") is not None and settled.get("http_status"):
+                return None, jobs.replay_response(settled)
+            if settled is not None and settled.get("status") in jobs.TERMINAL_STATUSES:
+                return None, _error_response(
+                    "The earlier attempt with this Idempotency-Key settled without a stored result; "
+                    "resubmit with a new Idempotency-Key.", 409, code="unknown_execution")
+            return None, jobs.accepted_response(self, job_id, settled or status, replayed=True)
+        # outcome == "created": this request owns the only turn for the key.
+        if jobs.async_requested(self, request, turns_ahead=turns_ahead):
+            task = asyncio.create_task(jobs.run_detached(
+                self, job_id=job_id, scope=scope, route=route, idempotency_key=idempotency_key,
+                target_digest=target_digest, status=status, compute=compute,
+                build_body=build_body, log_label=log_label))
+            self._track_background_task(task)
+            return None, jobs.accepted_response(self, job_id, status, replayed=False)
+        jobs.attach_waiter(self, job_id)
+        try:
+            outcome, err = await self._compute_job(
+                jobs, job_id=job_id, status=status, compute=compute, log_label=log_label,
+                scope=scope, route=route, idempotency_key=idempotency_key,
+                target_digest=target_digest)
+            if err is not None:
+                # A refused admission released its key above, so this merge is a no-op there;
+                # a settled failure replays the same error instead of re-running the turn.
+                jobs.record_http_response(self, request, route, err)
+                return None, err
+            result, usage = outcome
+            response = await build_body(result, usage)
+            # Recorded BEFORE this request answers (and before the waiter is released), so a
+            # duplicate sees the settled body the moment it wakes instead of rebuilding it.
+            jobs.record_http_response(self, request, route, response)
+            return None, response
+        finally:
+            jobs.unregister(self, session_id, job_id)
+            jobs.resolve_waiter(self, job_id)
+
+    async def _compute_job(self, jobs, *, job_id, status, compute, log_label,
+                           scope=None, route=None, idempotency_key=None, target_digest="") -> tuple:
+        """Run the one admitted turn; failures settle the job so a retry never re-runs it."""
+        from gateway.platforms.api_server import _error_response, _openai_error
+        from gateway.platforms.api_server_authority_runs import store_error_response
+        from persistence import AuthorityRefusal
+        if job_id is not None:
+            jobs.mark_running(self, job_id, status)
+        try:
+            result, usage = await compute()
+        except AuthorityRefusal as exc:
+            if job_id is not None:
+                # A refused admission owns no turn: release the key for a legitimate retry.
+                jobs.forget(self, scope=scope, route=route, idempotency_key=idempotency_key,
+                            target_digest=target_digest)
+            return None, store_error_response(_openai_error, exc)
+        except Exception as e:
+            logger.error("Error running agent for %s: %s", log_label, e, exc_info=True)
+            if job_id is not None:
+                jobs.mark_failed(self, job_id, status, outcome="failed", error=str(e))
+            message = "" if getattr(e, "_notification_presentation_suppressed", False) is True else f"Internal server error: {e}"
+            return None, _error_response(message, 500, err_type="server_error")
+        return (result, usage), None
 
     async def _prepare_sse_response(
         self, request: web.Request, session_id: Optional[str], gateway_session_key: Optional[str],
@@ -1455,58 +1607,64 @@ class OpenAICompatRoutesMixin:
 
         async def _compute_response():
             return await run_agent(**run_kwargs)
-        outcome, err = await self._run_idempotent(
+
+        async def _build_response(result, usage):
+            """Responses body for one turn (also the stored replay of a keyed job)."""
+            final_response = _resolve_media_to_data_urls(result.get("final_response", ""))
+            if not final_response:
+                final_response = _redact_api_error_text(result.get("error", "(No response generated)"))
+            full_history = self._build_response_conversation_history(
+                conversation_history, user_message, result, final_response,
+                tool_output_max_chars=self._history_tool_output_max_chars)
+            # _run_agent's effective session id carries compression rotations; storing it keeps
+            # previous_response_id chaining off the pre-rotation session (else compression re-fires).
+            _result_sid = result.get("session_id") if isinstance(result, dict) else None
+            _effective_session_id = (
+                _result_sid if isinstance(_result_sid, str) and _result_sid else session_id)
+            # Output items = current turn only (AIAgent returns a full transcript; mocked paths
+            # only the current-turn suffix).
+            output_start_index = self._response_messages_turn_start_index(
+                conversation_history, user_message, result)
+            response_data = {
+                "id": response_id, "object": "response", "status": _response_status(result),
+                "created_at": created_at, "model": response_model,
+                "output": self._extract_output_items(result, start_index=output_start_index,
+                    **({'response_id': response_id} if durable_key else {})),
+                "usage": _responses_usage_payload(usage)}
+            response_store = self._current_response_store()  # at use time: the store can be swapped mid-turn
+            if durable_key:
+                response_data['output'] = await response_store.off_loop(
+                    response_store.order_output, durable_key[0], response_data['output'])
+            if response_data['status'] == 'failed':
+                response_data['error'] = {'code': 'agent_error', 'message': _redact_api_error_text(
+                    result.get('error') or 'The admitted turn failed.')}
+            snapshot = (response_id, {"response": response_data, "conversation_history": full_history,
+                        "instructions": instructions, "session_id": _effective_session_id}) if store else None
+            response_headers = {"X-Hermes-Session-Id": _effective_session_id}
+            if gateway_session_key:
+                response_headers["X-Hermes-Session-Key"] = gateway_session_key
+            replay_record = (durable_key[0], {'fingerprint': durable_key[1], 'response': response_data,
+                             'headers': response_headers}) if durable_key is not None else None
+            if snapshot is not None or replay_record is not None:
+                # Awaited before answering, so the returned id (and its replay record) read back at once.
+                await response_store.off_loop(_store_nonstream_response, response_store, snapshot, replay_record,
+                                              conversation, bool(context.get('terminal_replay')))
+            return web.json_response(response_data, headers=response_headers)
+
+        outcome, response = await self._run_idempotent(
             request, body, _compute_response, log_label="responses",
             fingerprint_keys=list(_responses_fingerprint_keys(body)), route="responses",
+            session_id=session_id, build_body=_build_response,
         )
-        if err is not None:
-            return err
+        if response is not None:
+            return response
         if durable_key is not None:
             response_store = self._current_response_store()
             replay = await response_store.off_loop(response_store.get, durable_key[0])
             if _settled(replay):
                 return web.json_response(replay['response'], headers=replay.get('headers') or {})
         result, usage = outcome
-        final_response = _resolve_media_to_data_urls(result.get("final_response", ""))
-        if not final_response:
-            final_response = _redact_api_error_text(result.get("error", "(No response generated)"))
-        full_history = self._build_response_conversation_history(
-            conversation_history, user_message, result, final_response,
-            tool_output_max_chars=self._history_tool_output_max_chars)
-        # _run_agent's effective session id carries compression rotations; storing it keeps
-        # previous_response_id chaining off the pre-rotation session (else compression re-fires).
-        _result_sid = result.get("session_id") if isinstance(result, dict) else None
-        _effective_session_id = (
-            _result_sid if isinstance(_result_sid, str) and _result_sid else session_id)
-        # Output items = current turn only (AIAgent returns a full transcript; mocked paths
-        # only the current-turn suffix).
-        output_start_index = self._response_messages_turn_start_index(
-            conversation_history, user_message, result)
-        response_data = {
-            "id": response_id, "object": "response", "status": _response_status(result),
-            "created_at": created_at, "model": response_model,
-            "output": self._extract_output_items(result, start_index=output_start_index,
-                **({'response_id': response_id} if durable_key else {})),
-            "usage": _responses_usage_payload(usage)}
-        response_store = self._current_response_store()  # at use time: the store can be swapped mid-turn
-        if durable_key:
-            response_data['output'] = await response_store.off_loop(
-                response_store.order_output, durable_key[0], response_data['output'])
-        if response_data['status'] == 'failed':
-            response_data['error'] = {'code': 'agent_error', 'message': _redact_api_error_text(
-                result.get('error') or 'The admitted turn failed.')}
-        snapshot = (response_id, {"response": response_data, "conversation_history": full_history,
-                    "instructions": instructions, "session_id": _effective_session_id}) if store else None
-        response_headers = {"X-Hermes-Session-Id": _effective_session_id}
-        if gateway_session_key:
-            response_headers["X-Hermes-Session-Key"] = gateway_session_key
-        replay_record = (durable_key[0], {'fingerprint': durable_key[1], 'response': response_data,
-                         'headers': response_headers}) if durable_key is not None else None
-        if snapshot is not None or replay_record is not None:
-            # Awaited before answering, so the returned id (and its replay record) read back at once.
-            await response_store.off_loop(_store_nonstream_response, response_store, snapshot, replay_record,
-                                          conversation, bool(context.get('terminal_replay')))
-        return web.json_response(response_data, headers=response_headers)
+        return await _build_response(result, usage)
 
     async def _handle_get_response(self, request: web.Request) -> web.Response:
         """GET /v1/responses/{response_id} — retrieve a stored response."""
