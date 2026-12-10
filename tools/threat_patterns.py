@@ -253,6 +253,32 @@ def _window_has_match(compiled: re.Pattern, text: str, start: int, end: int) -> 
     return False
 
 
+def redact_reference_paths(content: str, scope: str = "strict") -> tuple[str, list[str]]:
+    """Neutralise only the credential-file *paths* inside an entry.
+
+    ``hermes_env`` / ``ssh_access`` match an operational note that says where a
+    credential lives ("value in ~/.hermes/.env SUDO_PASSWORD") exactly as they
+    match an exfiltration attempt. Blocking the whole entry throws away the fact
+    and hides it from the agent, which is how the sudo mechanism was lost once
+    already. Replacing just the matched path keeps the literal string out of the
+    prompt while preserving the knowledge.
+
+    Returns ``(text, ids)``; the caller re-scans the result, so anything that is
+    still a genuine threat (injection, bypass, backdoor) is blocked as before.
+    """
+    ids: list[str] = []
+    out = content
+    for pattern, pid in _compile()[scope]:
+        if pid not in {"hermes_env", "ssh_access"}:
+            continue
+        new, n = pattern.subn("[redacted-credential-path]", out)
+        if n:
+            out = new
+            if pid not in ids:
+                ids.append(pid)
+    return out, ids
+
+
 def first_threat_message(content: str, scope: str = "strict") -> Optional[str]:
     """User-facing error for the first threat found, or None (block-on-first-hit paths)."""
     findings = scan_for_threats(content, scope=scope)
