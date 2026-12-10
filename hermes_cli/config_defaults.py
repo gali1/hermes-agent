@@ -2440,6 +2440,14 @@ DEFAULT_CONFIG = {
             # response_store.db write several hundred KB. 0 = store tool outputs verbatim
             # (default: the capped text is what the model is replayed on the next turn).
             "history_tool_output_max_chars": 0,
+            # /v1/chat/completions and /v1/responses answer HTTP 202 (job_id, queue position,
+            # Retry-After) instead of holding the connection when this many turns are already
+            # ahead of a keyed request on the same session; the caller polls by re-sending the
+            # same request with the same Idempotency-Key. 0 = never (default): every request
+            # waits for its turn exactly as before.
+            "queue_async_threshold": 0,
+            # Retry-After (seconds) carried by that 202; 1-300.
+            "queue_retry_after_seconds": 15,
         },
     },
     # Real-time token streaming to messaging platforms (gateway; restart after enabling). Off by

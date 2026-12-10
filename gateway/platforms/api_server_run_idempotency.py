@@ -253,6 +253,28 @@ class RunIdempotencyStore:
                 (_encode_status(status), time.time(), run_id))
             self._conn.commit()
 
+    def merge_status_for_key(self, scope: str, key: str, patch: dict[str, Any]) -> bool:
+        """Merge *patch* into one key's stored status inside the store lock (never a blind
+        overwrite: the row keeps the job id, route and queue position its admission wrote).
+        False when the key has no row."""
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT status_json FROM run_idempotency WHERE scope=? AND idempotency_key=?",
+                (scope, key)).fetchone()
+            if row is None:
+                return False
+            try:
+                status = json.loads(row[0])
+            except Exception:
+                status = {}
+            status.update(patch)
+            self._conn.execute(
+                "UPDATE run_idempotency SET status_json=?, updated_at=? "
+                "WHERE scope=? AND idempotency_key=?",
+                (_encode_status(status), time.time(), scope, key))
+            self._conn.commit()
+        return True
+
     def forget(self, scope: str, key: str) -> None:
         """Release a reservation whose run was refused before it existed."""
         with self._lock:
