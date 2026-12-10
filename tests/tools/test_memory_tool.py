@@ -3,6 +3,7 @@
 import json
 import os
 import stat
+import sys
 import pytest
 from pathlib import Path
 
@@ -111,6 +112,7 @@ def store(tmp_path, monkeypatch):
 
 
 class TestMemoryFileLockPermissions:
+    @pytest.mark.skipif(sys.platform == "win32", reason="POSIX file modes are not enforced on Windows")
     def test_new_lock_file_is_owner_only_under_permissive_umask(self, tmp_path):
         memory_path = tmp_path / "MEMORY.md"
         previous_umask = os.umask(0o002)
@@ -123,6 +125,7 @@ class TestMemoryFileLockPermissions:
         lock_path = tmp_path / "MEMORY.md.lock"
         assert stat.S_IMODE(lock_path.stat().st_mode) == 0o600
 
+    @pytest.mark.skipif(sys.platform == "win32", reason="POSIX file modes are not enforced on Windows")
     def test_existing_loose_lock_file_is_tightened(self, tmp_path):
         memory_path = tmp_path / "MEMORY.md"
         lock_path = tmp_path / "MEMORY.md.lock"
