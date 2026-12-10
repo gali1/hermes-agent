@@ -225,14 +225,22 @@ class MemoryStore:
         Threat hits are replaced by a ``[BLOCKED: …]`` placeholder in the SNAPSHOT only;
         live lists keep the raw text so the user can see and remove poisoned entries
         (dropping them silently would hide the attack)."""
-        from tools.threat_patterns import scan_for_threats
+        from tools.threat_patterns import scan_for_threats, redact_reference_paths
         from tools.context import host_feature_enabled
         if not host_feature_enabled("builtin_memory"):
             return  # hosted: this profile's MEMORY.md/USER.md are never the agent's
 
         def _sanitize(entry, filename):
             # Strict scope, same as writes; empty / already-blocked entries pass through.
-            findings = scan_for_threats(entry, scope="strict") if entry and not entry.startswith("[BLOCKED:") else None
+            if not entry or entry.startswith("[BLOCKED:"):
+                return entry
+            # A credential *path* in an operational note is not an exfiltration attempt.
+            # Redact just the path so the fact survives; re-scan below still blocks real threats.
+            entry, redacted = redact_reference_paths(entry, scope="strict")
+            if redacted:
+                logger.info("Memory entry from %s: redacted %s path, fact preserved",
+                            filename, ", ".join(redacted))
+            findings = scan_for_threats(entry, scope="strict")
             if not findings:
                 return entry
             logger.warning("Memory entry from %s blocked at load time: %s", filename, ", ".join(findings))
