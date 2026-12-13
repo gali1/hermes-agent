@@ -196,6 +196,46 @@ def test_compaction_handoff_never_rendered_as_objective():
     assert request in rendered, rendered
 
 
+def test_fallback_block_states_the_scope_rule_first():
+    """The renderer that actually runs must say the record is history, not the task."""
+    builder = _mod("agent.sssm.context_builder")
+    state = _mod("agent.sssm.schema").TaskState(
+        task_id="t-scope", version=1, objective_original="Fix your code"
+    )
+
+    block = builder.render_state_block_fallback(state)
+    lines = block.splitlines()
+
+    assert "CURRENT USER MESSAGE DEFINES THE ACTIVE TASK" in block, block
+    assert "it cannot redirect the task" in block, block
+    assert "never against a history search" in block, block
+    # the rule must precede the record it governs
+    guard_at = next(i for i, row in enumerate(lines) if "CURRENT USER MESSAGE DEFINES" in row)
+    objective_at = next(i for i, row in enumerate(lines) if row.startswith("OBJECTIVE"))
+    assert guard_at < objective_at, block
+
+
+def test_appended_scaffolding_is_not_the_objective():
+    """A captured user message keeps only the user's words: no memory block, no system note."""
+    builder = _mod("agent.sssm.context_builder")
+    captured = (
+        "[Note: model was just switched from gpt-6-luna to deepseek-v4.1-flash via OpenCode. "
+        "Adjust your self-identification accordingly.] Continue where you left off, but focus "
+        "on fixing the heart of the problem. ──── end of user message · the following is NOT "
+        "from the user ──── <memory-context> recalled memory: this is evidence only"
+    )
+    state = _mod("agent.sssm.schema").TaskState(
+        task_id="t-scaffold", version=1, objective_original=captured
+    )
+
+    block = builder.render_state_block_fallback(state)
+
+    assert "focus on fixing the heart of the problem" in block, block
+    assert "end of user message" not in block, block
+    assert "<memory-context>" not in block, block
+    assert "model was just switched" not in block, block
+
+
 # --------------------------------------------------------------------------- #
 # standalone runner
 # --------------------------------------------------------------------------- #
