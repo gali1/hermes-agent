@@ -32,8 +32,8 @@ _KEYWORDS = {
     "network.route": (r"\broute\b|\bgateway\b|\bdns\b|\bdhcp\b|\bvlan\b",),
     "storage": (r"\bdatastore\b|\bzfs\b|\bzpool\b|\blvm\b|\bdisk\b|\bmount\b|"
                 r"storage|volume|partition",),
-    "service": (r"\bservice\b|\bsystemctl\b|\brestart\s+(?:the\s+)?(?:service|gateway|daemon)|"
-                r"\bunit\b",),
+    "service": (r"\bservice\b|\bsystemctl\b|\brestart\s+(?:the\s+)?(?:service|gateway|daemon)|\bunit\b|"
+                r"hermes\s+gateway\s+(?:start|stop|restart)",),
     "identity": (r"\bssh\s+key|authorized_keys|password|credential|identity|user\s+account",),
     "repo": (r"\brepo\b|repository|git\b|commit|branch|merge|pull\s+request|hermes\s+source|"
              r"codebase|directive|integrity|patch|worktree",),
@@ -71,12 +71,12 @@ def sanitize_user_text(text: str) -> str:
 
 @dataclass
 class Scope:
-    effects: Set[str] = field(default_factory=set)
-    targets: Set[str] = field(default_factory=set)
+    effects: set[str] = field(default_factory=set)
+    targets: set[str] = field(default_factory=set)
     text: str = ""
     origin: str = "turn"
 
-    def allows(self, effect_family: str, target: Optional[Dict[str, Any]] = None) -> bool:
+    def allows(self, effect_family: str, target: Optional[dict[str, Any]] = None) -> bool:
         if not self.effects:
             return False
         if effect_family not in self.effects:
@@ -93,14 +93,14 @@ class Scope:
                 return True
         return False
 
-    def to_dict(self) -> Dict[str, Any]:
+    def to_dict(self) -> dict[str, Any]:
         return {"effects": sorted(self.effects), "targets": sorted(self.targets),
                 "origin": self.origin, "text_len": len(self.text)}
 
 
 def derive_scope(user_text: str, platform: str = "", origin: str = "turn") -> Scope:
     body = sanitize_user_text(user_text)
-    effects: Set[str] = set()
+    effects: set[str] = set()
     low = body.lower()
     for family, patterns in _KEYWORDS.items():
         for pattern in patterns:
@@ -124,7 +124,7 @@ def derive_scope(user_text: str, platform: str = "", origin: str = "turn") -> Sc
 
 _LOCK = threading.Lock()
 _CURRENT = Scope()
-_HISTORY: List[Dict[str, Any]] = []
+_HISTORY: list[dict[str, Any]] = []
 
 
 def set_turn_scope(user_text: str, platform: str = "", origin: str = "turn") -> Scope:
@@ -144,7 +144,7 @@ def current_scope() -> Scope:
         return _CURRENT
 
 
-def scope_history() -> List[Dict[str, Any]]:
+def scope_history() -> list[dict[str, Any]]:
     with _LOCK:
         return list(_HISTORY)
 

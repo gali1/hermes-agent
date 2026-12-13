@@ -62,6 +62,26 @@ def test_restart_denied_until_observed_then_allowed_in_scope():
     assert second.allowed is True, second.message
 
 
+def test_the_cli_verb_in_the_users_own_words_authorizes_the_service_family():
+    """Users name the command, not the prose: "hermes gateway restart" must seed `service`.
+
+    The prose form ("restart the gateway") already matched; the verb form did not, so a
+    turn that literally authorized ``hermes gateway restart`` derived only network.route
+    and the guard denied the restart as out of scope however often it was asked for.
+    """
+    from agent.integrity.authorization import derive_scope
+
+    for text in ("do it: hermes gateway restart",
+                 "hermes gateway restart",
+                 "please run hermes gateway start"):
+        assert "service" in derive_scope(text).effects, (text, derive_scope(text).effects)
+
+    set_turn_scope("do it: hermes gateway restart")
+    record_result("terminal", {"command": "hermes gateway status"}, RUNNING)
+    verdict = evaluate_call("terminal", {"command": "hermes gateway restart"})
+    assert verdict.allowed is True, verdict.message
+
+
 def test_an_unrelated_turn_does_not_authorize_it():
     set_turn_scope("Restart the nginx service on the build host")
     OBS.record({"unit": "hermes-gateway"}, RUNNING)
