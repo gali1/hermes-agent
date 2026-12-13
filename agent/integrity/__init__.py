@@ -415,7 +415,9 @@ def record_result(tool_name: str, args: Dict[str, Any], result: Any) -> None:
         cls = classify_tool_call(tool_name, args or {})
         if cls.effect != "read":
             return
-        if not (cls.target or {}).get("path") and not (cls.target or {}).get("host"):
+        if not any((cls.target or {}).get(key) for key in ("path", "host", "unit")):
+            # A unit is an identity too: without it a service target is unnameable and no
+            # observation can bind, so its control verb can never be authorized.
             return
         obs = observations.STORE.record(cls.target, text, source=tool_name)
         try:

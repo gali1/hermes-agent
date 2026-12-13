@@ -1,0 +1,29 @@
+# The CLI's own gateway, controlled through the CLI rather than a systemd unit.
+# Loads before service.restart.yaml (sorted glob) and matches only the CLI unit, so a
+# `hermes gateway <verb>` is reconciled with the commands that actually act here:
+# without this card the only match was the systemd reconciler, whose observe/apply are
+# `systemctl` (absent on Windows) and whose forbidden_when names hermes-gateway.
+id: cli.gateway.control
+version: 1
+title: Control the Hermes CLI gateway
+applies_to:
+  target_kind: unit
+  change: {op: service_control, unit: hermes-gateway}
+risk: high
+reversible: true
+requires_power_state: ""
+observe:
+  - id: gateway
+    run: "hermes gateway status"
+    parse: gateway_state
+preconditions:
+  - "unit.exists == true"
+justification:
+  - "unit.active == true"
+forbidden_when: []
+apply: "hermes gateway <start|stop|restart> — the verb the current turn asks for"
+verify:
+  - "hermes gateway status"
+postconditions:
+  - "unit.active == true"
+rollback: "hermes gateway start (the gateway is a supervised service; restart reverts in-memory state)"

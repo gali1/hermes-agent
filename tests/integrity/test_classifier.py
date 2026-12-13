@@ -54,6 +54,19 @@ def test_vpmc_change_detail():
     assert result.target["vm"] == "plex"
 
 
+def test_gateway_read_and_control_name_the_same_unit():
+    """Both verbs must resolve one identity, or no observation can bind and control is dead."""
+    read = classify_command("hermes gateway status")
+    assert read.effect == "read", read.effect
+    assert read.target.get("unit") == "hermes-gateway", read.target
+
+    control = classify_command("hermes gateway restart")
+    assert control.effect == "service", control.effect
+    assert control.risk == "high", control.risk
+    assert control.target.get("unit") == "hermes-gateway", control.target
+    assert control.change == {"op": "service_control", "unit": "hermes-gateway"}, control.change
+
+
 def test_unknown_remote_payload_is_high_write():
     result = classify_command("ssh root@h 'frobnicate --everything'")
     assert result.effect == "write_remote"

@@ -130,6 +130,17 @@ def parse_facts(text: str, *, kind: str = "") -> Dict[str, Any]:
     if re.search(r"could not be found|Unit \S+ not found|\bnot-found\b", body):
         facts["unit.exists"] = False
 
+    # The CLI's own gateway (Windows and the CLI install have no systemd unit). The status
+    # verb is the only observation its control verbs can bind to, so its output has to yield
+    # the same unit.* facts the service predicates use — otherwise the guard demands an
+    # observation the target can never supply and every gateway control call is dead.
+    if re.search(r"Gateway process running|Scheduled Task registered", body):
+        facts["unit.exists"] = True
+    if re.search(r"Gateway process running|[Gg]ateway process is running", body):
+        facts["unit.active"] = True
+    elif re.search(r"No gateway process detected|Gateway process not running", body):
+        facts["unit.active"] = False
+
     return facts
 
 

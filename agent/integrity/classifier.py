@@ -351,12 +351,23 @@ def classify_payload(text: str, *, host: str = "", kind: str = "",
                               {"op": "network_change", "pattern": body[:120]}, False,
                               "network or firewall change")
 
+    # 5b. Reading the CLI's own gateway state. Names the same unit its control verb acts on,
+    # so this read is the observation that control verb later requires.
+    if re.search(r"\bhermes\s+gateway\s+(?:status|info|show|list)\b", body, re.IGNORECASE):
+        target["unit"] = "hermes-gateway"
+        return Classification("read", "low", target, {"op": "read"}, True, "gateway status")
+
     # 6. Services.
     if SERVICE_RE.search(body):
         unit = ""
         m = re.search(r"systemctl\s+\w+\s+([\w@.-]+)", body) or re.search(r"service\s+(\S+)", body)
         if m:
             unit = m.group(1)
+        elif re.search(r"\bhermes\s+gateway\b", body, re.IGNORECASE):
+            # The CLI's own control verb names no systemd unit. Without an identity the
+            # target is unnameable and no observation can ever bind to it, so the guard
+            # denied every `hermes gateway` verb forever. Name the unit the CLI controls.
+            unit = "hermes-gateway"
         target["unit"] = unit
         critical = any(word in (unit or "").lower() for word in _CRITICAL_UNITS)
         risk = "high" if critical or "hermes" in body else "moderate"
