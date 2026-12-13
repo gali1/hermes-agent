@@ -2081,6 +2081,82 @@ class SSSMStore:
             stats["rewritten"] += _flush()
         return stats
 
+    def space_stats(self) -> dict:
+        """Page accounting for the store file (read-only; never rewrites anything)."""
+        def _int(sql: str, key: str, default: int) -> int:
+            try:
+                rows = self.read_sql(sql)
+                return int(rows[0][key]) if rows else default
+            except (sqlite3.Error, KeyError, TypeError, ValueError):
+                return default
+
+        page_size = _int("PRAGMA page_size", "page_size", 4096) or 4096
+        page_count = _int("PRAGMA page_count", "page_count", 0)
+        free_pages = _int("PRAGMA freelist_count", "freelist_count", 0)
+        return {
+            "page_size": page_size,
+            "page_count": page_count,
+            "free_pages": free_pages,
+            "free_bytes": free_pages * page_size,
+            "total_bytes": page_count * page_size,
+        }
+
+    def reclaim_space(
+        self,
+        *,
+        min_free_bytes: int = 64 * 1024 * 1024,
+        min_free_ratio: float = 0.15,
+        dry_run: bool = False,
+    ) -> dict:
+        """VACUUM the store when enough pages are free; a cheap no-op otherwise.
+
+        SQLite moves deleted pages to its freelist but never shrinks the file, so a store that
+        prunes and recompresses rows keeps its high-water size forever.  This rewrites the file
+        only when the free pages clear *both* thresholds (absolute bytes and share of pages), so
+        the unthrottled maintenance tick stays harmless.  How often a rewrite may happen is the
+        caller's decision (marker file), not this method's.
+
+        Safe for the hash chain: ``payload_hash`` covers the canonical *plain* JSON, and VACUUM
+        copies pages verbatim, so no recorded version or hash changes.  A lock error is reported
+        in ``error`` instead of raised, so callers never fail their chore.
+        """
+        before = self.space_stats()
+        free_bytes = int(before.get("free_bytes") or 0)
+        total_bytes = int(before.get("total_bytes") or 0)
+        ratio = (free_bytes / total_bytes) if total_bytes else 0.0
+        worth = free_bytes >= max(0, int(min_free_bytes)) and ratio >= float(min_free_ratio)
+        result: dict[str, Any] = {
+            "dry_run": bool(dry_run),
+            "worth": worth,
+            "vacuumed": False,
+            "reclaimed_bytes": 0,
+            "before": before,
+            "after": before,
+            "error": None,
+        }
+        if not worth or dry_run:
+            return result
+
+        def _rewrite(conn: sqlite3.Connection) -> None:
+            # VACUUM cannot run inside a transaction; go through the writer queue untransacted.
+            conn.execute("VACUUM")
+            try:
+                conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+            except sqlite3.Error:
+                pass
+
+        try:
+            self._run_write(_rewrite)
+        except sqlite3.Error as exc:
+            result["error"] = f"{type(exc).__name__}: {exc}"
+            return result
+        after = self.space_stats()
+        result["after"] = after
+        result["vacuumed"] = True
+        result["reclaimed_bytes"] = max(
+            0, int(before.get("total_bytes") or 0) - int(after.get("total_bytes") or 0))
+        return result
+
     # -- archival (D-21) --------------------------------------------------
     # Archiving is reversible by construction: it flips a status flag and
     # optionally writes a compressed export.  Nothing is ever DELETEd here; the

@@ -353,6 +353,41 @@ def test_sidecar_preserves_foreign_fields_and_recovers_from_corruption():
 
 
 # --------------------------------------------------------------------------- #
+# synchronous space reclaim (VACUUM)
+# --------------------------------------------------------------------------- #
+def test_reclaim_space_shrinks_a_freelist_and_is_a_noop_when_compact():
+    import sqlite3
+
+    with tempfile.TemporaryDirectory() as tmp:
+        db = Path(tmp) / "sssm.db"
+        raw = sqlite3.connect(str(db))
+        raw.execute("CREATE TABLE padding (blob BLOB)")
+        raw.executemany("INSERT INTO padding (blob) VALUES (?)",
+                        [(b"x" * 4096,) for _ in range(600)])
+        raw.commit()
+        raw.execute("DELETE FROM padding")
+        raw.commit()
+        raw.close()
+
+        store = _store(db)
+        try:
+            before = store.space_stats()
+            assert before["free_pages"] > 0, before
+            reclaim = store.reclaim_space(min_free_bytes=1, min_free_ratio=0.0)
+            assert reclaim["vacuumed"] is True, reclaim
+            assert reclaim["error"] is None, reclaim
+            assert store.space_stats()["free_pages"] == 0
+            assert reclaim["reclaimed_bytes"] > 0
+            # Nothing is free now: the next tick must be a cheap no-op, not a rewrite.
+            again = store.reclaim_space(min_free_bytes=1, min_free_ratio=0.0)
+            assert again["vacuumed"] is False, again
+            # Below the absolute threshold it must leave the file alone.
+            assert store.reclaim_space(min_free_bytes=10**12)["worth"] is False
+        finally:
+            store.close()
+
+
+# --------------------------------------------------------------------------- #
 # standalone runner
 # --------------------------------------------------------------------------- #
 def _run_standalone() -> int:

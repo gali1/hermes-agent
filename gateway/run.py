@@ -4258,8 +4258,11 @@ def _housekeeping_sssm_maintenance() -> None:
     daily_due = _due(".maintenance", int(sssm_cfg.get("full_verify_interval_hours", 24) or 24))
     recompress_due = _due(
         ".recompress", int(sssm_cfg.get("recompress_interval_hours", 168) or 0))
+    # SQLite never shrinks a file after DELETE; without this the store keeps its high-water size.
+    space_due = _due(
+        ".vacuum", int(sssm_cfg.get("space_reclaim_interval_hours", 24) or 0))
     keep = int(sssm_cfg.get("retention_keep_versions", 5000) or 0)
-    if not (daily_due or recompress_due):
+    if not (daily_due or recompress_due or space_due):
         return
 
     from agent.sssm import integrity
@@ -4296,6 +4299,22 @@ def _housekeeping_sssm_maintenance() -> None:
                 stats.get("rewritten"), stats.get("rows"),
                 stats.get("bytes_before"), stats.get("bytes_after"))
             _mark(".recompress")
+        if space_due:
+            # Cheap when the file is compact; a rewrite only when both thresholds are cleared.
+            reclaim = store.reclaim_space(
+                min_free_bytes=int(sssm_cfg.get("space_reclaim_min_free_mb", 64) or 0) * 1024 * 1024,
+                min_free_ratio=float(sssm_cfg.get("space_reclaim_min_free_ratio", 0.15) or 0.0))
+            if reclaim.get("error"):
+                logger.warning("sssm maintenance: space reclaim skipped: %s", reclaim["error"])
+            elif reclaim.get("vacuumed"):
+                logger.info(
+                    "sssm maintenance: reclaimed %s bytes (%s -> %s bytes, free pages %s -> %s)",
+                    reclaim.get("reclaimed_bytes"),
+                    (reclaim.get("before") or {}).get("total_bytes"),
+                    (reclaim.get("after") or {}).get("total_bytes"),
+                    (reclaim.get("before") or {}).get("free_pages"),
+                    (reclaim.get("after") or {}).get("free_pages"))
+            _mark(".vacuum")
     finally:
         store.close()
 

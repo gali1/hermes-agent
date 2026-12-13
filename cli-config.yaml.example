@@ -1066,6 +1066,16 @@ memory:
     # protected head. Default 16; clamped to 1..200. Set 1 for per-turn sliding.
     window_quantum: 16
 
+    # Disk-space reclaim for the store file. SQLite moves deleted pages to its
+    # freelist but never shrinks sssm.db, so pruning and recompression alone
+    # leave the high-water size in place. The gateway's maintenance tick VACUUMs
+    # the file only when BOTH thresholds are cleared (a dense database never pays
+    # for a full rewrite to reclaim a few MB), and at most once per interval.
+    # Set space_reclaim_interval_hours: 0 to keep automatic VACUUM off.
+    space_reclaim_interval_hours: 24   # throttle between rewrites (0 = off)
+    space_reclaim_min_free_mb: 64      # absolute floor of reclaimable bytes
+    space_reclaim_min_free_ratio: 0.15 # and share of pages that must be free
+
 # =============================================================================
 # Session Continuity (Messaging Platforms)
 # =============================================================================
