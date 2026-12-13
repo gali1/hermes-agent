@@ -121,6 +121,13 @@ _STATE_HEADER = (
     "REPLY RULE: a short reply (\"do it\", \"both\") resolves against the previous assistant "
     "turn or the PENDING PROPOSAL below — never against a history search."
 )
+# Same rule, condensed: used only when the full header leaves no room for the
+# required sections inside the caller's budget. The guarantee (block never
+# exceeds budget, constraints survive, fence balanced) outranks header wording.
+_STATE_HEADER_TIGHT = (
+    "SSSM TASK RECORD — CONTEXT ONLY. The current user message defines the task; a short reply "
+    "resolves against the previous assistant turn or PENDING PROPOSAL."
+)
 _NEXT_ACTION_LABEL = "PROPOSED NEXT ACTION (requires its preconditions to still hold):"
 _PROPOSAL_LABEL = (
     "PENDING PROPOSAL — the user's next reply refers to THIS (resolve it here first; do not\n"
@@ -792,8 +799,8 @@ class SssmState:
             body.append(chunk)
             used += len(chunk) + 1
 
-        def _assemble(chunks: list[str], truncated: bool = False) -> str:
-            inner = "\n".join([_STATE_HEADER] + [_no_fence(c) for c in chunks])
+        def _assemble(chunks: list[str], truncated: bool = False, header: str | None = None) -> str:
+            inner = "\n".join([header or _STATE_HEADER] + [_no_fence(c) for c in chunks])
             if truncated:
                 inner += "\n…truncated"
             return f"{opening}\n{_FENCE}text\n{inner}\n{_FENCE}\n{_STATE_SUFFIX}"
@@ -806,13 +813,24 @@ class SssmState:
             # first in the shrunk block, and the fence stays balanced.
             text = _assemble(keep, truncated=True)
         if len(text) > budget_chars:
-            # Still over: clip the body, never the fence or the sentinel.
-            marker = "\n…truncated"
-            overhead_chars = len(_assemble([], truncated=True))
-            room = budget_chars - overhead_chars - len(marker)
-            if room >= 80:
-                body_text = "\n".join(keep)
-                text = _assemble([body_text[:room]], truncated=True)
+            # Still over: clip the body, never the fence or the sentinel. Try the
+            # full header first, then the condensed one, so the budget guarantee
+            # holds even when the header alone would exceed it.
+            body_text = "\n".join(keep)
+            # A pinned constraint outranks header wording: if the leading
+            # required chunk cannot fit whole, fall back to the condensed header.
+            need = len(keep[0]) if ordered and ordered[0] == "constraints" else 0
+            clipped = text
+            for header in (_STATE_HEADER, _STATE_HEADER_TIGHT):
+                base = len(_assemble([], truncated=True, header=header))
+                # +1 for the newline the joined chunk adds ahead of the marker.
+                room = budget_chars - base - 1
+                if room < 40 or (need and room < need):
+                    continue
+                clipped = _assemble([body_text[:room]], truncated=True, header=header)
+                if len(clipped) <= budget_chars:
+                    break
+            text = clipped
         return text
 
 
