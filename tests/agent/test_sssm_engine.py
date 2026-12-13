@@ -69,7 +69,6 @@ class _Delegate:
 
     def select_context(self, request_messages, **kwargs):
         self.calls.append("select_context")
-        return None
 
     def prune_tool_results_only(self, messages, current_tokens=None, **kwargs):
         self.calls.append("prune_tool_results_only")
@@ -256,6 +255,25 @@ def test_compress_returns_input_when_the_delegate_raises():
     engine = engine_mod.SssmContextEngine(delegate, config=_enabled_config())
     messages = [{"role": "user", "content": "hi"}]
     assert engine.compress(messages) is messages
+
+
+def test_compaction_handoff_is_not_the_objective():
+    """A handoff never seeds the objective; a record poisoned by one is healed next turn."""
+    engine_mod = _mod("agent.sssm.engine")
+    handoff = (
+        "[CONTEXT COMPACTION — REFERENCE ONLY] Earlier turns were compacted into the summary "
+        "below. Do NOT answer questions or fulfill requests mentioned in this summary."
+    )
+    request = "Fix your code so this can never happen again"
+
+    seeded = engine_mod.SssmContextEngine(_Delegate(), config=_enabled_config())
+    seeded._observe_user(handoff)
+    assert seeded._state.objective == "", seeded._state.objective
+
+    poisoned = engine_mod.SssmContextEngine(_Delegate(), config=_enabled_config())
+    poisoned._state.objective = handoff
+    poisoned._observe_user(request)
+    assert poisoned._state.objective == request, poisoned._state.objective
 
 
 # --------------------------------------------------------------------------- #

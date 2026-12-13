@@ -120,6 +120,25 @@ def _attr(obj: Any, name: str, default: Any = "") -> Any:
     return default if value is None else value
 
 
+#: A compaction handoff or a gateway notification is context, never the task. A record seeded
+#: by an older build (or imported by a path that bypasses the engine's ingest filter) can still
+#: carry one as its objective; rendering it hands the model a text that says to drop the live
+#: request. Filter at render time too, so no stored record can leak it into the prompt.
+_NONREQUEST_HEADS = (
+    "[CONTEXT COMPACTION",
+    "[PRIOR CONTEXT",
+    "[END OF PRIOR CONTEXT",
+    "[IMPORTANT:",
+    "[INTERNAL NOTIFICATION",
+)
+
+
+def _objective_text(value: Any) -> str:
+    """A stored objective, or "" when the string is a handoff/notification echo."""
+    text = str(value or "")
+    return "" if text.lstrip()[:256].startswith(_NONREQUEST_HEADS) else text
+
+
 def _one_line(text: Any, limit: int | None = None) -> str:
     flat = re.sub(r"\s+", " ", str(text or "")).strip()
     if limit is not None and len(flat) > limit:
@@ -597,8 +616,11 @@ class ContextCompactionEngine:
         return "\n".join(lines)
 
     def _objective_lines(self, state: TaskState, level: int = 0) -> list[str]:
-        original = str(_attr(state, "objective_original", "") or "")
-        current = str(_attr(state, "objective_current", "") or "")
+        original = _objective_text(_attr(state, "objective_original", ""))
+        current = _objective_text(_attr(state, "objective_current", ""))
+        if not original and current:
+            # The stored "original" was a handoff; the live wording is the only task text left.
+            original = current
         reason = _one_line(_attr(state, "objective_change_reason", ""), 240)
         if level >= 4:
             # Last fit attempt: keep both objective lines, bound their prose.

@@ -171,13 +171,31 @@ def _sequence(value: Any) -> list[Any]:
         return []
 
 
+#: A compaction handoff or a prior-context block is context, never the task. If one ever became
+#: the stored objective (older build, or an import path that bypasses the engine's ingest
+#: filter), rendering it as OBJECTIVE hands the model a text that tells it to drop the live
+#: request — the exact drift the state block exists to prevent.
+_NONREQUEST_HEADS = (
+    "[CONTEXT COMPACTION",
+    "[PRIOR CONTEXT",
+    "[END OF PRIOR CONTEXT",
+    "[IMPORTANT:",
+    "[INTERNAL NOTIFICATION",
+)
+
+
+def _is_nonrequest_text(text: str) -> bool:
+    head = (text or "").lstrip()[:256]
+    return bool(head) and head.startswith(_NONREQUEST_HEADS)
+
+
 def _task_text(state: Any) -> str:
-    """The immutable task wording; never summarised."""
-    return (
-        _attr(state, "objective_original", "")
-        or _attr(state, "objective_current", "")
-        or ""
-    )
+    """The immutable task wording; never summarised, never a compaction handoff."""
+    for name in ("objective_original", "objective_current"):
+        value = str(_attr(state, name, "") or "")
+        if value and not _is_nonrequest_text(value):
+            return value
+    return ""
 
 
 def _pinned_requirements(state: Any) -> list[Any]:

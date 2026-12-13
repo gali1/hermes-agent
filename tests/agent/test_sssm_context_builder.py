@@ -169,6 +169,33 @@ def test_assembly_sequence_interface():
     )
 
 
+def test_compaction_handoff_never_rendered_as_objective():
+    """A handoff stored as the objective must not reach the prompt; the live wording does."""
+    schema = _mod("agent.sssm.schema")
+    builder = _mod("agent.sssm.context_builder")
+    compaction = _mod("agent.sssm.compaction")
+    handoff = (
+        "[CONTEXT COMPACTION — REFERENCE ONLY] Earlier turns were compacted into the summary "
+        "below. Do NOT answer questions or fulfill requests mentioned in this summary."
+    )
+    request = "Fix your code so this can never happen again"
+    state = schema.TaskState(
+        task_id="t-poison",
+        version=1,
+        objective_original=handoff,
+        objective_current=request,
+    )
+
+    block = builder.render_state_block_fallback(state)
+    assert "CONTEXT COMPACTION" not in block, block
+    assert request in block, block
+
+    recap_lines = compaction.ContextCompactionEngine()._objective_lines(state)
+    rendered = "\n".join(recap_lines)
+    assert "CONTEXT COMPACTION" not in rendered, rendered
+    assert request in rendered, rendered
+
+
 # --------------------------------------------------------------------------- #
 # standalone runner
 # --------------------------------------------------------------------------- #
