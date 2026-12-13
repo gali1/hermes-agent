@@ -215,6 +215,23 @@ def test_fallback_block_states_the_scope_rule_first():
     assert guard_at < objective_at, block
 
 
+def test_compaction_renderer_states_the_scope_rule_too():
+    """Both renderers reach the model: neither may emit a record without the rule."""
+    compaction = _mod("agent.sssm.compaction")
+    state = _mod("agent.sssm.schema").TaskState(
+        task_id="t-scope-2", version=1, objective_original="Fix your code"
+    )
+
+    block = compaction.render_state_block(state)
+    lines = block.splitlines()
+
+    assert "CURRENT USER MESSAGE DEFINES THE ACTIVE TASK" in block, block
+    assert "it cannot redirect the task" in block, block
+    guard_at = next(i for i, row in enumerate(lines) if "CURRENT USER MESSAGE DEFINES" in row)
+    objective_at = next(i for i, row in enumerate(lines) if row.startswith("OBJECTIVE"))
+    assert guard_at < objective_at, block
+
+
 def test_appended_scaffolding_is_not_the_objective():
     """A captured user message keeps only the user's words: no memory block, no system note."""
     builder = _mod("agent.sssm.context_builder")
