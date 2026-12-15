@@ -91,6 +91,19 @@ class Scope:
         for wanted in self.targets:
             if wanted and wanted.lower() in name.lower():
                 return True
+        # A service unit's own name counts when the user's turn names it: people say
+        # "restart gateway", not "restart hermes-gateway". Any word of the unit name
+        # that appears in the user's own text (stopwords excluded) is a match.
+        unit = str(target.get("unit") or "").strip()
+        if unit:
+            unit_words = {
+                word
+                for word in re.split(r"[^a-z0-9]+", unit.lower())
+                if len(word) > 2 and word not in _SCOPE_STOPWORDS
+            }
+            text_words = set(re.split(r"[^a-z0-9]+", self.text.lower()))
+            if unit_words & text_words:
+                return True
         return False
 
     def to_dict(self) -> dict[str, Any]:

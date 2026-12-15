@@ -87,3 +87,22 @@ def test_an_unrelated_turn_does_not_authorize_it():
     OBS.record({"unit": "hermes-gateway"}, RUNNING)
     verdict = evaluate_call("terminal", {"command": "hermes gateway restart"})
     assert verdict.allowed is False, verdict.message
+
+
+def test_a_turn_that_names_the_gateway_with_other_targets_authorizes_it():
+    """The user says "gateway", never "hermes-gateway"; other names in the same
+    message (a chat platform, a person) must not turn that into out-of-scope."""
+    from agent.integrity.authorization import derive_scope
+
+    text = (
+        "this came from talking with Ragna on Telegram and Ragna lost scope. "
+        "Fix this, continue till done. Allowed to restart gateway if need be."
+    )
+    scope = derive_scope(text)
+    assert "service" in scope.effects, scope.to_dict()
+    assert scope.allows("service", {"unit": "hermes-gateway"}), scope.to_dict()
+
+    set_turn_scope(text)
+    record_result("terminal", {"command": "hermes gateway status"}, RUNNING)
+    verdict = evaluate_call("terminal", {"command": "hermes gateway restart"})
+    assert verdict.allowed is True, verdict.message
