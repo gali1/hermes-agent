@@ -254,6 +254,67 @@ def test_appended_scaffolding_is_not_the_objective():
 
 
 # --------------------------------------------------------------------------- #
+# conversational continuity
+# --------------------------------------------------------------------------- #
+def test_previous_exchange_survives_a_tool_heavy_turn():
+    """The last completed exchange stays in the request when the tail only fits
+    part of the current tool-heavy turn (the Telegram drift case)."""
+    builder = _mod("agent.sssm.context_builder")
+    state = _state()
+    block = _block(state)
+    cfg = _mod("agent.sssm.config").load_config(
+        section={"enabled": True, "keep_last_messages": 4, "continuity_turns": 2}
+    )
+    messages = [{"role": "system", "content": "sys"}]
+    messages.append({"role": "user", "content": "OLDEST QUESTION: rename the folder"})
+    messages.append({"role": "assistant", "content": "OLDEST ANSWER"})
+    previous_user = {"role": "user", "content": "PREVIOUS QUESTION: why was Bleach removed?"}
+    messages.append(previous_user)
+    messages.append({"role": "assistant", "content": "step", "tool_calls": [{"id": "p0", "function": {"name": "terminal", "arguments": "{}"}}]})
+    messages.append({"role": "tool", "content": "PREVIOUS TOOL TRAFFIC " + "z" * 4000})
+    previous_answer = {"role": "assistant", "content": "PREVIOUS ANSWER: it went to the Recycle Bin by mistake."}
+    messages.append(previous_answer)
+    messages.append({"role": "user", "content": "CURRENT QUESTION: continue"})
+    for index in range(8):
+        messages.append(
+            {
+                "role": "assistant",
+                "content": "working",
+                "tool_calls": [{"id": f"c{index}", "function": {"name": "terminal", "arguments": "{}"}}],
+            }
+        )
+        messages.append({"role": "tool", "content": "CURRENT TOOL TRAFFIC " + "q" * 4000})
+
+    assembly = builder.build_active_context(
+        messages=messages,
+        state=state,
+        block=block,
+        mode="hybrid",
+        budget_tokens=2500,
+        config=cfg,
+    )
+    joined = "\n".join(str(m.get("content")) for m in assembly.messages)
+    assert "PREVIOUS QUESTION" in joined, "the last user question was dropped"
+    assert "PREVIOUS ANSWER" in joined, "the last assistant answer was dropped"
+    assert "OLDEST QUESTION" not in joined, "only the recent exchanges are carried"
+    assert any(m is previous_user for m in assembly.messages)
+    assert any(m is previous_answer for m in assembly.messages)
+    assert assembly.estimated_tokens <= 2500, assembly.estimated_tokens
+
+    # A mode that promises nothing but the live turn (single_action) carries none.
+    lean = builder.build_active_context(
+        messages=messages,
+        state=state,
+        block=block,
+        mode="single_action",
+        budget_tokens=2500,
+        config=cfg,
+    )
+    joined_lean = "\n".join(str(m.get("content")) for m in lean.messages)
+    assert "PREVIOUS ANSWER" not in joined_lean
+
+
+# --------------------------------------------------------------------------- #
 # standalone runner
 # --------------------------------------------------------------------------- #
 def _run_standalone() -> int:

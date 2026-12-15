@@ -39,6 +39,7 @@ def _run(
         "window_quantum": quantum,
         "keep_last_messages": keep_last,
         "protect_first_n": protect_first_n,
+        "continuity_turns": 0,
         "max_turns": 200,
     }
     assembly = build_active_context(

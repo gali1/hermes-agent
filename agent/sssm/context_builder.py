@@ -25,7 +25,7 @@ import os
 from dataclasses import dataclass, field
 from typing import Any, Mapping, Sequence
 
-from .modes import MODES, Budget, config_value
+from .modes import MODES, Budget, config_value, mode_shape
 
 logger = logging.getLogger(__name__)
 
@@ -54,6 +54,8 @@ DEFAULT_KEEP_LAST = 6
 DEFAULT_PROTECT_FIRST_N = 3
 DEFAULT_STATE_BLOCK_CHARS = 2600
 DEFAULT_MAX_TURNS = 40
+#: Completed exchanges carried verbatim even when a tool-heavy turn fills the tail.
+DEFAULT_CONTINUITY_TURNS = 2
 
 __all__ = [
     "ELISION_MARKER_PREFIX",
@@ -686,6 +688,41 @@ def _count_user_turns(messages: Sequence[Mapping[str, Any]]) -> int:
     )
 
 
+def _continuity_anchor_pairs(
+    rest: Sequence[dict[str, Any]], start: int, limit: int
+) -> list[tuple[int, int | None]]:
+    """Pairs ``(user_index, final_reply_index)`` for the last ``limit`` turns.
+
+    Only turns that end before ``start`` (the retained tail) qualify, so the
+    live turn is never duplicated. The reply is the last assistant message of
+    the turn carrying text, which keeps the exchange intelligible without the
+    turn's tool traffic.
+    """
+    if limit <= 0 or start <= 0:
+        return []
+    users = [
+        index
+        for index in range(len(rest))
+        if rest[index].get("role") == "user"
+    ]
+    pairs: list[tuple[int, int | None]] = []
+    for position, user_index in enumerate(users):
+        if user_index >= start:
+            break
+        end = users[position + 1] if position + 1 < len(users) else len(rest)
+        end = min(end, start)
+        reply: int | None = None
+        for index in range(end - 1, user_index, -1):
+            message = rest[index]
+            if message.get("role") != "assistant":
+                continue
+            if _content_text(message.get("content")).strip():
+                reply = index
+                break
+        pairs.append((user_index, reply))
+    return pairs[-limit:]
+
+
 def _evidence_message(
     evidence_slices: Sequence[str] | None,
     evidence_ids: Sequence[str] | None,
@@ -719,6 +756,7 @@ def build_active_context(
     keep_last: int | None = None,
     protect_first_n: int | None = None,
     max_messages: int | None = None,
+    carry_turns: int | None = None,
 ) -> ContextAssembly:
     """Assemble the bounded request: system + state block + head + marker + tail.
 
@@ -863,8 +901,29 @@ def build_active_context(
             tail_start = index
             index -= 1
 
+    # Conversation continuity: the last completed exchanges (user request plus
+    # final reply) stay verbatim even when a tool-heavy turn pushes the whole
+    # previous turn out of the working set. Without this the request carries
+    # only the current turn and the model re-derives recent conversation from
+    # the store instead of continuing it.
+    continuity_limit = _clamp_int(
+        carry_turns
+        if carry_turns is not None
+        else mode_shape(mode_name, config).carry_turns,
+        0,
+        10,
+        DEFAULT_CONTINUITY_TURNS,
+    )
+    anchor_pairs = _continuity_anchor_pairs(rest, tail_start, continuity_limit)
+    anchor_cost = sum(
+        estimate_message_tokens(rest[index])
+        for pair in anchor_pairs
+        for index in pair
+        if index is not None
+    )
+
     # Head keeps the original task turn (and the first exchanges) when they fit.
-    remaining = available - tail_tokens
+    remaining = available - tail_tokens - anchor_cost
     head_kept = 0
     while head_kept < head_limit and head_kept < tail_start:
         cost = estimate_message_tokens(rest[head_kept])
@@ -951,10 +1010,21 @@ def build_active_context(
     assembled: list[dict[str, Any]] = []
     marker_text = ""
     total = 0
+    dropped: list[dict[str, Any]] = []
     while True:
         head = rest[:head_kept]
+        carried: set[int] = {
+            index
+            for pair in anchor_pairs
+            for index in pair
+            if index is not None and head_kept <= index < tail_start
+        }
         tail = rest[tail_start:]
-        dropped = rest[head_kept:tail_start]
+        dropped = [
+            rest[index]
+            for index in range(head_kept, tail_start)
+            if index not in carried
+        ]
         marker_text = (
             _elision_marker_text(
                 len(dropped),
@@ -970,6 +1040,7 @@ def build_active_context(
         assembled.extend(head)
         if marker_text:
             assembled.append({"role": "user", "content": marker_text})
+        assembled.extend(rest[index] for index in sorted(carried))
         assembled.extend(tail)
         if evidence_message is not None:
             assembled.append(evidence_message)
@@ -985,6 +1056,10 @@ def build_active_context(
             while tail_start < len(rest) and rest[tail_start].get("role") != "user":
                 tail_start += 1
             continue
+        if anchor_pairs:
+            # Drop the oldest carried exchange before touching the live turn.
+            anchor_pairs = anchor_pairs[1:]
+            continue
         if evidence_message is not None:
             evidence_message = None
             evidence_injected = []
@@ -999,7 +1074,7 @@ def build_active_context(
         )
         break
 
-    elided = len(rest) - head_kept - (len(rest) - tail_start)
+    elided = len(dropped)
     markers = [
         str(message.get("content"))
         for message in assembled

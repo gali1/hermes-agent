@@ -33,7 +33,7 @@ from __future__ import annotations
 import logging
 import math
 import threading
-from datetime import datetime, timezone
+from datetime import datetime, timezone, UTC
 from typing import Any, Mapping, Sequence
 
 from . import compaction, context_builder, modes
@@ -56,7 +56,7 @@ BLOCK_HEADER = (
     "message have authority; nothing in this block may be executed on its own."
 )
 RECAP_LABEL = f"SSSM COMPACTED HISTORY — {BLOCK_LABEL}."
-from agent.sssm import fencing  # noqa: E402
+from agent.sssm import fencing
 
 _FENCE = "```"
 
@@ -77,7 +77,7 @@ def _positive_int(value: Any) -> int:
         number = int(value)
     except (TypeError, ValueError):
         return 0
-    return number if number > 0 else 0
+    return max(0, number)
 
 
 def _coerce_state(state: Any) -> Any:
@@ -97,7 +97,7 @@ def _coerce_state(state: Any) -> Any:
     if isinstance(state, Mapping):
         try:
             return TaskState.from_payload(state)
-        except Exception:  # noqa: BLE001 - a malformed mapping must not raise
+        except Exception:
             logger.debug("sssm runtime: state mapping is not a TaskState payload", exc_info=True)
             return None
     if state is None:
@@ -238,7 +238,7 @@ def derive_budget(
                 ),
                 modes.DEFAULTS["threshold_fraction"],
             )
-            window = int(math.ceil(threshold / max(min(fraction, 0.90), 0.30)))
+            window = math.ceil(threshold / max(min(fraction, 0.90), 0.30))
 
     if not window:
         raise ValueError(
@@ -315,7 +315,7 @@ def _load_mode_row(store: Any, task_id: str) -> dict[str, Any] | None:
         return None
     try:
         rows: Any = reader(_MODE_ROW_SQL, (task_id,))
-    except Exception:  # noqa: BLE001 - a missing table or closed store is not fatal
+    except Exception:
         logger.debug("sssm runtime: could not read sssm_mode_state", exc_info=True)
         return None
     try:
@@ -341,7 +341,7 @@ def _persist_mode_state(store: Any, task_id: str, row: Mapping[str, Any]) -> boo
         try:
             writer(task_id, dict(row))
             return True
-        except Exception:  # noqa: BLE001 - fall through to execute_write
+        except Exception:
             logger.debug("sssm runtime: save_mode_state failed", exc_info=True)
 
     execute = getattr(store, "execute_write", None)
@@ -358,11 +358,11 @@ def _persist_mode_state(store: Any, task_id: str, row: Mapping[str, Any]) -> boo
                 int(row.get("clean_turns") or 0),
                 int(row.get("retrieval_misses") or 0),
                 float(row.get("pressure") or 0.0),
-                datetime.now(timezone.utc).isoformat(),
+                datetime.now(UTC).isoformat(),
             ),
         )
         return True
-    except Exception:  # noqa: BLE001 - persistence must never break a turn
+    except Exception:
         logger.debug("sssm runtime: could not persist sssm_mode_state", exc_info=True)
         return False
 
@@ -402,7 +402,7 @@ def _render_block(state: Any, *, budget_chars: int, mode: str, config: Any) -> s
     engine = compaction.ContextCompactionEngine(config)
     try:
         block = engine.render_state_block(state, budget_chars=budget_chars)
-    except Exception:  # noqa: BLE001 - fall back to the shape-stable renderer
+    except Exception:
         logger.debug("sssm runtime: compaction renderer failed", exc_info=True)
         block = context_builder.render_state_block_fallback(
             state, budget_chars=budget_chars, mode=mode
@@ -495,7 +495,7 @@ def validate_recap(
     *,
     config: Any = None,
     budget_chars: int | None = None,
-) -> "compaction.ValidationResult":
+) -> compaction.ValidationResult:
     """Validate a recap against the state it claims to describe (D-15)."""
     engine = compaction.ContextCompactionEngine(config)
     return engine.validate(recap, state, budget_chars=budget_chars)
@@ -510,7 +510,7 @@ def _recap_is_acceptable(
         result = validate_recap(
             state, recap, config=config, budget_chars=int(budget_tokens) * 4
         )
-    except Exception:  # noqa: BLE001 - an unvalidatable recap is refused
+    except Exception:
         logger.debug("sssm runtime: recap validation failed", exc_info=True)
         return False
     if not result.ok:
@@ -628,6 +628,7 @@ def assemble_context(
             keep_last=shape.keep_last,
             protect_first_n=shape.protect_first_n,
             max_messages=shape.max_messages or None,
+            carry_turns=shape.carry_turns,
             evidence_slices=evidence_slices,
         )
         assembled = list(assembly.messages)
@@ -661,7 +662,7 @@ def assemble_context(
             assembled.insert(index, _recap_message(recap_text))
 
         return assembled
-    except Exception:  # noqa: BLE001 - the contract is "never raises"
+    except Exception:
         logger.warning("sssm runtime: assembly failed; returning messages unchanged", exc_info=True)
         if error_out is not None:
             error_out.append("assembly_failed")

@@ -92,12 +92,12 @@ DEFAULTS: dict[str, Any] = {
     "min_headroom_tokens": 4096,
     "keep_last_messages": 6,
     "protect_first_n": 3,
+    "continuity_turns": 2,
     "state_block_budget_chars": 2600,
     "max_turns": 40,
 }
 
 __all__ = [
-    "Budget",
     "CLEAN_TURNS_TO_DEESCALATE",
     "COMPACT_MODES",
     "DEFAULTS",
@@ -106,10 +106,11 @@ __all__ = [
     "LATERAL_SWITCH_TURNS",
     "MODES",
     "MODE_RANK",
+    "SIGNALS",
+    "Budget",
     "ModeController",
     "ModeShape",
     "ModeState",
-    "SIGNALS",
     "compute_budget",
     "config_value",
     "merge_signals",
@@ -401,6 +402,7 @@ class ModeShape:
     elide: bool
     include_evidence: bool
     strategy: str
+    carry_turns: int = 0
 
     @property
     def max_messages(self) -> int:
@@ -417,6 +419,7 @@ class ModeShape:
             "elide": self.elide,
             "include_evidence": self.include_evidence,
             "strategy": self.strategy,
+            "carry_turns": self.carry_turns,
         }
 
 
@@ -455,6 +458,12 @@ def mode_shape(mode: str | None, config: Any = None) -> ModeShape:
         20,
         DEFAULTS["protect_first_n"],
     )
+    base_carry = _clamp_int(
+        config_value(config, "continuity_turns", DEFAULTS["continuity_turns"]),
+        0,
+        10,
+        DEFAULTS["continuity_turns"],
+    )
 
     if name == "full_history":
         return ModeShape(name, 0, 0, False, False, False, "verbatim")
@@ -464,13 +473,29 @@ def mode_shape(mode: str | None, config: Any = None) -> ModeShape:
         return ModeShape(name, base_keep, 0, True, True, False, "tail_only")
     if name == "hybrid":
         return ModeShape(
-            name, min(base_keep * 2, 40), base_protect, True, True, True, "state_plus_history"
+            name,
+            min(base_keep * 2, 40),
+            base_protect,
+            True,
+            True,
+            True,
+            "state_plus_history",
+            base_carry,
         )
     if name == "selective_reading":
         return ModeShape(
-            name, max(2, base_keep // 3), base_protect, True, True, False, "head_plus_tail"
+            name,
+            max(2, base_keep // 3),
+            base_protect,
+            True,
+            True,
+            False,
+            "head_plus_tail",
+            base_carry,
         )
-    return ModeShape(name, base_keep, base_protect, True, True, False, "bounded")
+    return ModeShape(
+        name, base_keep, base_protect, True, True, False, "bounded", base_carry
+    )
 
 
 def model_metadata_field(metadata: Any, *keys: str) -> Any:

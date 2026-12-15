@@ -1066,6 +1066,13 @@ memory:
     # protected head. Default 16; clamped to 1..200. Set 1 for per-turn sliding.
     window_quantum: 16
 
+    # Completed exchanges carried verbatim into every request: the user message
+    # and the final assistant reply of the last N finished turns, even when a
+    # tool-heavy live turn fills keep_last_messages and pushes the previous turn
+    # out of the window. Applies to adaptive, hybrid and selective_reading;
+    # threshold and single_action stay tail-only. 0 disables. Default 2.
+    continuity_turns: 2
+
     # Disk-space reclaim for the store file. SQLite moves deleted pages to its
     # freelist but never shrinks sssm.db, so pruning and recompression alone
     # leave the high-water size in place. The gateway's maintenance tick VACUUMs
