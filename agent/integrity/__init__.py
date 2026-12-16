@@ -51,16 +51,22 @@ _DEFAULTS: Dict[str, Any] = {
 }
 
 _CONFIG_CACHE: Optional[Dict[str, Any]] = None
+_CONFIG_STAMP: Optional[float] = None
 _CONFIG_LOCK = threading.Lock()
 
 
 def _load_config() -> Dict[str, Any]:
-    """Merge ``integrity`` from config.yaml over the defaults. Cheap, cached."""
-    global _CONFIG_CACHE
+    """Merge ``integrity`` from config.yaml over the defaults.
+
+    The cache is keyed on the config file's mtime, so editing config.yaml takes
+    effect on the next call rather than at the next process start. A kill switch
+    that needs a restart to disarm is not a kill switch: it left a running gateway
+    enforcing a policy the operator had already turned off, with no way to clear it.
+    """
+    global _CONFIG_CACHE, _CONFIG_STAMP
     with _CONFIG_LOCK:
-        if _CONFIG_CACHE is not None:
-            return _CONFIG_CACHE
         merged = {**_DEFAULTS, "observation_ttl": dict(_DEFAULTS["observation_ttl"])}
+        stamp = 0.0
         try:
             import os
 
@@ -70,6 +76,12 @@ def _load_config() -> Dict[str, Any]:
             base = os.environ.get("HERMES_HOME") or str(get_hermes_home())
             path = Path(base) / "config.yaml"
             if path.exists():
+                try:
+                    stamp = path.stat().st_mtime
+                except OSError:
+                    stamp = 0.0
+                if _CONFIG_CACHE is not None and _CONFIG_STAMP == stamp:
+                    return _CONFIG_CACHE
                 yaml = ruamel.yaml.YAML(typ="safe")
                 with open(path, "r", encoding="utf-8-sig") as handle:
                     raw = yaml.load(handle) or {}
@@ -83,6 +95,7 @@ def _load_config() -> Dict[str, Any]:
         except Exception:
             logger.debug("integrity config load fell back to defaults", exc_info=True)
         _CONFIG_CACHE = merged
+        _CONFIG_STAMP = stamp
         return merged
 
 
