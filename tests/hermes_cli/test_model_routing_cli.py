@@ -518,7 +518,8 @@ def test_status_json_emits_the_contract_document(home, capsys):
     assert set(report) == REPORT_KEYS
     assert set(report["settings"]) == {
         "strategy", "stability_threshold", "allow_unknown_metadata",
-        "cost_optimization", "preferred_models_only", "reliability",
+        "cost_optimization", "preferred_models_only", "model_scope",
+        "auto_sync_models", "reliability",
     }
     assert set(report["request"]) == {
         "tier", "est_input_tokens", "est_output_tokens", "needs_tools",

@@ -167,6 +167,36 @@ was a real defect on oklab-1 (a strict config still widened, and the CLI preview
 disagreed with the runtime); any implementation that returns a scope value must
 return one the widening guard recognises.
 
+### C6b — explicit `model_scope` (`all_eligible` | `selected`)
+
+`preferred_models_only` plus a list has two shapes that can be misread, and the
+old wizard wrote `models: []` + `preferred_models_only: false` for "All eligible
+models" — a shape whose runtime resolution fell back to the provider's single
+default model (routing became inert with one candidate). The explicit key fixes
+that ambiguity and must be honoured by every resolver (`declared_model_list`,
+`resolve_candidates`, status/preview, setup wizard, `/model-routing`):
+
+- `model_scope: all_eligible` — candidates are **all eligible models of the active
+  provider**: the provider/default preferred list, any declared list, and the
+  cached models.dev provider catalog, deduplicated, minus `exclude` entries and
+  catalog-deprecated models, bounded by `_CATALOG_POOL_LIMIT`. Discovery is live
+  on every resolve (cache-only, never a network fetch), so a catalog refresh is
+  picked up without rerunning configure; `auto_sync_models: true` is the wizard's
+  persisted marker for this mode and does not restrict the pool.
+- `model_scope: selected` — candidates are only the `models` list; never widened
+  to the catalog, even for a modality/tool gap.
+- absent — historical shape: non-empty `models` is a preferred pool with
+  `preferred_models_only` deciding widening; an explicitly empty `models` list
+  with `preferred_models_only: false` is read as `all_eligible` (compat with the
+  old wizard's saved shape).
+- **`exclude` (never auto-select) wins over every pool**: an excluded model is
+  removed before scoring and therefore can never enter the effective candidate
+  pool; status/configure report excluded, deprecated, stale and missing entries.
+- **Operational readiness is separate from `enabled`.** An enabled block with
+  fewer than two resolved candidates is *inactive* (`routing status: INACTIVE`);
+  configure's interactive summary asks explicitly before saving such a state and
+  status prints `ROUTING VALIDATION FAILED` with the reason and remediation.
+
 ## C7 — Mixture-of-agents
 If MoA is active for the turn, routing is skipped: the operator chose a
 fan-out and replacing the model would silently dismantle it.

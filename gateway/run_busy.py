@@ -1848,10 +1848,15 @@ class GatewayBusySessionMixin:
     @classmethod
     def _model_routing_scope_text(cls, settings: Dict[str, Any]) -> str:
         models = [str(m) for m in (settings.get("models") or [])]
+        scope = str(settings.get("model_scope") or "")
+        if scope == "all_eligible":
+            return "all eligible models (live catalog discovery)"
+        if not scope and not models and not settings.get("preferred_models_only"):
+            return "all eligible models (live catalog discovery)"
         if not models:
             return "all eligible models"
         listed = ", ".join(models[:6]) + (f" (+{len(models) - 6} more)" if len(models) > 6 else "")
-        if settings.get("preferred_models_only"):
+        if settings.get("preferred_models_only") or scope == "selected":
             return f"only these, in priority order: {listed}"
         return f"prefer {listed}, widening to the catalog when a task needs it"
 
@@ -1892,6 +1897,7 @@ class GatewayBusySessionMixin:
     def _model_routing_pending_text(cls, settings: Dict[str, Any], changes: Dict[str, Any]) -> str:
         """``key: before → after`` for the keys the flow wants to write."""
         order = ("enabled", "strategy", "stability_threshold", "models", "preferred_models_only",
+                 "model_scope", "auto_sync_models",
                  "cost_optimization", "switch_on_cost", "allow_unknown_metadata",
                  "exclude", "weights", "reliability")
         rows = []
@@ -1965,8 +1971,8 @@ class GatewayBusySessionMixin:
             f"  4 Mid-session cost downgrade — {'on' if settings.get('switch_on_cost') else 'off'}"
             f"{mark('switch_on_cost')}",
             f"  5 Route only among my selected models — "
-            f"{'yes' if settings.get('preferred_models_only') else 'no (widen when needed)'}"
-            f"{mark('preferred_models_only')}",
+            f"{'yes' if (settings.get('preferred_models_only') or settings.get('model_scope') == 'selected') else 'no (discover the eligible catalog)'}"
+            f"{mark('preferred_models_only')}{mark('model_scope')}",
             f"  6 Allow unknown capability metadata — "
             f"{'yes (unknown is penalised, not disqualified)' if settings.get('allow_unknown_metadata', True) else 'no (strict)'}"
             f"{mark('allow_unknown_metadata')}",
@@ -2002,7 +2008,11 @@ class GatewayBusySessionMixin:
     def _model_routing_state_oneliner(cls, settings: Dict[str, Any]) -> str:
         """`Routing is ON . automatic . N models in effect` - the one line a pending reply needs."""
         models = [str(m) for m in (settings.get("models") or []) if m]
-        pool = f"{len(models)} models selected" if models else "all eligible models"
+        all_eligible = (
+            settings.get("model_scope") == "all_eligible"
+            or (not models and not settings.get("preferred_models_only"))
+        )
+        pool = "all eligible models" if all_eligible else f"{len(models)} models selected"
         return (f"Live now: routing {'ON' if settings.get('enabled') else 'OFF'} \u00b7 "
                 f"{settings.get('strategy') or 'automatic'} \u00b7 {pool}")
 
@@ -2359,6 +2369,8 @@ class GatewayBusySessionMixin:
             # Section 4 semantics: an explicit list means "only these"; an empty list means
             # "the whole eligible catalog", which needs the flag explicitly off.
             changes["preferred_models_only"] = bool(chosen)
+            changes["model_scope"] = "selected" if chosen else "all_eligible"
+            changes["auto_sync_models"] = not bool(chosen)
             flow["step"] = "confirm"
             touch(flow)
             return self._model_routing_confirm_text(
@@ -2383,7 +2395,13 @@ class GatewayBusySessionMixin:
             elif token in {"4", "downgrade"}:
                 changes["switch_on_cost"] = not bool(settings.get("switch_on_cost"))
             elif token in {"5", "scope"}:
-                changes["preferred_models_only"] = not bool(settings.get("preferred_models_only"))
+                new_preferred = not bool(
+                    settings.get("preferred_models_only")
+                    or settings.get("model_scope") == "selected"
+                )
+                changes["preferred_models_only"] = new_preferred
+                changes["model_scope"] = "selected" if new_preferred else "all_eligible"
+                changes["auto_sync_models"] = not new_preferred
             elif token in {"6", "unknown", "metadata"}:
                 changes["allow_unknown_metadata"] = not bool(
                     settings.get("allow_unknown_metadata", True))
@@ -2658,6 +2676,8 @@ class GatewayBusySessionMixin:
         # Section 4 semantics, identical to the typed step: a non-empty list means
         # "only these"; an empty list means "the whole eligible catalog".
         changes["preferred_models_only"] = bool(changes["models"])
+        changes["model_scope"] = "selected" if changes["models"] else "all_eligible"
+        changes["auto_sync_models"] = not bool(changes["models"])
         return await self._model_routing_confirm_buttons(event, cfg, settings, changes)
 
     async def _model_routing_button_action(self, event, token: str) -> str:

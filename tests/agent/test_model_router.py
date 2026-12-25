@@ -1290,7 +1290,8 @@ def test_report_has_exactly_the_contract_key_set(offline_catalog):
     assert report["catalog"]["state"] in {"ok", "unavailable", "empty"}
     assert set(report["settings"]) == {
         "strategy", "stability_threshold", "allow_unknown_metadata",
-        "cost_optimization", "preferred_models_only", "reliability",
+        "cost_optimization", "preferred_models_only", "model_scope",
+        "auto_sync_models", "reliability",
     }
     assert isinstance(report["settings"]["reliability"], dict)
     assert set(report["request"]) == {

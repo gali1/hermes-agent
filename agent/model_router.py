@@ -994,6 +994,15 @@ class RoutingConfig:
     #: True when the operator wrote the key, so a single-model provider list can stay a no-op
     #: without pretending the default was ``true``.
     preferred_models_only_explicit: bool = False
+    #: Explicit routing mode.  ``all_eligible`` means every eligible model the active
+    #: provider offers (catalog + configured, minus ``exclude`` and deprecated entries) is
+    #: in the pool and discovery happens live at resolve time; ``selected`` means only the
+    #: ``models`` list; empty is the legacy shape (a non-empty list is a preferred pool,
+    #: an empty list with widening allowed is all-eligible).
+    model_scope: str = ""
+    #: True when the all-eligible pool should be kept in sync with the provider catalog
+    #: (informational: ``all_eligible`` discovery is always live; persisted by the wizard).
+    auto_sync_models: bool = False
     cost_optimization: bool = True
     #: A rival must beat the incumbent by MORE than this to take the turn
     #: (ties and borderline wins keep the current model).
@@ -1047,6 +1056,9 @@ class RoutingConfig:
         ) else "automatic"
         cfg.preferred_models_only = _flag("preferred_models_only", cfg.preferred_models_only)
         cfg.preferred_models_only_explicit = "preferred_models_only" in raw
+        scope = str(raw.get("model_scope") or "").strip().lower()
+        cfg.model_scope = scope if scope in MODEL_SCOPES else ""
+        cfg.auto_sync_models = _flag("auto_sync_models", cfg.auto_sync_models)
         cfg.cost_optimization = _flag("cost_optimization", cfg.cost_optimization)
         # ``stability_threshold`` is canonical; ``min_improvement`` is the
         # sibling tree's alias for the same knob.
@@ -1096,6 +1108,8 @@ class RoutingConfig:
             "allow_unknown_metadata": self.allow_unknown_metadata,
             "cost_optimization": self.cost_optimization,
             "preferred_models_only": self.preferred_models_only,
+            "model_scope": self.model_scope,
+            "auto_sync_models": self.auto_sync_models,
             "reliability": dict(self.reliability),
         }
 
@@ -1138,6 +1152,8 @@ ROUTING_KEYS: Tuple[str, ...] = (
     "stability_threshold",
     "models",
     "preferred_models_only",
+    "model_scope",
+    "auto_sync_models",
     "cost_optimization",
     "switch_on_cost",
     "cache_amortize_turns",
@@ -1165,9 +1181,13 @@ ROUTING_STRATEGIES: Tuple[str, ...] = (
     "tool_calls_only",
 )
 
+#: Accepted ``model_scope`` values.  Empty/absent keeps the historical shape.
+MODEL_SCOPES: tuple[str, ...] = ("all_eligible", "selected")
+
 _BOOLEAN_ROUTING_KEYS: Tuple[str, ...] = (
     "enabled",
     "preferred_models_only",
+    "auto_sync_models",
     "cost_optimization",
     "switch_on_cost",
     "allow_unknown_metadata",
@@ -1235,6 +1255,8 @@ def routing_settings(config: Any = None) -> Dict[str, Any]:
         "stability_threshold": float(cfg.stability_threshold),
         "models": _model_names(block),
         "preferred_models_only": bool(cfg.preferred_models_only),
+        "model_scope": cfg.model_scope,
+        "auto_sync_models": bool(cfg.auto_sync_models),
         "cost_optimization": bool(cfg.cost_optimization),
         "switch_on_cost": bool(cfg.switch_on_cost),
         "allow_unknown_metadata": bool(cfg.allow_unknown_metadata),
@@ -1337,6 +1359,13 @@ def validate_routing(block: Any) -> List[str]:
             problems.append(
                 f"smart_model_routing.strategy must be one of "
                 f"{', '.join(ROUTING_STRATEGIES)}, got {strategy!r}")
+
+    if "model_scope" in block:
+        scope = block["model_scope"]
+        if not isinstance(scope, str) or scope.strip().lower() not in MODEL_SCOPES:
+            problems.append(
+                f"smart_model_routing.model_scope must be one of "
+                f"{', '.join(MODEL_SCOPES)}, got {scope!r}")
 
     thresholds = [key for key in ("stability_threshold", "min_improvement") if key in block]
     if len(thresholds) == 2:
@@ -3137,6 +3166,185 @@ def widen_pool(
     return out
 
 
+def configured_model_scope(config: Any) -> str:
+    """The explicit or unambiguous routing scope: ``all_eligible`` | ``selected`` | ``""``.
+
+    ``model_scope`` is authoritative when present.  The legacy shape the wizard used to
+    write for "All eligible models" — an explicitly empty ``models`` list with widening
+    allowed — resolves to ``all_eligible`` too, so an already-saved config starts working
+    without another configure pass.  Everything else (a non-empty declared list, or no
+    list at all) keeps the historical shape and returns ``""``.
+    """
+    block = _routing_section_raw(config)
+    cfg = RoutingConfig.from_dict(block)
+    if cfg.model_scope:
+        return cfg.model_scope
+    if (
+        "models" in block
+        and isinstance(block.get("models"), (list, tuple))
+        and not _model_names(block)
+        and not cfg.preferred_models_only
+    ):
+        return "all_eligible"
+    return ""
+
+
+def _exclude_names(block: dict[str, Any]) -> set:
+    cfg = RoutingConfig.from_dict(block)
+    return {str(item).strip() for item in cfg.exclude if str(item).strip()}
+
+
+def _name_is_excluded(name: str, provider: str, excluded: set) -> bool:
+    if not name:
+        return False
+    if name in excluded:
+        return True
+    return bool(provider and f"{provider}/{name}" in excluded)
+
+
+def _catalog_deprecated(provider: str, name: str) -> bool:
+    """True only when the cached catalog positively marks *name* deprecated."""
+    if not provider or not name:
+        return False
+    try:
+        from agent import models_dev
+
+        info = models_dev.get_model_info(provider, name, allow_network=False)
+    except Exception:  # pragma: no cover - catalog optional / defensive
+        return False
+    return bool(
+        info is not None and str(getattr(info, "status", "") or "").strip().lower() == "deprecated"
+    )
+
+
+def all_eligible_models(
+    config: Any,
+    provider: str,
+    *,
+    current_model: str = "",
+    limit: int = _CATALOG_POOL_LIMIT,
+) -> list[str]:
+    """Every model eligible for ``provider`` under the ``all_eligible`` scope.
+
+    Union, in priority order: the provider/default preferred list, the declared models
+    list (if any), then the provider's models.dev catalog — with ``exclude`` entries and
+    catalog-deprecated models removed before the pool is returned.  Live, cache-only and
+    bounded by *limit*, so a catalog refresh is picked up without re-running configure.
+    """
+    block = _routing_section_raw(config)
+    provider = str(provider or "").strip()
+    excluded = _exclude_names(block)
+    current = str(current_model or "").strip()
+    out: list[str] = []
+    seen: set = set()
+
+    def _add(name: Any) -> None:
+        text = str(name or "").strip()
+        if not text or text in seen:
+            return
+        if _name_is_excluded(text, provider, excluded):
+            return
+        if _catalog_deprecated(provider, text):
+            return
+        seen.add(text)
+        out.append(text)
+
+    preferred = _preferred_models(config, provider)
+    if current and current not in preferred:
+        preferred.insert(0, current)
+    for name in preferred:
+        _add(name)
+    for name in _model_names(block):
+        _add(name)
+    for name in _catalog_models(provider, limit=max(1, int(limit))):
+        _add(name)
+    if limit and len(out) > int(limit):
+        out = out[: int(limit)]
+    return out
+
+
+def routing_model_sync(config: Any, provider: str) -> dict[str, Any]:
+    """Compare the configured pool with what live `all_eligible` discovery offers.
+
+    Read-only diagnostic used by status/configure: counts and names for previously
+    configured models, discovered catalog models, the effective eligible list, entries
+    removed by ``exclude``/deprecation, stale configured entries and eligible models not
+    in the previous pool.  Never raises and never writes.
+    """
+    block = _routing_section_raw(config)
+    provider = str(provider or "").strip()
+    cfg = RoutingConfig.from_dict(block)
+    excluded = _exclude_names(block)
+    configured = _model_names(block)
+    preferred = _preferred_models(config, provider)
+    catalog = _catalog_models(provider)
+    eligible = all_eligible_models(config, provider)
+    universe: list[str] = []
+    for name in list(preferred) + list(configured) + list(catalog):
+        name = str(name or "").strip()
+        if name and name not in universe:
+            universe.append(name)
+    excluded_names = [n for n in universe if _name_is_excluded(n, provider, excluded)]
+    deprecated_names = [
+        n for n in universe
+        if not _name_is_excluded(n, provider, excluded) and _catalog_deprecated(provider, n)
+    ]
+    previous = configured or preferred
+    eligible_set = set(eligible)
+    previous_set = set(previous)
+    return {
+        "provider": provider,
+        "scope": configured_model_scope(config) or ("selected" if (configured or cfg.preferred_models_only) else ""),
+        "configured": configured,
+        "preferred": preferred,
+        "discovered": catalog,
+        "eligible": eligible,
+        "excluded": excluded_names,
+        "deprecated": deprecated_names,
+        "stale": [m for m in previous if m not in eligible_set],
+        "missing": [m for m in eligible if m not in previous_set],
+        "auto_sync": bool(cfg.auto_sync_models),
+    }
+
+
+def routing_readiness(
+    config: Any, provider: str = "", *, current_model: str = ""
+) -> dict[str, Any]:
+    """Configured-vs-operational routing state, computed from the same resolver.
+
+    ``operational`` is true only when routing is enabled **and** at least two candidate
+    models resolve under the effective scope; enabled-but-inert is its own report instead
+    of being shown as working routing.
+    """
+    cfg = RoutingConfig.from_dict(_routing_section_raw(config))
+    prov = _report_provider(config, provider or "")
+    enabled = is_enabled(config)
+    models, source, pool_scope = declared_model_list(
+        config, prov, current_model=current_model
+    )
+    count = len(models)
+    if not enabled:
+        reason = "disabled"
+    elif count == 0:
+        reason = "no_candidates"
+    elif count == 1:
+        reason = "only_one_candidate"
+    else:
+        reason = ""
+    return {
+        "enabled": enabled,
+        "operational": bool(enabled and count >= 2),
+        "candidate_count": count,
+        "candidate_source": source,
+        "pool_scope": pool_scope,
+        "model_scope": configured_model_scope(config),
+        "auto_sync_models": bool(cfg.auto_sync_models),
+        "reason": reason,
+        "candidates": models,
+        "provider": prov,
+    }
+
+
 def _configured_default_model(config: Any, provider: str) -> str:
     """The model config.yaml names as this provider's default (\"\" if none)."""
     if not isinstance(config, dict):
@@ -3292,19 +3500,36 @@ def _declared_pool_scope(config: Any) -> str:
     """
     section = config.get("smart_model_routing") if isinstance(config, dict) else None
     cfg = RoutingConfig.from_dict(section)
+    if cfg.model_scope == "all_eligible":
+        return "all_eligible"
+    if cfg.model_scope == "selected":
+        return "preferred"
     return "preferred" if cfg.preferred_models_only else "preferred+catalog"
 
 
 def declared_model_list(
     config: Any, provider: str, *, current_model: str = ""
 ) -> Tuple[List[str], str, str]:
-    """The declared model ids, with NO catalog read.
+    """The declared model ids, with NO catalog read for the legacy paths.
 
     ``(models, candidate_source, pool_scope)``.  Cheap enough for the per-turn
     hot path: a single-model install must not pay for any metadata lookups.
+
+    ``model_scope: all_eligible`` (and the legacy empty-list/widening shape) resolves
+    the live provider catalog — bounded and cache-only — so routing never collapses to
+    the single configured default model.
     """
     current = str(current_model or "").strip()
+    scope = configured_model_scope(config)
+    if scope == "all_eligible":
+        names = all_eligible_models(config, provider, current_model=current)
+        return names, "all_eligible", "all_eligible"
     specs, source = specs_from_config(config)
+    if scope == "selected":
+        names = [spec.name.strip() for spec in specs if spec.name.strip()]
+        if current and current not in names:
+            names.insert(0, current)
+        return names, source or "selected", "preferred"
     if specs:
         names = [spec.name.strip() for spec in specs if spec.name.strip()]
         if current and current not in names:
@@ -3326,8 +3551,11 @@ def resolve_candidates(
     Returns ``(candidates, candidate_source, pool_scope)``.
 
     * ``explicit_models`` (the CLI's preview override) is the whole set;
+    * ``model_scope: all_eligible`` — or the legacy empty-list shape — discovers the
+      provider's eligible models (catalog + configured, minus ``exclude``);
     * ``smart_model_routing.models`` — or its deprecated ``candidates``
-      equivalent — is used verbatim when present;
+      equivalent — is used verbatim when present (``model_scope: selected`` forces
+      this path);
     * otherwise the provider's configured model list is used, exactly as
       before, with ``preferred_models_only`` deciding whether the catalog may
       be consulted as a fallback.
@@ -3346,7 +3574,34 @@ def resolve_candidates(
         candidates = candidates_from_specs(config, specs, default_provider=provider)
         return candidates, "explicit", "explicit"
 
+    scope = configured_model_scope(config)
+    if scope == "all_eligible":
+        names = all_eligible_models(config, provider, current_model=current)
+        candidates = _candidates_from_pool(config, provider, names)
+        if current and not any(c.model == current for c in candidates):
+            incumbent = candidates_for(provider, [current])
+            candidates.insert(
+                0,
+                incumbent[0]
+                if incumbent
+                else ModelCandidate(provider=provider, model=current, info=None),
+            )
+        return candidates, "all_eligible", "all_eligible"
+
     specs, source = specs_from_config(config)
+    if scope == "selected":
+        if not specs:
+            return [], "selected", "preferred"
+        candidates = candidates_from_specs(config, specs, default_provider=provider)
+        if current and not any(c.model == current for c in candidates):
+            incumbent = candidates_for(provider, [current])
+            candidates.insert(
+                0,
+                incumbent[0]
+                if incumbent
+                else ModelCandidate(provider=provider, model=current, info=None),
+            )
+        return candidates, source or "selected", "preferred"
     if specs:
         candidates = candidates_from_specs(config, specs, default_provider=provider)
         if current and not any(c.model == current for c in candidates):
@@ -3626,7 +3881,7 @@ def route_turn(
         models, _source, pool_scope = declared_model_list(
             config, provider, current_model=current
         )
-        if len(models) <= 1 and pool_scope == "preferred":
+        if len(models) <= 1 and pool_scope != "preferred+catalog":
             return None  # single-model config: no routing overhead (spec §4.1)
 
         candidates, _source, pool_scope = resolve_candidates(
@@ -3906,8 +4161,13 @@ def routing_report(
             candidates=candidates,
         )
         _specs, source = specs_from_config(config)
+        _scope = configured_model_scope(config)
         if candidates is not None:
             source = "explicit"
+        elif _scope == "all_eligible":
+            source = "all_eligible"
+        elif _scope == "selected":
+            source = source or "selected"
         elif not source:
             source = "preferred"
         profile = selection.profile
@@ -3932,6 +4192,11 @@ def routing_report(
         kept_current = False
         eligible_count = 0
         _specs, source = specs_from_config(config)
+        _scope = configured_model_scope(config)
+        if _scope == "all_eligible":
+            source = "all_eligible"
+        elif _scope == "selected" and not source:
+            source = "selected"
 
     if not enabled:
         # Disabled is a strict no-op for execution, but the report still says
