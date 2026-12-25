@@ -35,7 +35,8 @@ DEFAULTS = {
     "watch_roots": ["~/.hermes/scripts", "~/.hermes/plugins", "~/.hermes/skills",
                     "~/.hermes/memories", "~/.hermes/cron", "~/.hermes/scratch"],
     "exclude_names": ["node_modules", "__pycache__", ".venv", "venv", ".git"],
-    "exclude_paths": ["~/.hermes/installs", "~/.hermes/cache/pruned", "~/.hermes/gc-quarantine"],
+    "exclude_paths": ["~/.hermes/installs", "~/.hermes/cache/pruned", "~/.hermes/gc-quarantine",
+                      "/media", "/mnt", "/run/media"],  # media libraries are never archived (hooks included)
     "hook_max_entries": 3000,
     "hook_busy_ms": 8000,
     "block_on_error": True,
