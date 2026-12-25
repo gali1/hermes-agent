@@ -43,6 +43,7 @@ DEFAULTS = {
     "min_free_mb": 50,
     "scan_budget_s": 10.0,
     "hook_max_file_mb": 0,  # hooks archive only explicit paths; everything else is deferred to the watcher
+    "max_file_mb": 16,      # hard cap: files larger than this are never content-archived (any source)
     "reconcile_interval_s": 1800,
     "debounce_s": 0.5,
     "tools": ["terminal", "write_file", "patch", "execute_code"],
@@ -575,21 +576,25 @@ class Store:
                                         version_id=None, note="unreadable"))
                 continue
             if e["type"] == "file":
-                if p not in essential and hook_limit is not None and (
+                hard = int(self.cfg.get("max_file_mb") or 0) << 20
+                if hard and s.st_size > hard:
+                    e["note"] = f"contents not archived (size above max_file_mb={self.cfg['max_file_mb']})"
+                elif p not in essential and hook_limit is not None and (
                         s.st_size > hook_limit or (t0 and time.monotonic() > t0)):
                     e["note"] = "deferred: contents archived later by the watcher"  # keep hooks fast (30 s bound)
                     new_entries.append(e)
                     continue
-                try:
-                    e["version_id"] = self.archive_file(p, s, op_id, task, durable=(p in essential))
-                except FileNotFoundError:
-                    continue  # vanished between scan and read; the next scan records the delete
-                except Exception as ex:
-                    if p in essential:
-                        raise
-                    e["note"] = f"contents not captured: {type(ex).__name__}: {ex}"
-                    uncaptured.append(p)
-                    self.log_error(f"{p}: {e['note']}")
+                else:
+                    try:
+                        e["version_id"] = self.archive_file(p, s, op_id, task, durable=(p in essential))
+                    except FileNotFoundError:
+                        continue  # vanished between scan and read; the next scan records the delete
+                    except Exception as ex:
+                        if p in essential:
+                            raise
+                        e["note"] = f"contents not captured: {type(ex).__name__}: {ex}"
+                        uncaptured.append(p)
+                        self.log_error(f"{p}: {e['note']}")
             elif e["type"] == "special":
                 e["note"] = "metadata only (never read)"
             new_entries.append(e)
