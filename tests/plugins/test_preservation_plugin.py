@@ -130,3 +130,56 @@ def test_hermes_archive_cli_requires_plugin_enabled(tmp_path):
                        cwd=str(_PLUGIN_DIR.parents[1]), env=env, capture_output=True, text=True, timeout=180)
     assert r.returncode != 0
     assert "archive" in (r.stdout + r.stderr)
+
+
+def test_prune_retention_age_rule_and_size_cap(pres_root):
+    import time as _time
+
+    store_mod = _load_store()
+    s = store_mod.Store()
+    work = pres_root / "work"
+    work.mkdir()
+    old_f = work / "old.py"
+    old_f.write_text("print('old')\n" * 500)
+    s.capture([str(old_f)], phase="before", source="test")
+
+    old = _time.time() - 30 * 86400
+    with s.sdb() as c:
+        c.execute("UPDATE snapshots SET ts=?", (old,))
+        c.execute("UPDATE changes SET ts=?", (old,))
+        c.execute("UPDATE operations SET started=?", (old,))
+    with s.adb() as c:
+        c.execute("UPDATE file_versions SET ts=?", (old,))
+        c.execute("UPDATE file_events SET ts=?", (old,))
+
+    pre = s.prune_retention(apply=False)
+    assert pre["structure_old"]["snapshots"] == 1
+    assert pre["archive_old"]["versions"] == 1
+    assert "applied" not in pre
+
+    res = s.prune_retention(apply=True)
+    assert res["applied"] is True
+    with s.sdb() as c:
+        assert c.execute("SELECT COUNT(*) FROM snapshots").fetchone()[0] == 0
+        assert c.execute("SELECT COUNT(*) FROM entries").fetchone()[0] == 0
+    with s.adb() as c:
+        assert c.execute("SELECT COUNT(*) FROM file_versions").fetchone()[0] == 0
+        assert c.execute("SELECT COUNT(*) FROM file_blobs").fetchone()[0] == 0
+        assert c.execute("SELECT COUNT(*) FROM files").fetchone()[0] == 0
+
+    # a fresh row survives the 7-day rule, but an over-tight cap trims it anyway
+    new_f = work / "new.py"
+    new_f.write_text("print('new')\n")
+    s.capture([str(new_f)], phase="before", source="test")
+    assert s.prune_retention(days=7, max_mb=1024, apply=False)["archive_old"]["versions"] == 0
+    res = s.prune_retention(days=7, max_mb=1024, apply=True)
+    with s.adb() as c:
+        assert c.execute("SELECT COUNT(*) FROM file_versions").fetchone()[0] == 1
+        assert c.execute("SELECT COUNT(*) FROM files").fetchone()[0] == 1
+    res = s.prune_retention(days=7, max_mb=0.01, apply=True)
+    assert res["applied"] is True
+    with s.adb() as c:
+        assert c.execute("SELECT COUNT(*) FROM file_versions").fetchone()[0] == 0
+        assert c.execute("SELECT COUNT(*) FROM file_blobs").fetchone()[0] == 0
+    with s.sdb() as c:
+        assert c.execute("SELECT COUNT(*) FROM entries").fetchone()[0] == 0
