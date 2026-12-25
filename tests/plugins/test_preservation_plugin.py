@@ -193,3 +193,18 @@ def test_media_tree_is_excluded_from_archive(pres_root):
     assert r["files"] == 0 and r["entries"] == 0
     with s.sdb() as c:
         assert c.execute("SELECT COUNT(*) FROM entries").fetchone()[0] == 0
+
+
+def test_large_file_is_never_content_archived(pres_root):
+    store_mod = _load_store()
+    s = store_mod.Store(cfg={"max_file_mb": 1})
+    big = pres_root / "big.bin"
+    big.write_bytes(b"x" * (2 << 20))
+    r = s.capture([str(big)], phase="before", source="test")
+    assert r["entries"] == 1
+    with s.adb() as c:
+        assert c.execute("SELECT COUNT(*) FROM file_versions").fetchone()[0] == 0
+        assert c.execute("SELECT COUNT(*) FROM file_blobs").fetchone()[0] == 0
+    with s.sdb() as c:
+        note = c.execute("SELECT note FROM entries WHERE path=?", (str(big),)).fetchone()[0]
+    assert note and "max_file_mb" in note
