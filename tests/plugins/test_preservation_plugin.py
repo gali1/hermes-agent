@@ -183,3 +183,13 @@ def test_prune_retention_age_rule_and_size_cap(pres_root):
         assert c.execute("SELECT COUNT(*) FROM file_blobs").fetchone()[0] == 0
     with s.sdb() as c:
         assert c.execute("SELECT COUNT(*) FROM entries").fetchone()[0] == 0
+
+
+def test_media_tree_is_excluded_from_archive(pres_root):
+    store_mod = _load_store()
+    s = store_mod.Store()
+    assert s.excluded("/media/ext_prime_1/z_ext_prime_1/Movies/x.mkv")
+    r = s.capture(["/media/ext_prime_1"], phase="before", source="test")
+    assert r["files"] == 0 and r["entries"] == 0
+    with s.sdb() as c:
+        assert c.execute("SELECT COUNT(*) FROM entries").fetchone()[0] == 0
