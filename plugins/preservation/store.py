@@ -13,6 +13,7 @@ import re
 import shutil
 import sqlite3
 import stat as st_
+import sys
 import tempfile
 import time
 import uuid
@@ -91,8 +92,22 @@ CREATE INDEX IF NOT EXISTS fe_file ON file_events(file_id, ts);
 
 
 def hermes_root() -> Path:
-    """Shared root for every profile (profiles live in ~/.hermes/profiles/<n>)."""
-    return Path(os.environ.get("HERMES_PRESERVATION_ROOT") or Path.home() / ".hermes")
+    """Shared root for every profile (profiles live in ~/.hermes/profiles/<n>).
+
+    Windows Hermes homes live at %LOCALAPPDATA%\\hermes (hermes_constants default), not
+    %USERPROFILE%\\.hermes — follow that so the DBs sit beside config.yaml.
+    """
+    explicit = os.environ.get("HERMES_PRESERVATION_ROOT")
+    if explicit:
+        return Path(explicit)
+    if sys.platform == "win32":
+        env_home = os.environ.get("HERMES_HOME", "").strip()
+        if env_home:
+            return Path(env_home).expanduser()
+        base = os.environ.get("LOCALAPPDATA", "").strip()
+        if base:
+            return Path(base) / "hermes"
+    return Path.home() / ".hermes"
 
 
 def load_config(root: Path | None = None) -> dict:
