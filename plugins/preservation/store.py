@@ -109,6 +109,14 @@ def _sha_bytes(b: bytes) -> str:
     return hashlib.sha256(b).hexdigest()
 
 
+def _i64(v):
+    """SQLite INTEGER is signed 64-bit; Windows st_dev / st_ino are unsigned and can exceed it."""
+    if v is None:
+        return None
+    v = int(v) & ((1 << 64) - 1)
+    return v - (1 << 64) if v >= (1 << 63) else v
+
+
 def _nid() -> str:
     return uuid.uuid4().hex[:16]
 
@@ -351,6 +359,7 @@ class Store:
     def archive_file(self, path, st, op_id=None, task=None, force=False, durable=False):
         """Archive current contents of one regular file. Returns version id (existing or new)."""
         sha, size, raw, src, cleanup, flagged = self._stable_hash(path, st)
+        dev, ino = _i64(st.st_dev), _i64(st.st_ino)
         try:
             with self.adb() as ac:
                 with self.txn(ac, full_sync=durable):
@@ -360,7 +369,7 @@ class Store:
                     source_file = None
                     if row is None:  # rename / move / copy detection
                         cand = ac.execute("SELECT * FROM files WHERE dev=? AND ino=? AND cur_path!=? AND deleted=0",
-                                          (st.st_dev, st.st_ino, path)).fetchall()
+                                          (dev, ino, path)).fetchall()
                         if not cand:
                             cand = ac.execute(
                                 "SELECT f.* FROM files f JOIN file_versions v ON v.file_id=f.id WHERE v.sha256=? AND f.cur_path!=? "
@@ -369,13 +378,13 @@ class Store:
                         if moved:
                             row = moved[0]
                             ac.execute("UPDATE files SET cur_path=?, filename=?, dev=?, ino=? WHERE id=?",
-                                       (path, Path(path).name, st.st_dev, st.st_ino, row["id"]))
+                                       (path, Path(path).name, dev, ino, row["id"]))
                             ac.execute("INSERT INTO file_events(file_id,kind,op_id,details,ts) VALUES(?,?,?,?,?)",
                                        (row["id"], "rename", op_id, json.dumps({"from": row["cur_path"], "to": path}), time.time()))
                         elif cand:
                             source_file = cand[0]["id"]
-                    elif row["ino"] != st.st_ino or row["dev"] != st.st_dev:
-                        ac.execute("UPDATE files SET dev=?, ino=? WHERE id=?", (st.st_dev, st.st_ino, row["id"]))
+                    elif row["ino"] != ino or row["dev"] != dev:
+                        ac.execute("UPDATE files SET dev=?, ino=? WHERE id=?", (dev, ino, row["id"]))
                     last = None
                     if row is not None:
                         last = ac.execute("SELECT id, sha256 FROM file_versions WHERE file_id=? ORDER BY ts DESC, rowid DESC LIMIT 1",
@@ -389,7 +398,7 @@ class Store:
                         fid = _nid()
                         ac.execute("INSERT INTO files VALUES(?,?,?,?,?,?,?,?,?,?,0,?)",
                                    (fid, path, path, Path(path).name, Path(path).suffix.lower() or "", lang, desc, now,
-                                    st.st_dev, st.st_ino, source_file))
+                                    dev, ino, source_file))
                         ac.execute("INSERT INTO file_events(file_id,kind,op_id,details,ts) VALUES(?,?,?,?,?)",
                                    (fid, "archive", op_id, json.dumps({"copy_of": source_file} if source_file else {}), now))
                     else:
@@ -444,8 +453,8 @@ class Store:
         typ = ("symlink" if st_.S_ISLNK(m) else "dir" if st_.S_ISDIR(m) else "file" if st_.S_ISREG(m) else "special")
         target = os.readlink(path) if typ == "symlink" else None
         x = self._xattrs(path)
-        return dict(path=path, name=os.path.basename(path), parent=os.path.dirname(path), type=typ, dev=st.st_dev,
-                    ino=st.st_ino, nlink=st.st_nlink, mode=st_.S_IMODE(m), uid=st.st_uid, gid=st.st_gid,
+        return dict(path=path, name=os.path.basename(path), parent=os.path.dirname(path), type=typ, dev=_i64(st.st_dev),
+                    ino=_i64(st.st_ino), nlink=st.st_nlink, mode=st_.S_IMODE(m), uid=st.st_uid, gid=st.st_gid,
                     atime_ns=st.st_atime_ns, mtime_ns=st.st_mtime_ns, ctime_ns=st.st_ctime_ns,
                     size=st.st_size, target=target, xattrs=x, version_id=None, note=None)
 
@@ -688,7 +697,8 @@ def _like(p):
 
 
 def _same(k, s, path):
-    return (k["type"] != "deleted" and k["ino"] == s.st_ino and k["dev"] == s.st_dev and k["size"] == s.st_size
+    return (k["type"] != "deleted" and k["ino"] == _i64(s.st_ino) and k["dev"] == _i64(s.st_dev)
+            and k["size"] == s.st_size
             and k["mtime_ns"] == s.st_mtime_ns and k["mode"] == st_.S_IMODE(s.st_mode)
             and k["uid"] == s.st_uid and k["gid"] == s.st_gid
             and (k["type"] != "symlink" or k["target"] == _rl(path)))
