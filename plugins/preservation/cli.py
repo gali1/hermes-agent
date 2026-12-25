@@ -127,7 +127,7 @@ def restore_structure(s: Store, snap_id, prefixes=None, apply=False, overwrite=F
         e = target[p]
         if not os.path.lexists(p) or e["type"] == "unreadable":
             continue
-        with contextlib.suppress(OSError):
+        with contextlib.suppress(OSError, AttributeError):  # os.chown is absent on Windows
             os.chown(p, e["uid"], e["gid"], follow_symlinks=False)
         if e["uid"] != os.lstat(p).st_uid or e["gid"] != os.lstat(p).st_gid:
             report.append(("ownership-not-restored", p))
@@ -137,7 +137,7 @@ def restore_structure(s: Store, snap_id, prefixes=None, apply=False, overwrite=F
         with contextlib.suppress(OSError):
             os.utime(p, ns=(e["atime_ns"], e["mtime_ns"]), follow_symlinks=False)
         for k, v in (json.loads(e["xattrs"]) if e["xattrs"] else {}).items():
-            with contextlib.suppress(OSError):
+            with contextlib.suppress(OSError, AttributeError):  # os.setxattr is absent on Windows
                 os.setxattr(p, k, bytes.fromhex(v), follow_symlinks=False)
     for p, e in target.items():  # verify
         if os.path.lexists(p) and e["type"] in ("file", "dir"):
