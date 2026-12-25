@@ -1691,7 +1691,26 @@ def _print_routing_status(config: dict, *, saved_note: bool | None = None) -> No
         provider = str(model_section.get("provider") or "").strip()
 
     state = "ON" if cfg.enabled else "OFF"
+    ready = router.routing_readiness(config)
+    if ready["operational"]:
+        status_line = f"OPERATIONAL ({ready['candidate_count']} eligible candidates)"
+    elif ready["enabled"]:
+        status_line = f"INACTIVE ({ready['reason']}: {ready['candidate_count']} eligible, need at least 2)"
+    else:
+        status_line = "DISABLED"
+    scope = ready["model_scope"] or (
+        "all_eligible" if ready["candidate_source"] == "all_eligible"
+        else "selected" if (cfg.preferred_models_only or ready["candidate_source"] in ("models", "candidates", "selected"))
+        else "legacy"
+    )
+    scope_label = {
+        "all_eligible": "all eligible models (live catalog discovery)",
+        "selected": "only selected models",
+    }.get(scope, "legacy (configured pool)")
     print(f"\n  Dynamic model selection: {state}")
+    print(f"  routing status:           {status_line}")
+    print(f"  model scope:              {scope_label}")
+    print(f"  auto-sync models:         {'yes' if (cfg.auto_sync_models or scope == 'all_eligible') else 'no'}")
     print(f"  strategy:                 {cfg.strategy}")
     print(f"  preferred models only:    {'yes' if cfg.preferred_models_only else 'no'}")
     print(f"  cost optimization:        {'yes' if cfg.cost_optimization else 'no'}")
@@ -1702,10 +1721,8 @@ def _print_routing_status(config: dict, *, saved_note: bool | None = None) -> No
         print(f"  never auto-select:        {', '.join(cfg.exclude)}")
     if not cfg.allow_unknown_metadata:
         print("  unknown metadata:         strict (a missing required capability disqualifies)")
-    models = []
-    source = ""
-    if provider:
-        models, source, _scope = router.declared_model_list(config, provider)
+    models = list(ready["candidates"])
+    source = ready["candidate_source"]
     print(f"  stability threshold:      {cfg.stability_threshold}")
     # Defect H: a rate written by the wizard or `--reliability` must be readable back.
     # `(none)` is printed explicitly, so "no declarations" is a fact, not a blank line.
@@ -1715,8 +1732,7 @@ def _print_routing_status(config: dict, *, saved_note: bool | None = None) -> No
         # scales the active strategy profile (Defect J) is visible where it is read.
         print(f"  scoring weights:          {_routing_compact_map(cfg.weights)}")
     print(f"  provider:                 {provider or '(none configured)'}")
-    if source:
-        print(f"  candidate source:         {source}")
+    print(f"  candidate source:         {source}")
     # A property of the PROCESS, not of this renderer: `status` never reads the
     # catalog, so without this row a dead catalog is invisible exactly where an
     # operator looks.
@@ -1735,7 +1751,7 @@ def _print_routing_status(config: dict, *, saved_note: bool | None = None) -> No
     for warning in router.reliability_declaration_warnings(section or {}, provider=provider):
         print(f"  ⚠ {warning}")
 
-    if provider and not cfg.preferred_models_only:
+    if provider and ready["pool_scope"] == "preferred+catalog":
         pool = router.widen_pool(provider, models)
         if len(pool) > len(models):
             print(
@@ -1744,12 +1760,36 @@ def _print_routing_status(config: dict, *, saved_note: bool | None = None) -> No
                 "                            can serve the request"
             )
 
-    if len(models) <= 1:
+    if scope == "all_eligible" and provider:
+        sync = router.routing_model_sync(config, provider)
+        previous = sync["configured"] or sync["preferred"]
+        print("  model synchronization:    live discovery from provider catalog")
+        print(f"    previous pool:          {len(previous)} model(s)")
+        print(f"    discovered catalog:     {len(sync['discovered'])} model(s)")
+        print(f"    eligible:               {len(sync['eligible'])} model(s)")
+        print(f"    excluded:               {len(sync['excluded'])}"
+              + (f" ({', '.join(sync['excluded'])})" if sync["excluded"] else ""))
+        print(f"    deprecated:             {len(sync['deprecated'])}")
+        print(f"    stale entries:          {len(sync['stale'])}"
+              + (f" ({', '.join(sync['stale'])})" if sync["stale"] else ""))
+        print(f"    missing vs previous:    {len(sync['missing'])}")
+
+    if cfg.enabled and not ready["operational"]:
+        print("\n  ROUTING VALIDATION FAILED — dynamic routing is enabled but cannot operate.")
+        print(f"  reason: {ready['reason']} — {ready['candidate_count']} eligible candidate(s),"
+              " minimum is 2.")
+        if scope == "all_eligible":
+            print("  action: refresh the provider catalog (`hermes model routing refresh`) or add")
+            print(f"          another model for {provider or 'the active provider'}.")
+        else:
+            print("  action: select at least one more model with `hermes model routing configure`,")
+            print("          or choose All eligible models to route across the provider catalog.")
+    elif not cfg.enabled and len(models) <= 1:
         print(
-            "\n  note: fewer than two models are configured for this provider, so\n"
-            "        routing stays inert even when enabled. List more models under\n"
-            f"        providers.{provider or '<provider>'}.models (or model.preferred_models)\n"
-            "        to give it something to choose between."
+            "\n  note: fewer than two models are configured for this provider, so routing\n"
+            "        would stay inert even when enabled. List more models under\n"
+            f"        providers.{provider or '<provider>'}.models (or model.preferred_models),\n"
+            "        or choose All eligible models to discover the provider catalog."
         )
     if saved_note:
         print("  Saved in: config.yaml (smart_model_routing)\n")
@@ -1906,20 +1946,28 @@ def _routing_compact_map(mapping) -> str:
     return ", ".join(parts)
 
 
-def _print_routing_settings(label: str, settings: dict) -> None:
+def _print_routing_settings(label: str, settings: dict, resolved: list | None = None) -> None:
     """One compact state block, for the before/after summary."""
-    mode = "only selected models" if settings.get("preferred_models_only") else "all eligible models"
-    models = settings.get("models") or []
+    scope = settings.get("model_scope") or ""
+    if scope == "all_eligible":
+        mode = "all eligible models (live catalog discovery)"
+    elif scope == "selected":
+        mode = "only selected models"
+    else:
+        mode = "only selected models" if settings.get("preferred_models_only") else "all eligible models (legacy preferred-first)"
+    models = list(resolved) if resolved is not None else list(settings.get("models") or [])
     listed = ", ".join(models) if models else "(none — whole eligible catalog)"
     excluded = settings.get("exclude") or []
     print(f"  {label}")
     print(f"    enabled:             {'ON' if settings.get('enabled') else 'OFF'}")
+    print(f"    model scope:         {mode}")
+    print(f"    auto-sync models:    {'yes' if settings.get('auto_sync_models') else 'no'}")
     print(f"    strategy:            {settings.get('strategy')}")
     print(f"    stability threshold: {settings.get('stability_threshold')}")
     print(f"    cost optimization:   {'yes' if settings.get('cost_optimization') else 'no'}")
     print(f"    mid-session cost:    {'yes' if settings.get('switch_on_cost') else 'no'}")
     print(f"    models:              {mode}")
-    print(f"    list ({len(models)}):              {listed}")
+    print(f"    candidates ({len(models)}):           {listed}")
     print(f"    never auto-select:   {', '.join(excluded) if excluded else '(none)'}")
     print(f"    unknown metadata:    "
           f"{'allowed (unknown stays unknown, penalised)' if settings.get('allow_unknown_metadata', True) else 'strict (missing metadata disqualifies)'}")
@@ -1977,9 +2025,17 @@ def _routing_configure_common(args, config):
             return 2
         changes["models"] = requested
         changes["preferred_models_only"] = True
+        block = config.get("smart_model_routing") if isinstance(config, dict) else None
+        if isinstance(block, dict) and block.get("model_scope"):
+            # An explicit list overrides an earlier all-eligible scope.
+            changes["model_scope"] = "selected"
+            if "auto_sync_models" in block:
+                changes["auto_sync_models"] = False
     elif all_models:
         changes["models"] = []
         changes["preferred_models_only"] = False
+        changes["model_scope"] = "all_eligible"
+        changes["auto_sync_models"] = True
 
     if getattr(args, "strategy", None):
         changes["strategy"] = args.strategy
@@ -2090,8 +2146,18 @@ def _routing_configure_common(args, config):
         return 0
 
     before = router.routing_settings(config)
-    _print_routing_settings("before:", before)
-    _print_routing_settings("after:", result.get("settings") or {})
+    after_settings = result.get("settings") or {}
+    provider = _routing_provider(config)
+    try:
+        before_models = router.declared_model_list(config, provider)[0]
+        after_config = dict(config)
+        after_config["smart_model_routing"] = result.get("block") or after_settings
+        after_models = router.declared_model_list(after_config, provider)[0]
+    except Exception:  # pragma: no cover - defensive
+        before_models = list(before.get("models") or [])
+        after_models = list(after_settings.get("models") or [])
+    _print_routing_settings("before:", before, before_models)
+    _print_routing_settings("after:", after_settings, after_models)
     if not result.get("changed"):
         print("\n  No change — config.yaml already says that.\n")
         return 0
@@ -2126,7 +2192,7 @@ def _routing_configure_interactive(args, config) -> int:
             "  to choose between. Run `hermes model` first.\n"
         )
         return 0
-    known, source = _routing_known_models(config, provider)
+    known, _source = _routing_known_models(config, provider)
 
     # 2. Enable or disable.
     state = "ON" if before["enabled"] else "OFF"
@@ -2144,7 +2210,8 @@ def _routing_configure_interactive(args, config) -> int:
         changes["enabled"] = False
 
     # 3. Mode: whole eligible catalog, or only the user's list.
-    mode_default = 1 if before["preferred_models_only"] else 0
+    before_scope = router.configured_model_scope(config)
+    mode_default = 1 if (before["preferred_models_only"] and before_scope != "all_eligible") else 0
     idx = _routing_ask_choice(
         "Route across:",
         ["All eligible models", "Only my selected models"],
@@ -2181,9 +2248,18 @@ def _routing_configure_interactive(args, config) -> int:
                 break
         changes["models"] = selected
         changes["preferred_models_only"] = True
+        if before_scope == "all_eligible":
+            # Explicit selection overrides an earlier all-eligible scope.
+            changes["model_scope"] = "selected"
+            if isinstance(config.get("smart_model_routing"), dict) and \
+                    "auto_sync_models" in config["smart_model_routing"]:
+                changes["auto_sync_models"] = False
     else:
-        changes["models"] = []
-        changes["preferred_models_only"] = False
+        if before_scope != "all_eligible" or before["preferred_models_only"]:
+            changes["models"] = []
+            changes["preferred_models_only"] = False
+            changes["model_scope"] = "all_eligible"
+            changes["auto_sync_models"] = True
 
     # 5. Preferences — only knobs the engine actually reads.
     strategies = [key for key, _label in _STRATEGY_CHOICES]
@@ -2198,7 +2274,8 @@ def _routing_configure_interactive(args, config) -> int:
     changes["strategy"] = strategies[idx]
 
     raw = _routing_ask_text(
-        f"Stability threshold 0-1 (Enter keeps {before['stability_threshold']}): "
+        f"Stability threshold 0-1 (Enter keeps {before['stability_threshold']}) — how much "
+        "better a rival must score before switching; lower adapts faster, higher stays put: "
     )
     if raw is None:
         return _routing_cancelled()
@@ -2325,21 +2402,35 @@ def _routing_configure_interactive(args, config) -> int:
     base_block = config.get("smart_model_routing")
     merged = dict(base_block) if isinstance(base_block, dict) else {}
     merged.update(changes)
+    after_config = dict(config)
+    after_config["smart_model_routing"] = merged
     after = router.routing_settings({"smart_model_routing": merged})
+    before_models, _before_source, _bs = router.declared_model_list(config, provider)
+    after_models, after_source, after_scope = router.declared_model_list(
+        after_config, provider
+    )
     print("\n  ── Summary ──\n")
-    _print_routing_settings("before:", before)
+    _print_routing_settings("before:", before, before_models)
     print()
-    _print_routing_settings("after:", after)
+    _print_routing_settings("after:", after, after_models)
     print()
     try:
         preview = router.routing_preview(
-            _ROUTING_PREVIEW_PROMPT, {"smart_model_routing": merged}, provider=provider
+            _ROUTING_PREVIEW_PROMPT, after_config, provider=provider
         )
     except Exception as err:  # pragma: no cover - preview is total by contract
         preview = {"request": {}, "selected": "", "reason": f"preview failed: {err}"}
     _print_routing_preview(preview)
-    if source:
-        print(f"  candidate source: {source}")
+    print(f"  candidate source: {after_source}")
+    if after_scope == "all_eligible":
+        sync = router.routing_model_sync(after_config, provider)
+        previous = sync["configured"] or sync["preferred"]
+        print("  MODEL SYNCHRONIZATION:")
+        print(f"    previous pool:  {len(previous)} model(s)")
+        print(f"    discovered:     {len(sync['discovered'])} model(s)")
+        print(f"    eligible:       {len(sync['eligible'])} model(s)")
+        print(f"    excluded:       {len(sync['excluded'])} model(s)")
+        print(f"    stale entries:  {len(sync['stale'])}, missing vs previous: {len(sync['missing'])}")
 
     # Validate + diff against the ORIGINAL block, before touching the file: a
     # value the validator rejects fails here with its own message, and a pass
@@ -2353,11 +2444,28 @@ def _routing_configure_interactive(args, config) -> int:
         print("\n  No change — config.yaml already says that.\n")
         return 0
 
-    # 7. Confirm.
-    print()
-    if not bool(getattr(args, "yes", False)):
-        if not _routing_confirm("Save these settings?", default=False):
-            return _routing_cancelled()
+    # 6b. Validation gate: an enabled-but-inert configuration needs an explicit
+    #     "save anyway" instead of being reported as a successful save.
+    readiness = router.routing_readiness(after_config)
+    invalid = bool(readiness["enabled"]) and not readiness["operational"]
+    if invalid:
+        print("\n  ROUTING VALIDATION FAILED — dynamic routing is enabled but cannot operate.")
+        print(f"  reason: {readiness['reason']} — {readiness['candidate_count']} eligible"
+              " candidate(s), minimum is 2.")
+        if readiness["model_scope"] == "all_eligible" or after_scope == "all_eligible":
+            print("  action: refresh the provider catalog (`hermes model routing refresh`) or add")
+            print(f"          another model for {provider}.")
+        else:
+            print("  action: select at least one more model, or choose All eligible models.")
+        if not bool(getattr(args, "yes", False)):
+            if not _routing_confirm("Save anyway?", default=False):
+                return _routing_cancelled()
+    else:
+        # 7. Confirm.
+        print()
+        if not bool(getattr(args, "yes", False)):
+            if not _routing_confirm("Save these settings?", default=False):
+                return _routing_cancelled()
 
     # 8. Save through the shared writer, then report what landed on disk.
     try:
@@ -2535,6 +2643,8 @@ def cmd_model_routing(args):
                 section["switch_on_cost"] = True
             if getattr(args, "all_models", False):
                 section["preferred_models_only"] = False
+                section["model_scope"] = "all_eligible"
+                section["auto_sync_models"] = True
 
         # Turning routing ON is the one routing action that changes behaviour on
         # every later turn, so a human present at a terminal must see what it

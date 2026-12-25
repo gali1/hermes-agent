@@ -2169,9 +2169,14 @@ display:
 #   enabled: true
 #   strategy: automatic            # automatic | cost | quality | tool_calls_only
 #   stability_threshold: 0.15      # a rival must beat the incumbent by MORE than this
+#   model_scope: all_eligible      # all_eligible | selected (live catalog discovery
+#                                  # vs only the models list; overrides preferred_models_only)
+#   auto_sync_models: true         # marker written with all_eligible; discovery is live
 #   models:                        # the pool; bare names or provider/model
 #     - opencode-zen/deepseek-v4.1-flash
 #     - opencode-zen/gpt-6-luna
+#   exclude:                       # never auto-select (also removed from all_eligible)
+#     - opencode-zen/gpt-5.4-pro
 #   switch_on_cost: false          # allow a mid-session switch to a CHEAPER model
 #   weights:                       # optional; see "weights" below
 #     capability: 0.45

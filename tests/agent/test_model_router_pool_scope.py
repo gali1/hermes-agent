@@ -262,3 +262,123 @@ def test_history_estimate_never_raises():
     assert mr._conversation_token_estimate([]) == 0
     assert isinstance(mr._conversation_token_estimate(["not-a-message"]), int)
     assert isinstance(mr._conversation_token_estimate([{"role": "user"}]), int)
+
+
+# ---------------------------------------------------------------------------
+# model_scope: all_eligible — live discovery, exclusions, readiness
+# ---------------------------------------------------------------------------
+
+
+def _all_eligible_config(models=(), *, exclude=(), model_scope="all_eligible",
+                         default="weak", provider="test", preferred_only=False):
+    block = {
+        "enabled": True,
+        "preferred_models_only": preferred_only,
+        "models": list(models),
+    }
+    if model_scope:
+        block["model_scope"] = model_scope
+    if exclude:
+        block["exclude"] = list(exclude)
+    return {
+        "smart_model_routing": block,
+        "model": {"provider": provider, "default": default},
+        "providers": {provider: {"models": list(models) or [default]}},
+    }
+
+
+def test_all_eligible_scope_discovers_the_provider_catalog(monkeypatch):
+    monkeypatch.setattr(mr, "_catalog_models", lambda provider, limit=60: [
+        "weak", "strong", "pricey", "vision",
+    ])
+    cfg = _all_eligible_config([])
+    names, source, scope = mr.declared_model_list(cfg, "test", current_model="weak")
+    assert source == "all_eligible"
+    assert scope == "all_eligible"
+    assert names[0] == "weak"                    # incumbent/preferred first
+    assert {"strong", "pricey", "vision"} <= set(names)
+
+
+def test_all_eligible_excludes_never_auto_select(monkeypatch):
+    monkeypatch.setattr(mr, "_catalog_models", lambda provider, limit=60: [
+        "weak", "strong", "pricey",
+    ])
+    cfg = _all_eligible_config([], exclude=["strong", "test/pricey"])
+    names, source, scope = mr.declared_model_list(cfg, "test")
+    assert source == "all_eligible" and scope == "all_eligible"
+    assert "strong" not in names and "pricey" not in names
+    assert "weak" in names
+
+
+def test_legacy_empty_models_with_widening_reads_as_all_eligible(monkeypatch):
+    monkeypatch.setattr(mr, "_catalog_models", lambda provider, limit=60: [
+        "weak", "strong",
+    ])
+    cfg = {
+        "smart_model_routing": {
+            "enabled": True, "models": [], "preferred_models_only": False,
+        },
+        "model": {"provider": "test", "default": "weak"},
+    }
+    names, source, scope = mr.declared_model_list(cfg, "test")
+    assert source == "all_eligible" and scope == "all_eligible"
+    assert "strong" in names
+
+
+def test_selected_scope_never_reaches_the_catalog(monkeypatch):
+    monkeypatch.setattr(mr, "_catalog_models", lambda provider, limit=60: [
+        "weak", "strong", "vision",
+    ])
+    cfg = _all_eligible_config(["weak", "strong"], model_scope="selected",
+                               preferred_only=True)
+    names, source, scope = mr.declared_model_list(cfg, "test")
+    assert source == "models"
+    assert scope == "preferred"
+    assert names == ["weak", "strong"]
+    assert "vision" not in names
+
+
+def test_all_eligible_route_turn_selects_from_the_catalog(patched_candidates, monkeypatch):
+    monkeypatch.setattr(mr, "_catalog_models", lambda provider, limit=60: [
+        "weak", "strong",
+    ])
+    cfg = _all_eligible_config([])
+    agent = _StubAgent(model="weak")
+    decision = mr.route_turn(agent, "What is 15 multiplied by 8?", config=cfg)
+    assert decision is not None
+    assert decision.model in {"weak", "strong"}
+    assert any("strong" in call for call in patched_candidates)
+
+
+def test_readiness_reports_enabled_but_not_operational():
+    cfg = _all_eligible_config(["weak"], model_scope="selected", preferred_only=True)
+    ready = mr.routing_readiness(cfg, "test")
+    assert ready["enabled"] is True
+    assert ready["operational"] is False
+    assert ready["candidate_count"] == 1
+    assert ready["reason"] == "only_one_candidate"
+
+
+def test_readiness_reports_operational_when_the_scope_resolves_two(monkeypatch):
+    monkeypatch.setattr(mr, "_catalog_models", lambda provider, limit=60: [
+        "weak", "strong",
+    ])
+    cfg = _all_eligible_config([])
+    ready = mr.routing_readiness(cfg, "test")
+    assert ready["enabled"] is True and ready["operational"] is True
+    assert ready["candidate_count"] == 2
+    assert ready["candidate_source"] == "all_eligible"
+
+
+def test_sync_report_reconciles_discovered_excluded_and_missing(monkeypatch):
+    monkeypatch.setattr(mr, "_catalog_models", lambda provider, limit=60: [
+        "weak", "strong", "pricey",
+    ])
+    cfg = _all_eligible_config(["weak"], exclude=["pricey"])
+    sync = mr.routing_model_sync(cfg, "test")
+    assert sync["discovered"] == ["weak", "strong", "pricey"]
+    assert "pricey" in sync["excluded"]
+    assert "pricey" not in sync["eligible"]
+    assert "strong" in sync["eligible"]
+    assert "strong" in sync["missing"]
+    assert sync["stale"] == []

@@ -382,7 +382,9 @@ def test_interactive_sets_every_advanced_setting(home, capsys, interactive):
 
     out = capsys.readouterr().out
     assert any("Advanced selection rules:" in q for q in script.asked)
-    assert "Save these settings?" in " ".join(script.asked)
+    # Excluding model-b and model-c leaves one candidate under this provider, so the
+    # validation gate asks explicitly instead of reporting a normal save.
+    assert "Save anyway?" in " ".join(script.asked)
     assert "── Summary ──" in out
 
 
