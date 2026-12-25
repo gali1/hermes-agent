@@ -1,0 +1,132 @@
+"""Tests for the bundled preservation plugin at ``plugins/preservation/``.
+
+Covers the store engine (capture of structure + file content versions), the
+pre/post tool hooks, the opt-in gate (disabled unless listed in
+``plugins.enabled``) and the ``hermes archive`` CLI registration.
+"""
+from __future__ import annotations
+
+import importlib.util
+import os
+import subprocess
+import sys
+import types
+from pathlib import Path
+
+import pytest
+
+_PLUGIN_DIR = Path(__file__).resolve().parents[2] / "plugins" / "preservation"
+
+
+@pytest.fixture
+def pres_root(tmp_path, monkeypatch):
+    root = tmp_path / "pres"
+    root.mkdir()
+    monkeypatch.setenv("HERMES_PRESERVATION_ROOT", str(root))
+    return root
+
+
+def _load_store():
+    spec = importlib.util.spec_from_file_location("preservation_store_ut", _PLUGIN_DIR / "store.py")
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def _load_plugin():
+    pkg = types.ModuleType("preservation_ut")
+    pkg.__path__ = [str(_PLUGIN_DIR)]
+    sys.modules["preservation_ut"] = pkg
+    spec = importlib.util.spec_from_file_location(
+        "preservation_ut.__init__", _PLUGIN_DIR / "__init__.py",
+        submodule_search_locations=[str(_PLUGIN_DIR)],
+    )
+    mod = importlib.util.module_from_spec(spec)
+    mod.__package__ = "preservation_ut"
+    sys.modules["preservation_ut.__init__"] = mod
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def _load_cli():
+    pkg = types.ModuleType("preservation_cli_pkg")
+    pkg.__path__ = [str(_PLUGIN_DIR)]
+    sys.modules["preservation_cli_pkg"] = pkg
+    spec = importlib.util.spec_from_file_location("preservation_cli_pkg.cli", _PLUGIN_DIR / "cli.py")
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules["preservation_cli_pkg.cli"] = mod
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def test_capture_records_structure_and_versions(pres_root):
+    store_mod = _load_store()
+    s = store_mod.Store()
+    work = pres_root / "work"
+    work.mkdir()
+    f = work / "demo.py"
+    f.write_text("x = 1\n")
+
+    r = s.capture([str(f)], phase="before", source="test")
+    assert r["files"] == 1 and r["entries"] == 1
+
+    f.write_text("x = 2\nprint(x)\n")
+    r2 = s.capture([str(f)], phase="after", source="test")
+    assert r2["files"] == 1
+
+    with s.adb() as c:
+        assert c.execute("SELECT COUNT(*) FROM file_versions").fetchone()[0] == 2
+    with s.sdb() as c:
+        assert c.execute("SELECT COUNT(*) FROM entries").fetchone()[0] >= 2
+
+
+def test_restore_preview_never_touches_files(pres_root):
+    store_mod = _load_store()
+    cli = _load_cli()
+
+    s = store_mod.Store()
+    f = pres_root / "gone.txt"
+    f.write_text("first")
+    s.capture([str(f)], phase="before", source="test")
+    f.unlink()
+
+    plan, _report = cli.restore_structure(s, snap_id=1, prefixes=[str(f)], apply=False)
+    assert not f.exists()          # preview only
+    assert any(kind == "content" for kind, _p, _e in plan)
+
+
+def test_hooks_capture_before_and_after(pres_root):
+    plugin = _load_plugin()
+    f = pres_root / "hooked.txt"
+    f.write_text("a")
+    assert plugin.before(tool_name="write_file", args={"path": str(f)}, tool_call_id="c1") is None
+    f.write_text("b")
+    assert plugin.after(tool_name="write_file", args={"path": str(f)}, result="{}",
+                        tool_call_id="c1", status="ok") is None
+
+    store_mod = _load_store()
+    s = store_mod.Store()
+    with s.adb() as c:
+        assert c.execute("SELECT COUNT(*) FROM file_versions").fetchone()[0] == 2
+
+
+def test_bundled_plugin_is_disabled_until_enabled_in_config():
+    from hermes_cli.plugins_discovery import gate_manifest
+    from hermes_cli.plugins_manifest import parse_manifest_file
+
+    manifest = parse_manifest_file(_PLUGIN_DIR / "plugin.yaml", _PLUGIN_DIR, "bundled", "")
+    assert manifest is not None and manifest.name == "preservation"
+    gate = gate_manifest(manifest, set(), set())
+    assert gate.action == "placeholder"
+    assert "not enabled in config" in (gate.error or "")
+
+
+def test_hermes_archive_cli_requires_plugin_enabled(tmp_path):
+    home = tmp_path / "home"
+    home.mkdir()
+    (home / "config.yaml").write_text("plugins:\n  enabled: []\n")
+    env = dict(os.environ, HERMES_HOME=str(home), HERMES_PRESERVATION_ROOT=str(tmp_path / "pres"))
+    r = subprocess.run([sys.executable, "-m", "hermes_cli.main", "archive", "status"],
+                       cwd=str(_PLUGIN_DIR.parents[1]), env=env, capture_output=True, text=True, timeout=180)
+    assert r.returncode != 0
+    assert "archive" in (r.stdout + r.stderr)
