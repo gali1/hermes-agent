@@ -4,6 +4,24 @@ All notable changes to this project are documented here. Entries follow
 GitHub release-note style: feature, change, test, documentation and
 installation categories with a compare link per release.
 
+## 2026-12-25 — Preservation plugin (opt-in)
+
+Bundled `plugins/preservation/`: passive, local, zero-LLM preservation of file/folder
+structure (`file-folder-structure-backup.db`) and full-content file versions
+(`script-archive.db`), captured by the `pre_tool_call` / `post_tool_call` hooks plus an
+inotify watcher. Disabled by default — it loads only when listed in `plugins.enabled`.
+
+### ✨ Added
+
+- **`plugins/preservation/`** — plugin manifest, hook module, store engine and
+  `hermes archive` CLI (`status`, `history`, `search`, `find`, `versions`, `get`,
+  `diff`, `restore`, `undo`, `prune`, `baseline`, `watch`), registered through the
+  public plugin API (`register_hook`, `register_cli_command`).
+- **`hermes archive …`** — plugin-registered CLI subcommand (requires the plugin
+  enabled); the standalone `hermes-archive` entry point still works.
+- **`tests/plugins/test_preservation_plugin.py`** — store capture, restore preview,
+  hook capture, opt-in gate and CLI gating.
+
 ## 2026-12-08 — Wider titles in `hermes sessions list`
 
 The title column was cut at 26 characters (with a workspace) and 30 (without), which truncated
