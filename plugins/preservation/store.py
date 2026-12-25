@@ -45,6 +45,9 @@ DEFAULTS = {
     "reconcile_interval_s": 1800,
     "debounce_s": 0.5,
     "tools": ["terminal", "write_file", "patch", "execute_code"],
+    "retention_days": 7,        # records older than this are deleted from both DBs
+    "max_db_mb": 1024,          # size cap per store (structure DB; archive DB + blob dir)
+    "prune_interval_s": 3600,   # watcher applies retention on this schedule
 }
 
 STRUCT_SCHEMA = """
@@ -705,6 +708,133 @@ class Store:
         for o in ops:
             self.close_op(o, "recovered")
         return len(ops)
+
+    # ---------- retention: age prune + size cap for both databases ----------
+    def _db_bytes(self, path) -> int:
+        with self.db(path) as c:
+            return int(c.execute("PRAGMA page_count").fetchone()[0]) * int(c.execute("PRAGMA page_size").fetchone()[0])
+
+    def _db_used_bytes(self, path) -> int:
+        """Size the DB will have after VACUUM: allocated pages minus free pages."""
+        with self.db(path) as c:
+            pc = int(c.execute("PRAGMA page_count").fetchone()[0])
+            fl = int(c.execute("PRAGMA freelist_count").fetchone()[0])
+            ps = int(c.execute("PRAGMA page_size").fetchone()[0])
+        return max(0, pc - fl) * ps
+
+    def _blob_bytes(self) -> int:
+        total = 0
+        for dp, _, fns in os.walk(self.blob_dir):
+            for f in fns:
+                with contextlib.suppress(OSError):
+                    total += os.path.getsize(os.path.join(dp, f))
+        return total
+
+    def _archive_bytes(self) -> int:
+        return self._db_used_bytes(self.archive_path) + self._blob_bytes()
+
+    def _drop_snapshots(self, c, ids):
+        q = ",".join("?" * len(ids))
+        c.execute(f"DELETE FROM entries WHERE snap_id IN ({q})", ids)
+        c.execute(f"DELETE FROM symlinks WHERE snap_id IN ({q})", ids)
+        c.execute(f"DELETE FROM snapshots WHERE id IN ({q})", ids)
+
+    def _drop_orphan_blobs(self, c):
+        rows = c.execute("SELECT sha256, ext_path FROM file_blobs b WHERE NOT EXISTS "
+                         "(SELECT 1 FROM file_versions v WHERE v.sha256=b.sha256)").fetchall()
+        for r in rows:
+            if r["ext_path"]:
+                with contextlib.suppress(OSError):
+                    os.unlink(r["ext_path"])
+        if rows:
+            c.executemany("DELETE FROM file_blobs WHERE sha256=?", [(r["sha256"],) for r in rows])
+        return len(rows)
+
+    def prune_retention(self, days=None, max_mb=None, apply=True):
+        """Enforce retention on BOTH databases.
+
+        Age rule: every record older than ``days`` (default cfg retention_days=7) is
+        deleted. Size rule: a store that is still larger than ``max_mb`` (default cfg
+        max_db_mb=1024) is trimmed oldest-first until it fits; the archive budget
+        counts script-archive.db plus archive-blobs/, the structure budget counts the
+        structure DB alone. Orphan blobs are removed; both DBs are VACUUMed after a
+        destructive pass. ``apply=False`` only reports what would be deleted.
+        """
+        days = self.cfg.get("retention_days", 7) if days is None else days
+        max_mb = self.cfg.get("max_db_mb", 1024) if max_mb is None else max_mb
+        cap = int(float(max_mb) * (1 << 20))
+        cutoff = time.time() - float(days) * 86400
+        res = {"days": days, "cap_mb": max_mb, "apply": bool(apply)}
+        with self.sdb() as c:
+            res["structure_old"] = {
+                "snapshots": c.execute("SELECT COUNT(*) FROM snapshots WHERE ts<?", (cutoff,)).fetchone()[0],
+                "changes": c.execute("SELECT COUNT(*) FROM changes WHERE ts<?", (cutoff,)).fetchone()[0],
+            }
+        with self.adb() as c:
+            res["archive_old"] = {
+                "versions": c.execute("SELECT COUNT(*) FROM file_versions WHERE ts<?", (cutoff,)).fetchone()[0],
+                "events": c.execute("SELECT COUNT(*) FROM file_events WHERE ts<?", (cutoff,)).fetchone()[0],
+            }
+        res["size_before"] = {"structure_mb": round(self._db_bytes(self.struct_path) / (1 << 20), 1),
+                              "archive_mb": round(self._archive_bytes() / (1 << 20), 1)}
+        if not apply:
+            return res
+
+        # --- structure DB: age, then cap ------------------------------------
+        with self.sdb() as c:
+            n0 = c.total_changes
+            while True:
+                ids = [r[0] for r in c.execute("SELECT id FROM snapshots WHERE ts<? ORDER BY id LIMIT 500", (cutoff,))]
+                if not ids:
+                    break
+                with self.txn(c):
+                    self._drop_snapshots(c, ids)
+            with self.txn(c):
+                c.execute("DELETE FROM changes WHERE ts<?", (cutoff,))
+                c.execute("DELETE FROM operations WHERE started<? AND id NOT IN (SELECT op_id FROM snapshots)", (cutoff,))
+                c.execute("UPDATE state SET entry_id=NULL WHERE entry_id IS NOT NULL AND entry_id NOT IN (SELECT id FROM entries)")
+            while self._db_used_bytes(self.struct_path) > cap:
+                ids = [r[0] for r in c.execute("SELECT id FROM snapshots ORDER BY ts, id LIMIT 500")]
+                if not ids:
+                    break
+                with self.txn(c):
+                    self._drop_snapshots(c, ids)
+                    c.execute("UPDATE state SET entry_id=NULL WHERE entry_id IS NOT NULL AND entry_id NOT IN (SELECT id FROM entries)")
+            if c.total_changes != n0:
+                c.execute("VACUUM")
+                with contextlib.suppress(sqlite3.Error):
+                    c.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+
+        # --- content archive DB: age, orphan blobs, then cap -----------------
+        with self.adb() as c:
+            n0 = c.total_changes
+            while True:
+                ids = [r[0] for r in c.execute("SELECT id FROM file_versions WHERE ts<? ORDER BY ts, rowid LIMIT 500", (cutoff,))]
+                if not ids:
+                    break
+                with self.txn(c):
+                    c.executemany("DELETE FROM file_versions WHERE id=?", [(i,) for i in ids])
+            with self.txn(c):
+                c.execute("DELETE FROM file_events WHERE ts<?", (cutoff,))
+                c.execute("DELETE FROM files WHERE id NOT IN (SELECT DISTINCT file_id FROM file_versions)")
+            self._drop_orphan_blobs(c)
+            while self._archive_bytes() > cap:
+                ids = [r[0] for r in c.execute("SELECT id FROM file_versions ORDER BY ts, rowid LIMIT 500")]
+                if not ids:
+                    break
+                with self.txn(c):
+                    c.executemany("DELETE FROM file_versions WHERE id=?", [(i,) for i in ids])
+                    self._drop_orphan_blobs(c)
+            with self.txn(c):
+                c.execute("DELETE FROM files WHERE id NOT IN (SELECT DISTINCT file_id FROM file_versions)")
+            if c.total_changes != n0:
+                c.execute("VACUUM")
+                with contextlib.suppress(sqlite3.Error):
+                    c.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+        res["size_after"] = {"structure_mb": round(self._db_bytes(self.struct_path) / (1 << 20), 1),
+                             "archive_mb": round(self._archive_bytes() / (1 << 20), 1)}
+        res["applied"] = True
+        return res
 
 
 def _like(p):

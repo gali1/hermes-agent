@@ -262,22 +262,12 @@ def status(s):
             print("error:", time.strftime("%F %T", time.localtime(r[0])), r[1][:200])
 
 
-def prune(s, days, yes):
-    cut = time.time() - days * 86400
-    with s.adb() as c:
-        old = c.execute("SELECT v.id FROM file_versions v WHERE v.ts<? AND v.rowid NOT IN "
-                        "(SELECT MAX(rowid) FROM file_versions GROUP BY file_id)", (cut,)).fetchall()
-        print(f"{len(old)} versions older than {days}d (latest per file always kept)")
-        if not yes:
-            print("preview only; pass --yes to delete")
-            return
-        with s.txn(c, full_sync=True):
-            c.executemany("DELETE FROM file_versions WHERE id=?", [(r[0],) for r in old])
-            for r in c.execute("SELECT sha256, ext_path FROM file_blobs WHERE sha256 NOT IN (SELECT sha256 FROM file_versions)").fetchall():
-                if r[1]:
-                    with contextlib.suppress(OSError):
-                        os.unlink(r[1])
-                c.execute("DELETE FROM file_blobs WHERE sha256=?", (r[0],))
+def prune(s, days, yes, max_mb=None):
+    """Age + size retention for BOTH databases (preview unless --yes)."""
+    res = s.prune_retention(days=days, max_mb=max_mb, apply=bool(yes))
+    print(json.dumps(res, indent=1))
+    if not yes:
+        print("preview only; pass --yes to delete")
 
 
 # ---------------- watcher ----------------
@@ -340,6 +330,7 @@ class Watcher:
                 self.add_tree(r)
         self.reconcile()
         last_rec = last_hb = last_rec2 = time.monotonic()
+        last_prune = 0.0
         pending: dict[str, float] = {}
         while True:
             for p, m in self.events(0.5):
@@ -372,6 +363,10 @@ class Watcher:
                 with s.sdb() as c:
                     c.execute("INSERT OR REPLACE INTO meta VALUES('heartbeat',?)", (str(time.time()),))
                 last_hb = now
+            if now - last_prune > s.cfg.get("prune_interval_s", 3600):
+                with contextlib.suppress(Exception):
+                    s.prune_retention(apply=True)
+                last_prune = now
 
 
 def _add_subcommands(sub):
@@ -391,7 +386,10 @@ def _add_subcommands(sub):
             p.add_argument("--content", action="store_true")
             p.add_argument("--status")
         if n == "prune":
-            p.add_argument("--days", type=int, default=365)
+            p.add_argument("--days", type=int, default=None,
+                           help="delete records older than N days (default: preservation.retention_days, 7)")
+            p.add_argument("--max-mb", type=float, default=None,
+                           help="size cap per store in MB (default: preservation.max_db_mb, 1024)")
             p.add_argument("--yes", action="store_true")
         if n == "baseline":
             p.add_argument("roots", nargs="*")
@@ -419,7 +417,7 @@ def run(a):
     elif a.cmd == "diff":
         diff_cmd(s, a.a, a.b)
     elif a.cmd == "prune":
-        prune(s, a.days, a.yes)
+        prune(s, a.days, a.yes, a.max_mb)
     elif a.cmd == "undo":
         plan, rep = undo(s, a.op, a.apply)
         print(*plan, *rep, sep="\n")
