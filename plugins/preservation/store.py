@@ -436,7 +436,7 @@ class Store:
         try:
             return json.dumps({k: os.getxattr(path, k, follow_symlinks=False).hex()
                                for k in os.listxattr(path, follow_symlinks=False)}) or None
-        except OSError:
+        except (OSError, AttributeError):  # Windows has no os.listxattr/os.getxattr
             return None
 
     def _entry(self, path, st, op_id):
