@@ -411,8 +411,12 @@ def _print_routing_readback(result: dict) -> None:
     settings = (result or {}).get("settings") or {}
     models = list(settings.get("models") or [])
     state = "enabled" if settings.get("enabled") else "disabled"
+    scope = settings.get("model_scope") or ""
+    all_eligible = scope == "all_eligible" or (
+        not settings.get("preferred_models_only") and not models
+    )
     print(f"  ✓ Smart model routing {state}"
-          f" — {'selected models only' if settings.get('preferred_models_only') else 'all eligible models'}")
+          f" — {'all eligible models (live discovery)' if all_eligible else 'selected models only'}")
     if models:
         print(f"    models ({len(models)}): {', '.join(models)}")
     print(f"    saved in: {result.get('path') or 'config.yaml'}")
@@ -509,7 +513,8 @@ def offer_model_routing(*, provider_id: str, model_list=(), current_model: str =
         mode_all = idx == 1
 
     if mode_all:
-        changes = {"enabled": True, "preferred_models_only": False}
+        changes = {"enabled": True, "preferred_models_only": False,
+                   "model_scope": "all_eligible", "auto_sync_models": True}
     else:
         if not model_list:
             print("  No model list available for this provider — routing left unchanged.")
@@ -530,7 +535,8 @@ def offer_model_routing(*, provider_id: str, model_list=(), current_model: str =
         if problems:
             print("  ✗ Smart model routing not saved: " + "; ".join(problems))
             return None
-        changes = {"enabled": True, "preferred_models_only": True, "models": picked}
+        changes = {"enabled": True, "preferred_models_only": True,
+                   "model_scope": "selected", "models": picked}
 
     try:
         result = router.update_routing(changes)

@@ -496,3 +496,80 @@ def test_interactive_all_eligible_mode_clears_the_selection(home, capsys, intera
     section = _section(home)
     assert section["models"] == []
     assert section["preferred_models_only"] is False
+
+
+# ---------------------------------------------------------------------------
+# model_scope: all_eligible — no 10-to-1 collapse after saving
+# ---------------------------------------------------------------------------
+
+
+def test_interactive_all_eligible_from_selected_discovers_catalog(
+        home, capsys, interactive, monkeypatch):
+    from agent import model_router as router
+    from hermes_cli.main import cmd_model_routing
+
+    monkeypatch.setattr(router, "_catalog_models", lambda provider, limit=60: [
+        "model-a", "model-b", "model-c",
+    ])
+    assert cmd_model_routing(_ns(enable=True, models=["model-a"], yes=True)) == 0
+    capsys.readouterr()
+
+    interactive(_Script(choices=[0, 0, 0, 0, 0], texts=[""], confirm=True))
+    assert cmd_model_routing(_ns()) == 0
+
+    section = _section(home)
+    assert section["model_scope"] == "all_eligible"
+    assert section["models"] == []
+    assert section["preferred_models_only"] is False
+
+    out = capsys.readouterr().out
+    assert "candidate source: all_eligible" in out
+    assert "candidates (3)" in out
+    # The saved state is reported operational after the write (the first status
+    # printed before the change was the old selected-one-model state).
+    assert "routing status:           OPERATIONAL (3 eligible candidates)" in out
+
+
+def test_status_reports_all_eligible_discovery_as_operational(
+        home, capsys, monkeypatch):
+    from agent import model_router as router
+    from hermes_cli.main import cmd_model_routing
+
+    monkeypatch.setattr(router, "_catalog_models", lambda provider, limit=60: [
+        "model-a", "model-b", "model-c",
+    ])
+    assert cmd_model_routing(_ns(enable=True, all_models=True, yes=True)) == 0
+    section = _section(home)
+    assert section["model_scope"] == "all_eligible"
+    assert section["models"] == []
+    assert section["auto_sync_models"] is True
+
+    capsys.readouterr()
+    assert cmd_model_routing(_ns(routing_command="status")) == 0
+    out = capsys.readouterr().out
+    assert "routing status:           OPERATIONAL (3 eligible candidates)" in out
+    assert "candidate source:         all_eligible" in out
+    assert "candidates (3):" in out
+
+
+def test_interactive_validation_gate_blocks_an_inert_enable(
+        home, capsys, interactive, monkeypatch):
+    from agent import model_router as router
+    from hermes_cli.main import cmd_model_routing
+
+    monkeypatch.setattr(router, "_catalog_models", lambda provider, limit=60: [
+        "model-a",
+    ])
+    (home / "config.yaml").write_text(
+        "model:\n  default: model-a\n  provider: prov\n"
+        "providers:\n  prov:\n    models:\n      - model-a\n",
+        encoding="utf-8",
+    )
+    _reload()
+    script = interactive(_Script(choices=[1, 0, 0, 0, 0], texts=[""], confirm=False))
+    assert cmd_model_routing(_ns()) == 0
+    out = capsys.readouterr().out
+    assert "ROUTING VALIDATION FAILED" in out
+    assert "Save anyway?" in " ".join(script.asked)
+    assert "Cancelled" in out
+    assert "smart_model_routing" not in _reload()

@@ -996,6 +996,10 @@ class RoutingSettings:
     # Key presence, not value: a one-model pool is only widened when the operator
     # actually wrote the key. A default must not silently turn a no-op into a switch.
     preferred_models_only_explicit: bool = False
+    # Explicit routing scope written by the wizard: ``all_eligible`` (live provider
+    # catalog discovery) or ``selected`` (only the models list). Empty is legacy.
+    model_scope: str = ""
+    auto_sync_models: bool = False
     # Spec §7.7, opt-in: when a tools-requiring request has no tool-capable model in the
     # preferred list, widen to the catalog instead of returning no candidates. False by
     # default so an existing config routes exactly as before.
@@ -1032,6 +1036,9 @@ def parse_settings(raw: Any) -> RoutingSettings:
     except (TypeError, ValueError):
         threshold = 0.15
     models = raw.get("models")
+    scope = str(raw.get("model_scope") or "").strip().lower()
+    if scope not in ("all_eligible", "selected"):
+        scope = ""
     amortize = raw.get("cache_amortize_turns", 3)
     try:
         amortize = int(amortize)
@@ -1047,6 +1054,8 @@ def parse_settings(raw: Any) -> RoutingSettings:
         cost_optimization=bool(raw.get("cost_optimization", True)),
         preferred_models_only=bool(raw.get("preferred_models_only", False)),
         preferred_models_only_explicit="preferred_models_only" in raw,
+        model_scope=scope,
+        auto_sync_models=bool(raw.get("auto_sync_models", False)),
         allow_tool_fallback=bool(raw.get("allow_tool_fallback", False)),
         switch_on_cost=bool(raw.get("switch_on_cost", False)),
         cache_amortize_turns=amortize,
@@ -1055,8 +1064,9 @@ def parse_settings(raw: Any) -> RoutingSettings:
 
 
 ROUTING_STRATEGIES = ("automatic", "cost", "quality", "tool_calls_only")
-_ROUTING_BOOL_KEYS = ("enabled", "preferred_models_only", "allow_unknown_metadata",
-                      "cost_optimization", "allow_tool_fallback", "switch_on_cost")
+_ROUTING_BOOL_KEYS = ("enabled", "preferred_models_only", "auto_sync_models",
+                      "allow_unknown_metadata", "cost_optimization", "allow_tool_fallback",
+                      "switch_on_cost")
 
 
 def validate_routing_config(raw: Any) -> List[str]:
@@ -1086,6 +1096,12 @@ def validate_routing_config(raw: Any) -> List[str]:
                     f"stability_threshold must be between 0 and 1 (got {threshold})")
     if "models" in raw and not isinstance(raw["models"], (list, tuple)):
         problems.append("models must be a list of model names")
+    if "model_scope" in raw:
+        scope = str(raw.get("model_scope") or "").strip().lower()
+        if scope not in ("all_eligible", "selected"):
+            problems.append(
+                f"model_scope must be one of all_eligible, selected (got {raw.get('model_scope')!r})"
+            )
     for key in _ROUTING_BOOL_KEYS:
         if key in raw and not isinstance(raw[key], bool):
             problems.append(f"{key} must be true or false")
@@ -1628,9 +1644,22 @@ def maybe_apply_model_routing(agent: Any, text: Any, *,
     try:
         options = options_from_config(
             cfg, default_provider=str(getattr(agent, "provider", "") or ""))
+        if st.model_scope == "all_eligible":
+            # Explicit all-eligible scope: live provider catalog is the pool (plus any
+            # configured entries not listed there), never just the default model.
+            provider_name = str(getattr(agent, "provider", "") or "")
+            merged_options = list(options_from_catalog(provider_name))
+            index = {(o.provider, o.name): i for i, o in enumerate(merged_options)}
+            for opt in options:
+                key = (opt.provider, opt.name)
+                if key in index:
+                    merged_options[index[key]] = opt
+                else:
+                    merged_options.append(opt)
+            options = merged_options
         # A provider that lists exactly one model offers no choice: no catalog scan, no
         # routing decision — unless the operator wrote the key, which makes the intent explicit.
-        if len(options) == 1 and not st.preferred_models_only_explicit:
+        if len(options) == 1 and not st.preferred_models_only_explicit and st.model_scope != "all_eligible":
             logger.debug("model routing skipped: single-model preferred pool (%s)",
                          options[0].name)
             return None
@@ -1814,6 +1843,8 @@ def explain_routing(
             "allow_unknown_metadata": st.allow_unknown_metadata,
             "cost_optimization": st.cost_optimization,
             "preferred_models_only": st.preferred_models_only,
+            "model_scope": st.model_scope,
+            "auto_sync_models": st.auto_sync_models,
             "allow_tool_fallback": st.allow_tool_fallback,
             "switch_on_cost": st.switch_on_cost,
             "cache_amortize_turns": st.cache_amortize_turns,
