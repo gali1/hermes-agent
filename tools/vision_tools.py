@@ -592,6 +592,28 @@ def _should_use_native_vision_fast_path() -> bool:
         return False
 
 
+def _aux_vision_routes_to_main_model() -> bool:
+    """True when image routing sends the image to the active main model itself.
+
+    No explicit auxiliary.vision pin and the main model is natively vision-capable:
+    the auto vision resolver picks the main provider/model. The legacy aux prompt
+    only needs the user's question then; asking for a full independent description
+    doubles the response length and latency for a model that already has the image.
+    """
+    try:
+        from agent.auxiliary_client import _read_main_provider, _read_main_model
+        from agent.image_routing import _explicit_aux_vision_override, decide_image_input_mode
+        from hermes_cli.config import load_config
+        cfg = load_config()
+        if _explicit_aux_vision_override(cfg):
+            return False
+        provider, model = _read_main_provider(), _read_main_model()
+        return decide_image_input_mode(provider, model, cfg) == "native"
+    except Exception as exc:
+        logger.debug("Aux-vision main-model check failed: %s", exc)
+        return False
+
+
 def _build_native_vision_tool_result(
     image_url: str, question: str, image_data_url: str, image_size_bytes: int,
     scale_note: Optional[str] = None,
@@ -1024,10 +1046,15 @@ async def _handle_vision_analyze(args: dict[str, Any], **kw: Any) -> str:
         logger.info("vision_analyze: native fast path")
         return await _vision_analyze_native(image_url, question, task_id=task_id, region=region)
 
-    # Legacy path: aux LLM describes the image and we return its text.
-    full_prompt = (
-        "Fully describe and explain everything about this image, then answer the "
-        f"following question:\n\n{question}")
+    # Legacy path: aux LLM describes the image and we return its text. If the
+    # auto route is the main model itself, it only needs the user's question;
+    # a full independent description doubles latency for no extra context.
+    if _aux_vision_routes_to_main_model():
+        full_prompt = question
+    else:
+        full_prompt = (
+            "Fully describe and explain everything about this image, then answer the "
+            f"following question:\n\n{question}")
     model = _configured_aux_model(("vision",), ("AUXILIARY_VISION_MODEL",))
     return await vision_analyze_tool(image_url, full_prompt, model, task_id=task_id, region=region)
 
