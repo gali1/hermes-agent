@@ -4,6 +4,19 @@ All notable changes to this project are documented here. Entries follow
 GitHub release-note style: feature, change, test, documentation and
 installation categories with a compare link per release.
 
+## 2026-12-26 — An esxcli help lookup is not an infrastructure change
+
+`esxcli network ip interface add --help` matched the ESXi esxcli configuration-change rule and
+went to the always-human infrastructure review: a read-only help lookup prompted for approval.
+`--help` / `-h` in the same command segment now keeps the esxcli rule read-only, alongside
+`list` / `get` / `show`; mutating verbs (`set`, `add`, `remove`, `reset`) without a read-only
+marker still take the full infrastructure review in every approval mode.
+
+### 🐛 Fixed
+
+- **`tools/approval_detection.py`** — `INFRA_MUTATION_PATTERNS` esxcli rule ignores `--help` / `-h` in the same segment.
+- **`tests/tools/test_featmask_incident_guard.py`** — read-only `--help` / `-h` cases plus add / remove / reset mutation cases.
+
 ## 2026-12-08 — Wider titles in `hermes sessions list`
 
 The title column was cut at 26 characters (with a workspace) and 30 (without), which truncated
