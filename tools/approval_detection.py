@@ -905,8 +905,9 @@ INFRA_MUTATION_PATTERNS = [
     # ESXi VM state: power/snapshot/destroy/reload via vim-cmd.
     (r'\bvim-cmd\s+\S*\b(power\.(on|off|shutdown|reboot|reset)|snapshot\.(revert|remove|removeall)|destroy|unregister|reload)\b',
      "ESXi vim-cmd VM state change"),
-    # esxcli configuration writes; any list/get in the same segment keeps it read-only.
-    (r'\besxcli\b(?![^|;&]*\b(?:list|get|show)\b)[^|;&]*\b(set|add|remove|reset)\b',
+    # esxcli configuration writes; any list/get/show or --help/-h in the same segment keeps it
+    # read-only (a help lookup is not a change: `esxcli network ip interface add --help`).
+    (r'\besxcli\b(?![^|;&]*\b(?:list|get|show)\b)(?![^|;&]*\s(?:--help|-h)\b)[^|;&]*\b(set|add|remove|reset)\b',
      "ESXi esxcli configuration change"),
     # govc: vm/snapshot/cluster/host mutations.
     (r'\bgovc\s+(vm\.(change|power|destroy|upgrade)|snapshot\.(revert|remove)|cluster\.change|host\.)',
