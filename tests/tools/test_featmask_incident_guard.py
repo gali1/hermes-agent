@@ -20,10 +20,10 @@ combined tree with the floor live.
 
 import pytest
 
-import tools.approval as approval
-import tools.approval_context as approval_context
-import tools.approval_prompt as approval_prompt
-import tools.approval_smart as approval_smart
+from tools import approval
+from tools import approval_context
+from tools import approval_prompt
+from tools import approval_smart
 from tools.approval import check_all_command_guards, check_dangerous_command
 from tools.approval_detection import detect_dangerous_command, detect_infra_mutation
 
@@ -40,6 +40,10 @@ MUTATING = [
     "vim-cmd vmsvc/reload 12",
     "esxcli network ip interface set -i vmk0 -p false",
     "esxcli network ip interface set -e false -i vmk0",
+    "esxcli network ip interface add -i vmk0 -t static --ipv4 192.168.1.220",
+    "esxcli network ip interface remove -i vmk0",
+    "esxcli network ip interface reset -i vmk0",
+    "esxcli network ip interface set -i vmk0 -p false; esxcli network ip interface list",
     "govc vm.power -off plex",
     "govc vm.destroy plex",
     "pfctl -d",
@@ -60,6 +64,10 @@ READ_ONLY = [
     "ssh root@esxi 'grep featMask /vmfs/volumes/ds1/plex/plex.vmx'",
     "cat /vmfs/volumes/ds1/plex/plex.vmx",
     "esxcli network ip interface list",
+    "esxcli network ip interface add --help",
+    "esxcli network ip interface add -h",
+    "esxcli network ip interface add --help 2>&1 | head -20",
+    "ssh root@esxi 'esxcli network ip interface add --help'",
     "pfctl -sr",
     "govc vm.info plex",
     "git status",
@@ -124,7 +132,7 @@ def _no_integrity_floor(monkeypatch):
     ``approvals.deny``) stays active, so the hardline test still sees the real block.
     """
     try:
-        import agent.integrity as integrity
+        from agent import integrity
     except Exception:  # a tree without the floor: nothing to neutralise
         return
     monkeypatch.setattr(integrity, "evaluate_command", lambda *a, **k: None)
