@@ -42,6 +42,7 @@ preservation:
                 ~/.hermes/memories, ~/.hermes/cron, ~/.hermes/scratch]
   exclude_names: [node_modules, __pycache__, .venv, venv, .git]
   exclude_paths: [~/.hermes/installs, ~/.hermes/cache/pruned, ~/.hermes/gc-quarantine]
+                 # /proc /sys /dev /run are always excluded in code (pseudo-filesystems)
   hook_max_entries: 3000      # cap per recursive hook scan
   hook_busy_ms: 8000          # sqlite busy timeout inside hooks (host kills hooks at 30 s)
   block_on_error: true
@@ -61,6 +62,8 @@ ExecStart=%h/.local/bin/hermes-archive watch
 Restart=on-failure
 RestartSec=10
 Nice=10
+MemoryMax=500M
+MemorySwapMax=0
 [Install]
 WantedBy=default.target
 ```
