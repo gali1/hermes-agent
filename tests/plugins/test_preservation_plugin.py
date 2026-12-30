@@ -208,3 +208,39 @@ def test_large_file_is_never_content_archived(pres_root):
     with s.sdb() as c:
         note = c.execute("SELECT note FROM entries WHERE path=?", (str(big),)).fetchone()[0]
     assert note and "max_file_mb" in note
+
+
+def test_pseudo_filesystems_are_excluded(pres_root):
+    store_mod = _load_store()
+    s = store_mod.Store()
+    for p in ("/proc/self/status", "/sys/class/net", "/dev/shm/x", "/run/lock"):
+        assert s.excluded(p), p
+    r = s.capture(["/proc/self/status"], phase="before", source="test")
+    assert r["entries"] == 0 and r["files"] == 0
+    with s.sdb() as c:
+        assert c.execute("SELECT COUNT(*) FROM entries").fetchone()[0] == 0
+
+
+def test_stable_hash_refuses_file_whose_stat_size_lies(pres_root):
+    store_mod = _load_store()
+    s = store_mod.Store()
+    liar = pres_root / "liar.bin"
+    liar.write_bytes(b"x" * (2 << 20))          # 2 MiB, but the reported size is 0 (like /proc/pid/pagemap)
+    st = os.stat(liar)
+    fake = types.SimpleNamespace(st_size=0, st_mtime_ns=st.st_mtime_ns)
+    with pytest.raises(OSError):
+        s._stable_hash(str(liar), fake)
+
+
+def test_catch_up_skips_excluded_pseudo_path(pres_root):
+    store_mod = _load_store()
+    s = store_mod.Store()
+    f = pres_root / "a.txt"
+    f.write_text("hi")
+    s.capture([str(f)], phase="before", source="test")
+    with s.sdb() as c:
+        c.execute("UPDATE entries SET path='/proc/self/status', note='deferred: test' WHERE path=?", (str(f),))
+    assert s.catch_up() == 0
+    with s.sdb() as c:
+        note = c.execute("SELECT note FROM entries WHERE path='/proc/self/status'").fetchone()[0]
+    assert note == "skipped: excluded path"

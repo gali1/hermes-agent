@@ -27,6 +27,9 @@ except ImportError:  # pragma: no cover
 CHUNK = 1 << 20
 EXTERNAL_MIN = 1 << 20  # compressed payloads above this live on disk
 LEVEL = 3
+# Kernel pseudo-filesystems: never captured. Their files report st_size 0 while reading them
+# can yield gigabytes (/proc/<pid>/pagemap), so an unbounded read is an OOM waiting to happen.
+PSEUDO_ROOTS = ("/proc", "/sys", "/dev", "/run")
 STRUCT_DB = "file-folder-structure-backup.db"
 ARCHIVE_DB = "script-archive.db"
 BLOB_DIR = "archive-blobs"
@@ -36,7 +39,8 @@ DEFAULTS = {
                     "~/.hermes/memories", "~/.hermes/cron", "~/.hermes/scratch"],
     "exclude_names": ["node_modules", "__pycache__", ".venv", "venv", ".git"],
     "exclude_paths": ["~/.hermes/installs", "~/.hermes/cache/pruned", "~/.hermes/gc-quarantine",
-                      "/media", "/mnt", "/run/media"],  # media libraries are never archived (hooks included)
+                      "/media", "/mnt", "/run/media", "/proc", "/sys", "/dev", "/run"],
+    # (kernel pseudo-filesystems are also hard-excluded in excluded())
     "hook_max_entries": 3000,
     "hook_busy_ms": 8000,
     "block_on_error": True,
@@ -220,6 +224,8 @@ class Store:
     def excluded(self, path: str) -> bool:
         if path in self._own or path.startswith(str(self.blob_dir) + "/") or path == str(self.blob_dir):
             return True
+        if any(path == p or path.startswith(p + "/") for p in PSEUDO_ROOTS):
+            return True
         if self._ex_names and any(p in self._ex_names for p in path.split("/")):
             return True
         return any(path == e or path.startswith(e + "/") for e in self._ex_paths)
@@ -303,9 +309,16 @@ class Store:
                 flagged = True
         for _ in range(3):
             h = hashlib.sha256()
-            raw = bytearray() if st.st_size <= EXTERNAL_MIN else None
+            small = st.st_size <= EXTERNAL_MIN
+            raw = bytearray() if small else None
+            cap = st.st_size + CHUNK if small else None
+            total = 0
             with open(src, "rb") as f:
                 while chunk := f.read(CHUNK):
+                    total += len(chunk)
+                    if cap is not None and total > cap:
+                        # st_size is a lie (sparse/pseudo file): never keep reading it into memory
+                        raise OSError(f"{path}: stat says {st.st_size} B but more than {total} B read — refusing")
                     h.update(chunk)
                     if raw is not None:
                         raw += chunk
@@ -662,18 +675,32 @@ class Store:
         with self.sdb() as c:
             rows = c.execute("SELECT e.id, e.path, e.snap_id FROM entries e JOIN state s ON s.entry_id=e.id "
                              "WHERE e.note LIKE 'deferred:%' LIMIT ?", (max_files,)).fetchall()
+        hard = int(self.cfg.get("max_file_mb") or 0) << 20
         n = 0
         for r in rows:
+            vid, note, st = None, None, None
             try:
-                vid = self.archive_file(r["path"], os.lstat(r["path"]))
+                st = os.lstat(r["path"])
             except OSError:
-                vid = None
-            except Exception as ex:
-                self.log_error(f"catch_up {r['path']}: {ex}")
-                continue
+                note = "deleted before catch-up"
+            if st is not None:
+                if not st_.S_ISREG(st.st_mode):
+                    note = "skipped: not a regular file"
+                elif self.excluded(r["path"]):
+                    note = "skipped: excluded path"
+                elif hard and st.st_size > hard:
+                    note = f"contents not archived (size above max_file_mb={self.cfg['max_file_mb']})"
+                else:
+                    try:
+                        vid = self.archive_file(r["path"], st)
+                    except OSError as ex:
+                        note = f"skipped: {type(ex).__name__}: {ex}"[:300]
+                        self.log_error(f"catch_up {r['path']}: {ex}")
+                    except Exception as ex:
+                        self.log_error(f"catch_up {r['path']}: {ex}")
+                        continue
             with self.sdb() as c:
-                c.execute("UPDATE entries SET version_id=?, note=? WHERE id=?",
-                          (vid, None if vid else "deleted before catch-up", r["id"]))
+                c.execute("UPDATE entries SET version_id=?, note=? WHERE id=?", (vid, note, r["id"]))
             n += vid is not None
         return n
 
