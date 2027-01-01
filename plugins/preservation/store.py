@@ -703,7 +703,7 @@ class Store:
             try:
                 st = os.lstat(r["path"])
             except OSError:
-                note = "deleted before catch-up"
+                note = "skipped: excluded path" if self.excluded(r["path"]) else "deleted before catch-up"
             if st is not None:
                 if not st_.S_ISREG(st.st_mode):
                     note = "skipped: not a regular file"
@@ -898,12 +898,17 @@ def _like(p):
 
 def _lo(p):
     """Lower bound of the indexed range covering p's subtree (the LIKE prefix query scans the whole table)."""
-    return p if p.endswith("/") else p + "/"
+    sep = "\\" if os.sep == "\\" else "/"
+    return p if p.endswith(sep) else p + sep
 
 
 def _hi(p):
-    """Exclusive upper bound: every string starting with '<p>/' sorts below '<p>0' (ASCII '/' < '0')."""
-    return "0" if p == "/" else p + "0"
+    """Exclusive upper bound: every string starting with '<p><sep>' sorts below '<p><sep+1>'."""
+    if p == "/":
+        return "0"
+    if os.sep == "\\":
+        return (p[:-1] if p.endswith("\\") else p) + "]"
+    return p + "0"
 
 
 def _same(k, s, path):
