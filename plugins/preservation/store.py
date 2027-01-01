@@ -127,7 +127,7 @@ def load_config(root: Path | None = None) -> dict:
         if any(line.startswith("preservation:") for line in txt.splitlines()):
             import yaml
             data = yaml.safe_load(txt) or {}
-            cfg.update((data.get("preservation") or {}))
+            cfg.update(data.get("preservation") or {})
     return cfg
 
 
@@ -171,9 +171,9 @@ class Store:
         self.archive_path = self.root / ARCHIVE_DB
         self.blob_dir = self.root / BLOB_DIR
         self._ex_names = set(self.cfg["exclude_names"])
-        self._own = {str(self.struct_path) + s for s in ("", "-wal", "-shm", "-journal")} | \
-                    {str(self.archive_path) + s for s in ("", "-wal", "-shm", "-journal")}
-        self._ex_paths = [os.path.expanduser(p).rstrip("/") for p in self.cfg["exclude_paths"]]
+        self._own = {_psep(str(x) + s) for x in (self.struct_path, self.archive_path)
+                     for s in ("", "-wal", "-shm", "-journal")}
+        self._ex_paths = [_psep(os.path.expanduser(p)).rstrip("/") for p in self.cfg["exclude_paths"]]
         self.init()
 
     # ---------- databases ----------
@@ -240,13 +240,14 @@ class Store:
 
     # ---------- filters ----------
     def excluded(self, path: str) -> bool:
-        if path in self._own or path.startswith(str(self.blob_dir) + "/") or path == str(self.blob_dir):
+        n = _psep(path)
+        if n in self._own or n == _psep(str(self.blob_dir)) or n.startswith(_psep(str(self.blob_dir)) + "/"):
             return True
-        if any(path == p or path.startswith(p + "/") for p in PSEUDO_ROOTS):
+        if any(n == p or n.startswith(p + "/") for p in PSEUDO_ROOTS):
             return True
-        if self._ex_names and any(p in self._ex_names for p in path.split("/")):
+        if self._ex_names and any(p in self._ex_names for p in n.split("/")):
             return True
-        return any(path == e or path.startswith(e + "/") for e in self._ex_paths)
+        return any(n == e or n.startswith(e + "/") for e in self._ex_paths)
 
     # ---------- compression / blobs ----------
     def _free_ok(self, size):
@@ -755,7 +756,8 @@ class Store:
         with self.sdb() as c:
             ops = [r["id"] for r in c.execute("SELECT id FROM operations WHERE status='open' AND started<?", (time.time() - 600,))]
             scopes = set()
-            for r in c.execute("SELECT scope FROM snapshots WHERE op_id IN (%s)" % ",".join("?" * len(ops)), ops) if ops else []:
+            marks = ",".join("?" * len(ops))
+            for r in c.execute(f"SELECT scope FROM snapshots WHERE op_id IN ({marks})", ops) if ops else []:
                 scopes.update(json.loads(r["scope"]))
         if scopes:
             self.capture(sorted(scopes), phase="recovery", source="recover", recursive=False)
@@ -892,8 +894,14 @@ class Store:
         return res
 
 
+def _psep(p):
+    """Comparison form of a path: Windows separators folded to '/' (prefix tables use '/')."""
+    return p.replace("\\", "/") if os.sep == "\\" else p
+
+
 def _like(p):
-    return p.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_") + "/%"
+    esc = p.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+    return esc + ("\\\\%" if os.sep == "\\" else "/%")
 
 
 def _lo(p):
@@ -907,7 +915,7 @@ def _hi(p):
     if p == "/":
         return "0"
     if os.sep == "\\":
-        return (p[:-1] if p.endswith("\\") else p) + "]"
+        return p.removesuffix("\\") + "]"
     return p + "0"
 
 

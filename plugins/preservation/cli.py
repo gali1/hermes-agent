@@ -17,9 +17,14 @@ import time
 from pathlib import Path
 
 try:
-    from .store import Store, _like, _nid, trim_memory
+    from .store import Store, _like, _nid, _psep, trim_memory
 except ImportError:
-    from store import Store, _like, _nid, trim_memory  # type: ignore
+    from store import Store, _like, _nid, _psep, trim_memory  # type: ignore
+
+
+def _depth(p):
+    """Nesting depth of a path, both separator styles on Windows."""
+    return _psep(p).count("/")
 
 IN_MODIFY, IN_ATTRIB, IN_CLOSE_WRITE, IN_MOVED_FROM, IN_MOVED_TO = 0x2, 0x4, 0x8, 0x40, 0x80
 IN_CREATE, IN_DELETE, IN_DELETE_SELF, IN_MOVE_SELF, IN_ISDIR = 0x100, 0x200, 0x400, 0x800, 0x40000000
@@ -34,7 +39,7 @@ def state_at(s: Store, snap_id, prefixes=None):
                          "ON e.id=x.m", (snap_id,)).fetchall()
     out = {r["path"]: dict(r) for r in rows if r["type"] != "deleted"}
     if prefixes:
-        out = {p: e for p, e in out.items() if any(p == x or p.startswith(x.rstrip("/") + "/") for x in prefixes)}
+        out = {p: e for p, e in out.items() if any(_psep(p) == _psep(x) or _psep(p).startswith(_psep(x).rstrip("/") + "/") for x in prefixes)}
     return out
 
 
@@ -49,7 +54,7 @@ def restore_structure(s: Store, snap_id, prefixes=None, apply=False, overwrite=F
     for p, r in cur_state.items():
         if r["ino"] is not None:
             by_ino.setdefault((r["dev"], r["ino"]), []).append(p)
-    for p in sorted(target, key=lambda x: x.count("/")):
+    for p in sorted(target, key=lambda x: _depth(x)):
         e = target[p]
         if e["type"] == "unreadable":
             report.append(("skip-unreadable", p))
@@ -89,15 +94,15 @@ def restore_structure(s: Store, snap_id, prefixes=None, apply=False, overwrite=F
     touched = [p for _, p, _ in creates] + [x for m in moves for x in m]
     s.capture(touched, op_id=op, phase="before", recursive=False, source="restore")  # journal: undoable
     # two-phase moves so swaps / nested renames cannot collide
-    stage = os.path.join(os.path.dirname(min((m[0] for m in moves), key=lambda x: x.count("/"))), f".restore-{_nid()}") if moves else None
+    stage = os.path.join(os.path.dirname(min((m[0] for m in moves), key=lambda x: _depth(x))), f".restore-{_nid()}") if moves else None
     if stage:
         os.mkdir(stage)
     staged = []
-    for a, b in sorted(moves, key=lambda m: -m[0].count("/")):  # children out before their parents
+    for a, b in sorted(moves, key=lambda m: -_depth(m[0])):  # children out before their parents
         tmp = os.path.join(stage, str(len(staged)))
         os.rename(a, tmp)
         staged.append((tmp, b))
-    for tmp, b in sorted(staged, key=lambda m: m[1].count("/")):  # parents in before their children
+    for tmp, b in sorted(staged, key=lambda m: _depth(m[1])):  # parents in before their children
         os.makedirs(os.path.dirname(b), exist_ok=True)
         if os.path.lexists(b):
             report.append(("conflict-skipped-move (kept in " + stage + ")", b))
@@ -123,7 +128,7 @@ def restore_structure(s: Store, snap_id, prefixes=None, apply=False, overwrite=F
             with open(tmpf, "wb") as f:
                 f.write(s.read_blob(sha))
             os.rename(tmpf, p)
-    for p in sorted(target, key=lambda x: (-x.count("/"))):  # deepest first: directories last
+    for p in sorted(target, key=lambda x: (-_depth(x))):  # deepest first: directories last
         e = target[p]
         if not os.path.lexists(p) or e["type"] == "unreadable":
             continue
