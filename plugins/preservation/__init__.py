@@ -8,9 +8,9 @@ import shlex
 import time
 
 try:
-    from .store import Store
+    from .store import Store, trim_memory
 except ImportError:  # plain-module load
-    from store import Store  # type: ignore
+    from store import Store, trim_memory  # type: ignore
 
 _PATHY = ("path", "file_path", "filepath", "source", "src", "destination", "dest", "dst", "old_path", "new_path",
           "from", "to", "target", "directory")
@@ -92,6 +92,7 @@ def _run(s: Store, tool, args, phase, op, task):
         s.capture(scopes, op_id=op, phase=phase, deadline=budget, hook_limit=limit, max_entries=int(s.cfg["hook_max_entries"]), essential=explicit, task=task, source="hook:" + str(tool))
     except TimeoutError as e:  # scan budget only bounds context; explicit paths are captured first
         s.log_error(f"context capture: {e}")
+    trim_memory()
     return explicit
 
 
