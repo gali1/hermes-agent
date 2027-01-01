@@ -244,3 +244,25 @@ def test_catch_up_skips_excluded_pseudo_path(pres_root):
     with s.sdb() as c:
         note = c.execute("SELECT note FROM entries WHERE path='/proc/self/status'").fetchone()[0]
     assert note == "skipped: excluded path"
+
+
+def test_vanished_scope_records_deletes_with_indexed_lookup(pres_root):
+    """A vanished subtree scope (want[sc] True) must return every former descendant.
+
+    The lookup is the indexed path range (path>=? AND path<?) — the former LIKE-prefix
+    query could not use the state PK index and scanned the whole table on every call.
+    """
+    store_mod = _load_store()
+    s = store_mod.Store()
+    d = pres_root / "gone_dir"
+    (d / "sub").mkdir(parents=True)
+    (d / "sub" / "x.txt").write_text("x")
+    r = s.capture([str(d)], phase="before", source="test", recursive=True)
+    assert r["entries"] >= 3 and r["changes"] >= 3
+    import shutil
+    shutil.rmtree(d)
+    r2 = s.capture([str(d)], phase="after", source="test", recursive=True)
+    assert r2["changes"] >= 3
+    with s.sdb() as c:
+        kinds = [x[0] for x in c.execute("SELECT kind FROM changes WHERE op_id=?", (r2["op"],))]
+    assert kinds.count("delete") >= 3

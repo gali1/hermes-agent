@@ -5,7 +5,7 @@ import argparse
 import contextlib
 import ctypes
 import ctypes.util
-import difflib
+import gc
 import json
 import os
 import select
@@ -17,9 +17,9 @@ import time
 from pathlib import Path
 
 try:
-    from .store import Store, _like, _nid
+    from .store import Store, _like, _nid, trim_memory
 except ImportError:
-    from store import Store, _like, _nid  # type: ignore
+    from store import Store, _like, _nid, trim_memory  # type: ignore
 
 IN_MODIFY, IN_ATTRIB, IN_CLOSE_WRITE, IN_MOVED_FROM, IN_MOVED_TO = 0x2, 0x4, 0x8, 0x40, 0x80
 IN_CREATE, IN_DELETE, IN_DELETE_SELF, IN_MOVE_SELF, IN_ISDIR = 0x100, 0x200, 0x400, 0x800, 0x40000000
@@ -229,6 +229,7 @@ def search(s, text, content=False, status=None):
 
 
 def diff_cmd(s, a, b):
+    import difflib
     with s.adb() as c:
         va = c.execute("SELECT sha256 FROM file_versions WHERE id=?", (a,)).fetchone()
         vb = c.execute("SELECT sha256 FROM file_versions WHERE id=?", (b,)).fetchone()
@@ -329,6 +330,8 @@ class Watcher:
             if os.path.isdir(r):
                 self.add_tree(r)
         self.reconcile()
+        gc.collect()
+        trim_memory()
         last_rec = last_hb = last_rec2 = time.monotonic()
         last_prune = 0.0
         pending: dict[str, float] = {}
@@ -354,10 +357,14 @@ class Watcher:
                 self.limit_hit = False
                 with contextlib.suppress(Exception):
                     self.reconcile()
+                gc.collect()
+                trim_memory()
                 last_rec = now
             if now - last_rec2 > 60:
                 with contextlib.suppress(Exception):
                     s.catch_up()
+                gc.collect()
+                trim_memory()
                 last_rec2 = now
             if now - last_hb > 30:
                 with s.sdb() as c:
@@ -366,6 +373,8 @@ class Watcher:
             if now - last_prune > s.cfg.get("prune_interval_s", 3600):
                 with contextlib.suppress(Exception):
                     s.prune_retention(apply=True)
+                gc.collect()
+                trim_memory()
                 last_prune = now
 
 
