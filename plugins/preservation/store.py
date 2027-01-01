@@ -4,7 +4,6 @@ Read-only toward watched files. No LLM, no network. Every connection is closed a
 """
 from __future__ import annotations
 
-import ast
 import contextlib
 import hashlib
 import json
@@ -123,9 +122,12 @@ def load_config(root: Path | None = None) -> dict:
     cfg = dict(DEFAULTS)
     p = (root or hermes_root()) / "config.yaml"
     with contextlib.suppress(Exception):
-        import yaml
-        data = yaml.safe_load(p.read_text()) or {}
-        cfg.update((data.get("preservation") or {}))
+        txt = p.read_text()
+        # Skip the heavy YAML import unless a top-level preservation block actually exists.
+        if any(line.startswith("preservation:") for line in txt.splitlines()):
+            import yaml
+            data = yaml.safe_load(txt) or {}
+            cfg.update((data.get("preservation") or {}))
     return cfg
 
 
@@ -143,6 +145,21 @@ def _i64(v):
 
 def _nid() -> str:
     return uuid.uuid4().hex[:16]
+
+
+_LIBC = None
+
+
+def trim_memory():
+    """Hand freed arenas back to the OS (glibc) so scan bursts do not leave RSS high."""
+    global _LIBC
+    try:
+        if _LIBC is None:
+            import ctypes
+            _LIBC = ctypes.CDLL("libc.so.6")
+        _LIBC.malloc_trim(0)
+    except Exception:
+        pass
 
 
 class Store:
@@ -181,6 +198,7 @@ class Store:
         c.row_factory = sqlite3.Row
         try:
             c.execute(f"PRAGMA busy_timeout={self.busy_ms}")
+            c.execute("PRAGMA cache_size=-512")  # 512 KB page cache per connection (default 2 MB) — the OS page cache does the caching
             c.execute("PRAGMA synchronous=NORMAL")
             c.execute("PRAGMA foreign_keys=ON")
             yield c
@@ -344,6 +362,7 @@ class Store:
                 parts.append(f"{Path(path).name} ({ext or 'no ext'}, {size} bytes)")
             elif lang == "python":
                 try:
+                    import ast
                     tree = ast.parse(text)
                     doc = ast.get_docstring(tree)
                     if doc:
@@ -562,9 +581,9 @@ class Store:
         with self.sdb() as c:
             known = {}
             for sc in scopes:
-                q = ("SELECT * FROM state WHERE path=? OR path LIKE ? ESCAPE '\\'" if want[sc] else
+                q = ("SELECT * FROM state WHERE path=? OR (path>=? AND path<?)" if want[sc] else
                      "SELECT * FROM state WHERE path=? OR parent=?")
-                arg = (sc, _like(sc)) if want[sc] else (sc, sc)
+                arg = (sc, _lo(sc), _hi(sc)) if want[sc] else (sc, sc)
                 for r in c.execute(q, arg):
                     known[r["path"]] = r
         new_entries = []
@@ -667,8 +686,10 @@ class Store:
         for p, k in deleted:
             if k["type"] == "file":
                 self.mark_deleted(p, op_id)
-        return dict(files=sum(1 for e in new_entries if e["type"] == "file"), entries=len(new_entries),
-                    changes=len(changes), uncaptured=uncaptured, snapshot=sid, op=op_id)
+        res = dict(files=sum(1 for e in new_entries if e["type"] == "file"), entries=len(new_entries),
+                   changes=len(changes), uncaptured=uncaptured, snapshot=sid, op=op_id)
+        trim_memory()
+        return res
 
     def catch_up(self, max_files=200):
         """Archive contents of entries a hook deferred (size / time budget); returns files done."""
@@ -867,11 +888,22 @@ class Store:
         res["size_after"] = {"structure_mb": round(self._db_bytes(self.struct_path) / (1 << 20), 1),
                              "archive_mb": round(self._archive_bytes() / (1 << 20), 1)}
         res["applied"] = True
+        trim_memory()
         return res
 
 
 def _like(p):
     return p.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_") + "/%"
+
+
+def _lo(p):
+    """Lower bound of the indexed range covering p's subtree (the LIKE prefix query scans the whole table)."""
+    return p if p.endswith("/") else p + "/"
+
+
+def _hi(p):
+    """Exclusive upper bound: every string starting with '<p>/' sorts below '<p>0' (ASCII '/' < '0')."""
+    return "0" if p == "/" else p + "0"
 
 
 def _same(k, s, path):
